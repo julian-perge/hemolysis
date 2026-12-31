@@ -3,16 +3,21 @@ namespace dev
 
 priv const HOOK_MARK: str = "# Made by \"dev private install\"."
 
-/// All worktrees use the dev and the word list of the main checkout. An empty program would run as an empty script, which finds nothing.
+/// All worktrees use the dev and the word list of the main checkout, and dev runs there, because the branch of a worktree can have none of hemo's files.
+/// An empty program would run as an empty script, which finds nothing.
 priv fn hook_text() -> str {
     """
     #!/bin/sh
     $HOOK_MARK
-    dev="$$(git rev-parse --path-format=absolute --git-common-dir)/../tools/bin/dev${ending()}"
+    shared="$$(git rev-parse --path-format=absolute --git-common-dir)"
+    dev="$$shared/../tools/bin/dev${ending()}"
     if ! [ -s "$$dev" ] || ! [ -x "$$dev" ]; then
         echo "pre-push: $$dev is not there, so the push is not searched for private words and is refused. Make it in the main checkout with: blood run dev.main -- build" >&2
         exit 1
     fi
+    cd "$$shared/.." || exit 1
+    export GIT_DIR="$$shared"
+    unset GIT_WORK_TREE
     exec "$$dev" private push "$$1" "$$2"
 
     """

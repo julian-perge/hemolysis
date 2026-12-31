@@ -14,16 +14,16 @@ priv const FINE: [str; 2] = [PUBLIC_NAME, PUBLIC_MAIL]
 priv fn pattern_of(words: Vec<str>) -> Option<regex.Matcher> fails { kit.Problem } {
     if words.is_empty() { fail kit.problem("there is no private word to search for") }
     let all = std.text.join(["(?:$word)" for word in words], "|")
-    let options = regex.CompileOptions { unicode: false, budget: .Runtime }
+    let options = regex.CompileOptions { unicode: false, budget: .Runtime, longest: true }
     .Some(regex.Matcher.compile("(?i)$all", options) catch { regex.Refused { .. } => fail kit.problem("a private word is no regular expression") })
 }
 
-/// A pattern for the text itself, and for a path with the other slashes or with doubled ones.
+/// A pattern for the text itself, and for a path with the other slashes or with doubled ones. "\<" and "\>" would be the ends of a word.
 priv fn literally(text: str) -> str {
     let out = ""
     for c in text.replace("\\", "/").chars() {
         if c == '/' { out.push("[/\\\\]+"); continue }
-        if c < 128 && !regex.is_word_scalar(c) { out.push("\\") }
+        if c < 128 && !regex.is_word_scalar(c) && c != '<' && c != '>' { out.push("\\") }
         std.text.push_scalar(mut out, c)
     }
     out
@@ -56,7 +56,7 @@ priv fn listed_words(path: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fa
     let bytes = kit.files.read(path)?
     let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail kit.problem("$path is no UTF-8 text, so nothing was searched") }
     if text.contains("\0") { fail kit.problem("$path is no UTF-8 text, so nothing was searched") }
-    let words = [line.trim() for line in text.replace("\u{feff}", "").lines() if line.trim() != "" && !line.trim().starts_with("#")]
+    let words = [line.trim() for line in text.replace("\u{feff}", "").replace("\r", "\n").lines() if line.trim() != "" && !line.trim().starts_with("#")]
     if words.is_empty() { fail kit.problem("$path has no word in it, so nothing was searched") }
     words
 }
@@ -80,12 +80,16 @@ priv fn is_fine(bytes: [u8], span: regex.Span) -> bool {
 }
 
 /// One line for each private word in the bytes that is not in `seen` yet, with the first place that has it.
+/// A match is the longest one at its place. When that one is fine, so are the shorter ones there, but another word can start at the next byte.
 priv fn new_words_in(words: Option<regex.Matcher>, place: str, bytes: [u8], mut seen: Vec<str>) -> Vec<str> {
     let found: Vec<str> = []
     let .Some(matcher) = words else { return found }
-    for span in regex.find_all_bytes(matcher, bytes).view_of() {
+    let at: u64 = 0
+    while matcher.find_bytes_at(bytes, at) is .Some(span) {
+        let is_public = is_fine(bytes, span)
+        at = if is_public { span.lo + 1 } else { std.num.max(span.hi, span.lo + 1) }
         let word = std.text.from_utf8_lossy(bytes[span.lo..span.hi])
-        if seen.contains(word) || is_fine(bytes, span) { continue }
+        if is_public || seen.contains(word) { continue }
         found.push("$place:${std.bytes.count_byte(bytes[..span.lo], '\n') + 1}: $word")
         seen.push(word)
     }
@@ -164,10 +168,12 @@ priv fn config(root: str, words: Vec<str>) -> str needs { std.sys.Process } fail
 
 /// The files in the answer of `git diff-tree`: for each commit its id, and for each file or folder that a parent does not have, ":MODE MODE ID ID KIND" and its name.
 /// The name of a folder is in the names of its files, which come right after it. Only an empty folder counts by itself.
+/// A file with several names gets the first one, but one that ends in .sla goes first, because it tells that the file is packed.
 priv fn files_of(changes: str) -> Added {
     let new = Added {}
     let cells = changes.split("\0")
-    let (names, blobs): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    let names: Set<str> = Set.new()
+    let blobs: Map<str, u64> = Map.new()
     let commit = ""
     let i: u64 = 0
     while i < cells.len() {
@@ -180,8 +186,15 @@ priv fn files_of(changes: str) -> Added {
         i += 2
         let is_folder = facts[1] == "040000"
         if is_folder && (facts[0] == ":040000" || (cells.get_cloned(i + 1) ?? "").starts_with("$name/")) { continue }
-        let is_file = !is_folder && facts[1] != "160000"
-        if is_file && blobs.insert(facts[3].clone()) { new.things.push(Thing { id: facts[3].clone(), place: "commit ${commit[..8]}, $name" }) }
+        if !is_folder && facts[1] != "160000" {
+            let place = "commit ${commit[..8]}, $name"
+            if blobs.lookup(facts[3]) is .Some(n) {
+                if name.ends_with(".sla") { new.things[n].place = place }
+            } else {
+                blobs.insert(facts[3].clone(), new.things.len())
+                new.things.push(Thing { id: facts[3].clone(), place })
+            }
+        }
         if names.insert(name.clone()) { new.names.push(name) }
     }
     new
@@ -199,7 +212,7 @@ priv fn added(root: str, remote: str, url: str, updates: Vec<Update>) -> Added n
     if is_tracked { for id in git_lines(root, ["for-each-ref", "--format=%(objectname)", "refs/remotes/$remote/"])? { range.push("^$id") } }
 
     let commits = git_lines(root, ["rev-list", "--reverse", "--stdin"], range)?
-    let changes = git(root, ["diff-tree", "--stdin", "-r", "-t", "-m", "--root", "--no-renames", "--diff-filter=d", "--raw", "--no-abbrev", "-z"], commits)?
+    let changes = git(root, ["diff-tree", "--stdin", "-r", "-t", "-m", "--root", "--no-renames", "--ignore-submodules=none", "--diff-filter=d", "--raw", "--no-abbrev", "-z"], commits)?
     let new = files_of(std.text.from_utf8_lossy(changes))
     for id in commits { new.things.push(Thing { id: id.clone(), place: "commit ${id[..8]}" }) }
     for line in git_lines(root, ["rev-list", "--objects", "--filter=object:type=tag", "--filter-provided-objects", "--stdin"], range)? {

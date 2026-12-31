@@ -74,6 +74,32 @@ test "a packed language file is searched under every name, and a broken one is r
     assert (try words_in_file(zanzibar(), "x86.sla", packed.slice(0, 9))) == .Err(kit.problem("x86.sla cannot be unpacked"))
 }
 
+test "a packed language file of an unknown version is searched, also when another name comes first" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let packed = std.bytes.of_str("sla\x05")
+        packed.append_move(std.compress.deflate.deflate_zlib(std.bytes.of_str("a\nzanzibar")))
+        for name in ["b.bin", "c.sla", "d.bin"] { kit.files.write("$root/$name", packed)? }
+        let id = committed(root, "two")?
+        assert found_in(root, id)? == ["commit ${id[..8]}, c.sla, unpacked:2: zanzibar"]
+    }
+}
+
+test "the name of a submodule is found, also when the working folder says to ignore it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let head = by_someone(root, ["rev-parse", "HEAD"])?
+        let tree = by_someone(root, ["mktree"], [], .Some("160000 commit $head\tzanzibar\n"))?
+        let id = by_someone(root, ["commit-tree", "-p", "origin/main", "-m", "two", tree])?
+        kit.files.write("$root/.gitmodules", std.bytes.of_str("[submodule \"m\"]\n\tpath = zanzibar\n\turl = ../m\n\tignore = all\n"))?
+        assert found_in(root, id)? == ["the name of zanzibar:1: zanzibar"]
+    }
+}
+
 test "a new name for a file that the remote has is found, in a merge too" {
     provide { std.sys.Host } {
         let folder = std.r#test.TempDir.with_prefix("dev")?
@@ -168,6 +194,8 @@ test "a word list that is missing, empty or in another encoding is refused" {
         assert (try listed_words("/words.txt")) == .Err(kit.problem("/words.txt is no UTF-8 text, so nothing was searched"))
         kit.files.write("/words.txt", std.bytes.of_str("\u{feff}zanzibar\r\n# a comment\n other \n"))?
         assert listed_words("/words.txt")? == ["zanzibar", "other"]
+        kit.files.write("/words.txt", std.bytes.of_str("# a comment\rzanzibar\rother\r"))?
+        assert listed_words("/words.txt")? == ["zanzibar", "other"]
     }
 }
 
@@ -191,10 +219,25 @@ test "the hook is written once for all worktrees, and never over another one" {
     }
 }
 
+test "a word in the public name hides no other word, in any order of the list" {
+    let text = std.bytes.of_str("by julian-perge <julian-perge@home.example>")
+    for (words, word) in [
+        (["ulian", "ulian-perge@home.example"], "ulian-perge@home.example")
+        (["ulian", "perge@home"], "perge@home")
+        (["julian-perge", "e@home"], "e@home")
+        (["ulian|ulian-perge@home", "perge"], "ulian-perge@home")
+        (["\\bperge\\b", "\\bperge@home\\b"], "perge@home")
+    ] {
+        assert words_in(pattern_of([words[0].clone(), words[1].clone()])?, "x", text) == ["x:1: $word"]
+        assert words_in(pattern_of([words[1].clone(), words[0].clone()])?, "x", text) == ["x:1: $word"]
+    }
+}
+
 test "a path is found with every kind of slash, and the public name and address are fine" {
     for text in ["D:/Homes/Zanzibar/x", "D:\\Homes\\Zanzibar", "\"D:\\\\Homes\\\\Zanzibar\""] {
         assert words_in(pattern_of([literally("D:/Homes/Zanzibar")])?, "x", std.bytes.of_str(text)).len() == 1
     }
+    for text in ["Zan <z@localhost>", "a+b (c) [d] {e} ^f$$ g|h * ?"] { assert words_in(pattern_of([literally(text)])?, "x", std.bytes.of_str(text)) == ["x:1: $text"] }
     assert words_in(zanzibar(), "x", std.bytes.of_str("https://github.com/julian-perge/a by julian-perge")).is_empty()
     assert words_in(zanzibar(), "x", std.bytes.of_str("julian-perge and Perge")) == ["x:1: Perge"]
     let public = pattern_of([literally(PUBLIC_NAME), literally(PUBLIC_MAIL)])?
