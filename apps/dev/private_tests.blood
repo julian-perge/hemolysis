@@ -1,0 +1,249 @@
+namespace dev
+
+priv fn zanzibar() -> Option<regex.Matcher> { pattern_of(["zanzibar", "perge"]) ?? .None }
+
+priv fn by_someone(root: str, words: Vec<str>, other: Vec<(str, str)> = [], stdin: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let all: Vec<str> = ["git", "-C", root.clone()]
+    all.append_cloned(words)
+    let env: Vec<(str, str)> = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]
+    for name in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
+        if !other.any({ pair => pair.0 == name }) { env.push((name.clone(), "someone@localhost")) }
+    }
+    env.append_cloned(other)
+    let done = kit.run.Start { words: all, env, stdin: stdin.clone() }.output()?
+    if !(done.status is .Code(0)) { fail kit.problem("${std.text.join(words, " ")}: ${done.stderr}") }
+    done.stdout.trim()
+}
+
+/// Commits all files of the folder, and returns the id of the commit.
+priv fn committed(root: str, message: str, other: Vec<(str, str)> = []) -> str needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let _ = by_someone(root, ["add", "--all"])?
+    let _ = by_someone(root, ["commit", "-q", "--allow-empty", "-m", message.clone()], other)?
+    by_someone(root, ["rev-parse", "HEAD"])?
+}
+
+/// A repo whose remote at "../bare" has its one commit.
+priv fn cloned(folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let root = "$folder/clone".replace("\\", "/")
+    kit.files.write("$root/a.txt", std.bytes.of_str("a\n"))?
+    let _ = by_someone(root, ["init", "-q", "-b", "main"])?
+    let _ = committed(root, "one")?
+    let _ = by_someone(root, ["remote", "add", "origin", "../bare"])?
+    let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
+    by_someone(root, ["tag", "on-remote"])?
+    root
+}
+
+/// What a push finds when the remote has the first commit, or `old`.
+priv fn found_in(root: str, id: str, name: str = "refs/heads/main", old: str = "") -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let there = if old == "" { by_someone(root, ["rev-parse", "on-remote"])? } else { old.clone() }
+    let updates: Vec<Update> = [Update { id: id.clone(), name: name.clone(), old: there }]
+    words_in_push(root, zanzibar(), updates, added(root, updates)?)?
+}
+
+test "a private word in a name, a text, a program or the commit is found" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        for (name, bytes, place) in [
+            ("src/of-zanzibar.txt", "b\n", "the name of src/of-zanzibar.txt:1: zanzibar")
+            ("src/b.txt", "one\ntwo ZANZIBAR\n", "COMMIT, src/b.txt:2: ZANZIBAR")
+            ("src/c.bin", "\0\x01zanzibar\0", "COMMIT, src/c.bin:1: zanzibar")
+            ("src/d.bin", "z\0a\0n\0z\0i\0b\0a\0r\0", "COMMIT, src/d.bin, without its zeros:1: zanzibar")
+        ] {
+            kit.files.write("$root/$name", std.bytes.of_str(bytes))?
+            let id = committed(root, "two")?
+            assert found_in(root, id)? == [place.replace("COMMIT", "commit ${id[..8]}")]
+            std.sys.Fs.remove("$root/$name")?
+            let later = committed(root, "three")?
+            assert found_in(root, later)? == found_in(root, id)?
+            let _ = by_someone(root, ["reset", "-q", "--hard", "origin/main"])?
+        }
+        for (message, variable) in [("for Zanzibar", "GIT_AUTHOR_NAME"), ("two", "GIT_AUTHOR_EMAIL"), ("two", "GIT_COMMITTER_NAME")] {
+            let id = committed(root, message, [(variable.clone(), if message == "two" { "of Zanzibar" } else { "someone" })])?
+            let found = found_in(root, id)?
+            assert found.len() == 1 && found[0].starts_with("commit ${id[..8]}:") && found[0].ends_with(": Zanzibar")
+            let _ = by_someone(root, ["reset", "-q", "--hard", "origin/main"])?
+        }
+        assert found_in(root, committed(root, "clean")?)?.is_empty()
+    }
+}
+
+test "a packed language file is searched under every name, and a broken one is refused" {
+    let packed = std.bytes.of_str("sla\x04")
+    packed.append_move(std.compress.deflate.deflate_zlib(std.bytes.of_str("a\nzanzibar")))
+    for name in ["x86.sla", "x86.bin"] { assert words_in_file(zanzibar(), name, packed)?.contains("$name, unpacked:2: zanzibar") }
+    assert (try words_in_file(zanzibar(), "x86.sla", packed.slice(0, 9))) == .Err(kit.problem("x86.sla cannot be unpacked"))
+}
+
+test "a packed language file of an unknown version is searched, also when another name comes first" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let packed = std.bytes.of_str("sla\x05")
+        packed.append_move(std.compress.deflate.deflate_zlib(std.bytes.of_str("a\nzanzibar")))
+        for name in ["b.bin", "c.sla", "d.bin"] { kit.files.write("$root/$name", packed)? }
+        let id = committed(root, "two")?
+        assert found_in(root, id)? == ["commit ${id[..8]}, c.sla, unpacked:2: zanzibar"]
+    }
+}
+
+test "the name of a submodule is found, also when the working folder says to ignore it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let head = by_someone(root, ["rev-parse", "HEAD"])?
+        let tree = by_someone(root, ["mktree"], [], .Some("160000 commit $head\tzanzibar\n"))?
+        let id = by_someone(root, ["commit-tree", "-p", "origin/main", "-m", "two", tree])?
+        kit.files.write("$root/.gitmodules", std.bytes.of_str("[submodule \"m\"]\n\tpath = zanzibar\n\turl = ../m\n\tignore = all\n"))?
+        assert found_in(root, id)? == ["the name of zanzibar:1: zanzibar"]
+    }
+}
+
+test "a new name for a file that the remote has is found, in a merge too" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        kit.files.write("$root/zanzibar.txt", kit.files.read("$root/a.txt")?)?
+        assert found_in(root, committed(root, "two")?)? == ["the name of zanzibar.txt:1: zanzibar"]
+        let _ = by_someone(root, ["reset", "-q", "--hard", "origin/main"])?
+        let _ = by_someone(root, ["checkout", "-q", "-b", "side"])?
+        let _ = committed(root, "side")?
+        let _ = by_someone(root, ["checkout", "-q", "main"])?
+        let _ = by_someone(root, ["merge", "-q", "--no-ff", "--no-commit", "side"])?
+        let _ = by_someone(root, ["mv", "a.txt", "zanzibar.txt"])?
+        assert found_in(root, committed(root, "merge")?)? == ["the name of zanzibar.txt:1: zanzibar"]
+    }
+}
+
+test "the name of a folder is found once, also when nothing is in it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        kit.files.write("$root/zanzibar/b.txt", std.bytes.of_str("b\n"))?
+        assert found_in(root, committed(root, "two")?)? == ["the name of zanzibar/b.txt:1: zanzibar"]
+        let empty = by_someone(root, ["mktree"], [], .Some(""))?
+        let inner = by_someone(root, ["mktree"], [], .Some("040000 tree $empty\tof-zanzibar\n"))?
+        let outer = by_someone(root, ["mktree"], [], .Some("040000 tree $inner\tsrc\n"))?
+        let id = by_someone(root, ["commit-tree", "-p", "origin/main", "-m", "two", outer])?
+        assert found_in(root, id)? == ["the name of src/of-zanzibar:1: zanzibar"]
+    }
+}
+
+test "a tag and the name of a branch are searched, also when the remote has the commit" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let head = by_someone(root, ["rev-parse", "HEAD"])?
+        assert found_in(root, head, "refs/heads/new")?.is_empty()
+        assert found_in(root, head, "refs/heads/zanzibar")? == ["the name of refs/heads/zanzibar:1: zanzibar"]
+        let _ = by_someone(root, ["tag", "-a", "-m", "Zanzibar", "v1"])?
+        let _ = by_someone(root, ["tag", "-a", "-m", "around", "v2", "v1"])?
+        let inner = by_someone(root, ["rev-parse", "v1"])?
+        assert found_in(root, by_someone(root, ["rev-parse", "v2"])?, "refs/tags/v2")? == ["tag ${inner[..8]}:6: Zanzibar"]
+        assert (try found_in(root, by_someone(root, ["rev-parse", "HEAD^{tree}"])?)) is .Err(_)
+    }
+}
+
+test "only what the remote says it has is not searched again, whatever the tracking refs say" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let old = committed(root, "Zanzibar")?
+        let new = committed(root, "clean")?
+        let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", new.clone()])?
+        assert found_in(root, new)? == ["commit ${old[..8]}:6: Zanzibar"]
+        assert found_in(root, new, "refs/heads/main", old)?.is_empty()
+        for unknown in ["0000000000000000000000000000000000000000", "c9ec1ff0000000000000000000000000000000aa"] {
+            assert found_in(root, new, "refs/heads/main", unknown)? == ["commit ${old[..8]}:6: Zanzibar"]
+        }
+    }
+}
+
+test "a commit that a graft hides is searched" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let first = by_someone(root, ["rev-parse", "HEAD"])?
+        let hidden = committed(root, "Zanzibar")?
+        let last = committed(root, "clean")?
+        kit.files.write("$root/.git/info/grafts", std.bytes.of_str("$last $first\n"))?
+        assert found_in(root, last)? == ["commit ${hidden[..8]}:6: Zanzibar"]
+    }
+}
+
+test "a ref that goes adds nothing, and a line that git does not write is refused" {
+    let (zeros, id) = ("0000000000000000000000000000000000000000", "c9ec1ff0000000000000000000000000000000aa")
+    let found = updates_of("(delete) $zeros refs/heads/old $id\nHEAD@{1 day ago} $id refs/heads/new $zeros\n")?
+    assert found.len() == 1 && found[0].id == id && found[0].name == "refs/heads/new" && found[0].old == zeros
+    assert (try updates_of("refs/heads/main $id\n")) is .Err(_)
+}
+
+test "a word list that is missing, empty or in another encoding is refused" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home")])?) } {
+        assert (try listed_words("/words.txt")) == .Err(kit.problem("/words.txt is not there, so nothing was searched: write the private words into it, one in each line"))
+        for text in ["", "\n  \n", "# zanzibar\n\n  # another\n"] {
+            kit.files.write("/words.txt", std.bytes.of_str(text))?
+            assert (try listed_words("/words.txt")) == .Err(kit.problem("/words.txt has no word in it, so nothing was searched"))
+        }
+        kit.files.write("/words.txt", std.bytes.of_str("z\0a\0n\0"))?
+        assert (try listed_words("/words.txt")) == .Err(kit.problem("/words.txt is no UTF-8 text, so nothing was searched"))
+        kit.files.write("/words.txt", std.bytes.of_str("\u{feff}zanzibar\r\n# a comment\n other \n"))?
+        assert listed_words("/words.txt")? == ["zanzibar", "other"]
+        kit.files.write("/words.txt", std.bytes.of_str("# a comment\rzanzibar\rother\r"))?
+        assert listed_words("/words.txt")? == ["zanzibar", "other"]
+    }
+}
+
+test "the hook is written once for all worktrees, and never over another one" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let hook = "$root/.git/hooks/pre-push"
+        kit.files.write(hook, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        assert (try install_hook(root)) is .Err(_)
+        assert kit.files.read_text(hook)? == "#!/bin/sh\nexit 0\n" && config(root, ["--local", "user.name"])? == ""
+        std.sys.Fs.remove(hook)?
+        let tree = "$root/.claude/worktrees/w"
+        let _ = by_someone(root, ["worktree", "add", "-q", "--detach", tree.clone()])?
+        assert install_hook(tree)? == 0
+        let before = (kit.files.read_text(hook)?, kit.files.read_text("$root/.git/config")?)
+        assert install_hook(root)? == 0
+        assert before == (hook_text(), kit.files.read_text("$root/.git/config")?)
+        assert config(root, ["--local", "user.email"])? == PUBLIC_MAIL
+    }
+}
+
+test "a word in the public name hides no other word, in any order of the list" {
+    let text = std.bytes.of_str("by julian-perge <julian-perge@home.example>")
+    for (words, word) in [
+        (["ulian", "ulian-perge@home.example"], "ulian-perge@home.example")
+        (["ulian", "perge@home"], "perge@home")
+        (["julian-perge", "e@home"], "e@home")
+        (["ulian|ulian-perge@home", "perge"], "ulian-perge@home")
+        (["\\bperge\\b", "\\bperge@home\\b"], "perge@home")
+    ] {
+        assert words_in(pattern_of([words[0].clone(), words[1].clone()])?, "x", text) == ["x:1: $word"]
+        assert words_in(pattern_of([words[1].clone(), words[0].clone()])?, "x", text) == ["x:1: $word"]
+    }
+}
+
+test "a path is found with every kind of slash, and the public name and address are fine" {
+    for text in ["D:/Homes/Zanzibar/x", "D:\\Homes\\Zanzibar", "\"D:\\\\Homes\\\\Zanzibar\""] {
+        assert words_in(pattern_of([literally("D:/Homes/Zanzibar")])?, "x", std.bytes.of_str(text)).len() == 1
+    }
+    for text in ["Zan <z@localhost>", "a+b (c) [d] {e} ^f$$ g|h * ?"] { assert words_in(pattern_of([literally(text)])?, "x", std.bytes.of_str(text)) == ["x:1: $text"] }
+    assert words_in(zanzibar(), "x", std.bytes.of_str("https://github.com/julian-perge/a by julian-perge")).is_empty()
+    assert words_in(zanzibar(), "x", std.bytes.of_str("julian-perge and Perge")) == ["x:1: Perge"]
+    let public = pattern_of([literally(PUBLIC_NAME), literally(PUBLIC_MAIL)])?
+    assert words_in(public, "x", std.bytes.of_str("$PUBLIC_NAME <$PUBLIC_MAIL>")).is_empty()
+}

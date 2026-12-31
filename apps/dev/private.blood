@@ -1,39 +1,41 @@
-/// The search for private words in a folder that others will see: the names of its files, what is in them, and its commit.
+/// `dev private` searches what others will see for private words: what a push adds to a remote, or the text of an issue.
 /// The words are not in this repo. They come from this computer, and from the file run/private-words.txt of "ref".
 namespace dev
 
 priv const WORDS_FILE: str = "run/private-words.txt"
 
-/// These may stand in a public file, although a private word is a part of them.
-priv const FINE: [(str, str); 1] = [
-    ("julian-perge", "the public name on GitHub, of the author and in the addresses of public repos")
-]
+priv const PUBLIC_NAME: str = "julian-perge"
+
+priv const PUBLIC_MAIL: str = "julian-perge@users.noreply.github.com"
+
+/// These may stand in a public text, although a private word is a part of them or the same.
+priv const FINE: [str; 2] = [PUBLIC_NAME, PUBLIC_MAIL]
 
 priv fn pattern_of(words: Vec<str>) -> Option<regex.Matcher> fails { kit.Problem } {
     if words.is_empty() { fail kit.problem("there is no private word to search for") }
     let all = std.text.join(["(?:$word)" for word in words], "|")
-    let options = regex.CompileOptions { unicode: false, budget: .Runtime }
+    let options = regex.CompileOptions { unicode: false, budget: .Runtime, longest: true }
     .Some(regex.Matcher.compile("(?i)$all", options) catch { regex.Refused { .. } => fail kit.problem("a private word is no regular expression") })
 }
 
-/// A pattern for the text itself, and for a path with the other slashes or with doubled ones.
+/// A pattern for the text itself, and for a path with the other slashes or with doubled ones. "\<" and "\>" would be the ends of a word.
 priv fn literally(text: str) -> str {
     let out = ""
     for c in text.replace("\\", "/").chars() {
         if c == '/' { out.push("[/\\\\]+"); continue }
-        if c < 128 && !regex.is_word_scalar(c) { out.push("\\") }
+        if c < 128 && !regex.is_word_scalar(c) && c != '<' && c != '>' { out.push("\\") }
         std.text.push_scalar(mut out, c)
     }
     out
 }
 
-/// What tells who and where this computer is.
+/// What tells who and where this computer is. The checkout has the public name and address, so the private ones are those of all other repos.
 priv fn computer_words(set: settings.Settings) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
     let texts: Vec<str> = [kit.path.home()]
     for name in ["USERNAME", "USER", "LOGNAME", "USERPROFILE", "COMPUTERNAME"] { texts.push(std.sys.Env.var(name) ?? "") }
     texts.push(kit.run.text(["hostname"])?.split(".")[0].clone())
     for name in ["user.name", "user.email"] {
-        let value = kit.run.output_in(["git", "config", name.clone()], set.root)?.stdout.trim()
+        let value = config(set.root, ["--global", "--includes", name.clone()])?
         texts.push(value.split("@")[0].clone())
         texts.push(value)
     }
@@ -48,19 +50,25 @@ priv fn computer_words(set: settings.Settings) -> Vec<str> needs { std.sys.Env, 
     words
 }
 
-/// One word or regular expression in each line. A line that starts with # is a comment.
-priv fn listed_words(text: str) -> Vec<str> { [line.trim() for line in text.lines() if line.trim() != "" && !line.trim().starts_with("#")] }
+/// The words of the file, one word or regular expression in each line. A line that starts with # is a comment.
+priv fn listed_words(path: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    if !kit.path.is_there(path) { fail kit.problem("$path is not there, so nothing was searched: write the private words into it, one in each line") }
+    let bytes = kit.files.read(path)?
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail kit.problem("$path is no UTF-8 text, so nothing was searched") }
+    if text.contains("\0") { fail kit.problem("$path is no UTF-8 text, so nothing was searched") }
+    let words = [line.trim() for line in text.replace("\u{feff}", "").replace("\r", "\n").lines() if line.trim() != "" && !line.trim().starts_with("#")]
+    if words.is_empty() { fail kit.problem("$path has no word in it, so nothing was searched") }
+    words
+}
 
 priv fn private_words(set: settings.Settings) -> Option<regex.Matcher> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
-    let path = "${set.reference.value}/$WORDS_FILE"
-    if !kit.path.is_there(path) { fail kit.problem("$path is not there: write the private words into it, one in each line") }
-    let words = computer_words(set)?
-    words.append_move(listed_words(kit.files.read_text(path)?))
+    let words = listed_words("${set.reference.value}/$WORDS_FILE")?
+    words.append_move(computer_words(set)?)
     pattern_of(words)?
 }
 
 priv fn is_fine(bytes: [u8], span: regex.Span) -> bool {
-    for (text, _) in FINE {
+    for text in FINE {
         let from = span.lo - std.num.min(span.lo, text.len())
         let to = std.num.min(span.hi + text.len(), bytes.len())
         for at in from..to {
@@ -71,75 +79,189 @@ priv fn is_fine(bytes: [u8], span: regex.Span) -> bool {
     false
 }
 
-/// One line for each private word in the bytes, with the first place that has it.
-priv fn words_in(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<str> {
+/// One line for each private word in the bytes that is not in `seen` yet, with the first place that has it.
+/// A match is the longest one at its place. When that one is fine, so are the shorter ones there, but another word can start at the next byte.
+priv fn new_words_in(words: Option<regex.Matcher>, place: str, bytes: [u8], mut seen: Vec<str>) -> Vec<str> {
     let found: Vec<str> = []
     let .Some(matcher) = words else { return found }
-    let seen: Vec<str> = []
-    for span in regex.find_all_bytes(matcher, bytes).view_of() {
+    let at: u64 = 0
+    while matcher.find_bytes_at(bytes, at) is .Some(span) {
+        let is_public = is_fine(bytes, span)
+        at = if is_public { span.lo + 1 } else { std.num.max(span.hi, span.lo + 1) }
         let word = std.text.from_utf8_lossy(bytes[span.lo..span.hi])
-        if seen.contains(word) || is_fine(bytes, span) { continue }
+        if is_public || seen.contains(word) { continue }
         found.push("$place:${std.bytes.count_byte(bytes[..span.lo], '\n') + 1}: $word")
         seen.push(word)
     }
     found
 }
 
-priv fn words_in_file(words: Option<regex.Matcher>, name: str, bytes: [u8]) -> Vec<str> fails { kit.Problem } {
-    let found = words_in(words, "the name of $name", std.bytes.of_str(name))
-    found.append_move(words_in(words, name, bytes))
+priv fn words_in(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<str> {
+    let seen: Vec<str> = []
+    new_words_in(words, place, bytes, mut seen)
+}
+
+/// The same for all that a file holds, also in the texts of a program and in a packed file.
+priv fn words_in_file(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<str> fails { kit.Problem } {
+    let seen: Vec<str> = []
+    let found = new_words_in(words, place, bytes, mut seen)
     // Programs of Windows hold texts as UTF-16, which has a zero behind each of these letters.
     if std.bytes.count_byte(bytes, 0) > 0 {
         let letters = [c for c in bytes if c != 0]
-        found.append_move(words_in(words, "$name, without its zeros", letters))
+        found.append_move(new_words_in(words, "$place, without its zeros", letters, mut seen))
     }
-    // A language file of Ghidra is four bytes and a zlib stream.
-    if name.ends_with(".sla") && bytes.len() > 4 {
+    // A language file of Ghidra is four bytes and a zlib stream. It can have another name in an older commit.
+    if bytes.len() > 4 && (place.ends_with(".sla") || std.bytes.starts_with(bytes, std.bytes.of_str("sla\x04"))) {
         let options = std.compress.deflate.Options { max_out: 1_073_741_824 }
-        let unpacked = std.compress.deflate.inflate_zlib(bytes[4..], options) catch { _ => fail kit.problem("$name cannot be unpacked") }
-        found.append_move(words_in(words, "$name, unpacked", unpacked))
+        let unpacked = std.compress.deflate.inflate_zlib(bytes[4..], options) catch { _ => fail kit.problem("$place cannot be unpacked") }
+        found.append_move(new_words_in(words, "$place, unpacked", unpacked, mut seen))
     }
     found
 }
 
-/// Runs git without the settings and the time zone of this computer.
-priv fn git(folder: str, words: Vec<str>, env: Vec<(str, str)> = [], stdin: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
-    let all: Vec<str> = ["git", "-C", folder.clone()]
+/// A ref that a push makes or moves on the remote. `old` is what the remote said it has there, in the connection of this push, and only zeros for a new ref.
+priv struct Update { id: str, name: str, old: str }
+
+/// The lines that git gives a pre-push hook: local ref, local id, remote ref, remote id. The local ref is what the user typed, and can have spaces.
+/// A ref that goes has only zeros as its local id, and adds nothing.
+priv fn updates_of(said: str) -> Vec<Update> fails { kit.Problem } {
+    let all: Vec<Update> = []
+    for line in said.lines() {
+        let cells = line.split(" ")
+        let n = cells.len()
+        if n < 4 { fail kit.problem("'$line' is no line that git gives a pre-push hook") }
+        if cells[n - 3].replace("0", "") != "" { all.push(Update { id: cells[n - 3].clone(), name: cells[n - 2].clone(), old: cells[n - 1].clone() }) }
+    }
+    all
+}
+
+/// Something in git that a push adds: a commit, a tag or what a file holds.
+priv struct Thing { id: str, place: str }
+
+/// What a push adds. A file that only gets another name adds a name.
+priv struct Added { things: Vec<Thing> = [], names: Vec<str> = [] }
+
+/// Runs git on lines of input, and returns every byte that it writes. It sees the real commits, not those that a replacement or a graft shows.
+priv fn git(root: str, words: Vec<str>, input: Vec<str> = []) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let out = std.fs_ops.TempFile.create("dev-private") catch { e => fail broken(e) }
+    defer std.fs_ops.TempFile.remove(move out)
+    let all: Vec<str> = ["git", "-C", root.clone()]
     all.append_cloned(words)
-    let variables: Vec<(str, str)> = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("TZ", "UTC0")]
-    variables.append_cloned(env)
-    let done = kit.run.Start { words: all, env: variables, stdin: stdin.clone() }.output()?
-    if !(done.status is .Code(0)) { fail kit.problem("git ${std.text.join(words, " ")}: ${done.stderr.trim()}") }
+    let stdin = std.text.join(["$line\n" for line in input], "")
+    let exit = run_filter(Filter { words: all, stdin, out: out.path(), env: [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "/dev/null"), ("GIT_ADVICE", "0")] })?
+    if !(exit is .Code(0)) { fail kit.problem("git ${std.text.join(words, " ")} ended with $exit, so not all was searched") }
+    kit.files.read(out.path())?
+}
+
+priv fn git_lines(root: str, words: Vec<str>, input: Vec<str> = []) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    std.text.from_utf8_lossy(git(root, words, input)?).lines()
+}
+
+/// The value of a setting of git, or nothing when it is not set.
+priv fn config(root: str, words: Vec<str>) -> str needs { std.sys.Process } fails { kit.Problem } {
+    let all: Vec<str> = ["git", "config"]
+    all.append_cloned(words)
+    let done = kit.run.output_in(all, root)?
+    if !(done.status is .Code(0) | .Code(1)) { fail kit.problem("${std.text.join(all, " ")}: ${done.stderr.trim()}") }
     done.stdout.trim()
 }
 
-/// The history has to be one commit with exactly the files of the folder, and git may keep nothing else.
-priv fn wrong_history(folder: str, words: Option<regex.Matcher>) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
-    let wrong: Vec<str> = []
-    let commits: u64 = 0
-    for line in git(folder, ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)"])?.lines() {
-        let cells = line.trim().split(" ")
-        if cells[0] == "commit" { commits += 1 }
-        if cells[0] != "commit" && cells[0] != "tag" { continue }
-        let text = git(folder, ["cat-file", "-p", cells[1].clone()])?
-        wrong.append_move(words_in(words, "${cells[0]} ${cells[1][..8]}", std.bytes.of_str(text)))
+/// The files in the answer of `git diff-tree`: for each commit its id, and for each file or folder that a parent does not have, ":MODE MODE ID ID KIND" and its name.
+/// The name of a folder is in the names of its files, which come right after it. Only an empty folder counts by itself.
+/// A file with several names gets the first one, but one that ends in .sla goes first, because it tells that the file is packed.
+priv fn files_of(changes: str) -> Added {
+    let new = Added {}
+    let cells = changes.split("\0")
+    let names: Set<str> = Set.new()
+    let blobs: Map<str, u64> = Map.new()
+    let commit = ""
+    let i: u64 = 0
+    while i < cells.len() {
+        if !cells[i].starts_with(":") {
+            commit = cells[i].clone()
+            i += 1
+            continue
+        }
+        let (facts, name) = (cells[i].split(" "), cells[i + 1].clone())
+        i += 2
+        let is_folder = facts[1] == "040000"
+        if is_folder && (facts[0] == ":040000" || (cells.get_cloned(i + 1) ?? "").starts_with("$name/")) { continue }
+        if !is_folder && facts[1] != "160000" {
+            let place = "commit ${commit[..8]}, $name"
+            if blobs.lookup(facts[3]) is .Some(n) {
+                if name.ends_with(".sla") { new.things[n].place = place }
+            } else {
+                blobs.insert(facts[3].clone(), new.things.len())
+                new.things.push(Thing { id: facts[3].clone(), place })
+            }
+        }
+        if names.insert(name.clone()) { new.names.push(name) }
     }
-    if commits != 1 { wrong.push("$commits commits, not one") }
-    for line in git(folder, ["fsck", "--unreachable", "--no-reflogs", "--no-progress"])?.lines() { wrong.push(line.trim()) }
-    for line in git(folder, ["status", "--porcelain", "--untracked-files=all"])?.lines() { wrong.push("not as in the commit: ${line.trim()}") }
-    wrong
+    new
 }
 
-/// The number of files, and every place below the folder that has a private word.
-priv fn search(folder: str, words: Option<regex.Matcher>) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
-    let found: Vec<str> = []
-    let count: u64 = 0
-    for name in files_in(folder)? {
-        // They are packed. wrong_history reads the commit, and finds each blob that is no file of the folder.
-        if name.starts_with(".git/objects/") { continue }
-        count += 1
-        found.append_move(words_in_file(words, name, kit.files.read("$folder/$name")?)?)
+/// Every commit, tag and file that the refs reach and that their old places on the remote do not. A new ref has no old place, so all that it reaches counts.
+/// Neither the tracking refs nor a question to the address would do: both can describe another repo than the one that gets the push.
+priv fn added(root: str, updates: Vec<Update>) -> Added needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let kinds = git_lines(root, ["cat-file", "--batch-check=%(objecttype)"], ["${one.id}^{}" for one in updates])?
+    for i in 0..updates.len() {
+        if kinds.get_cloned(i) != .Some("commit") { fail kit.problem("${updates[i].name} would be no commit and no tag of one, and nothing else is searched") }
     }
-    if kit.path.is_there("$folder/.git") { found.append_move(wrong_history(folder, words)?) }
-    (count, found)
+    let range = [one.id.clone() for one in updates]
+    let old = git_lines(root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], [one.old.clone() for one in updates])?
+    for line in old { if line.ends_with(" commit") || line.ends_with(" tag") { range.push("^${line.split(" ")[0]}") } }
+
+    let commits = git_lines(root, ["rev-list", "--reverse", "--stdin"], range)?
+    let changes = git(root, ["diff-tree", "--stdin", "-r", "-t", "-m", "--root", "--no-renames", "--ignore-submodules=none", "--diff-filter=d", "--raw", "--no-abbrev", "-z"], commits)?
+    let new = files_of(std.text.from_utf8_lossy(changes))
+    for id in commits { new.things.push(Thing { id: id.clone(), place: "commit ${id[..8]}" }) }
+    for line in git_lines(root, ["rev-list", "--objects", "--filter=object:type=tag", "--filter-provided-objects", "--stdin"], range)? {
+        let id = line.split(" ")[0].clone()
+        new.things.push(Thing { place: "tag ${id[..8]}", id })
+    }
+    new
+}
+
+/// Every place in what the push adds that has a private word. For each thing, git gives "ID KIND SIZE", its bytes and a line end.
+priv fn words_in_push(root: str, words: Option<regex.Matcher>, updates: Vec<Update>, new: Added) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let found: Vec<str> = []
+    for one in updates { found.append_move(words_in(words, "the name of ${one.name}", std.bytes.of_str(one.name))) }
+    for name in new.names { found.append_move(words_in(words, "the name of $name", std.bytes.of_str(name))) }
+    let answer = git(root, ["cat-file", "--batch"], [thing.id.clone() for thing in new.things])?
+    let all = answer.view_of()
+    let at: u64 = 0
+    for thing in new.things {
+        let line = std.bytes.find_byte(all, at, all.len(), '\n')
+        let head = std.text.from_utf8_lossy(all[at..line]).split(" ")
+        let size = if head.len() == 3 && head[0] == thing.id { std.num.parse_u64(head[2]) ?? std.u64.MAX } else { std.u64.MAX }
+        if size >= all.len() - line { fail kit.problem("git does not give ${thing.place}, so not all was searched") }
+        found.append_move(words_in_file(words, thing.place, all[line + 1..line + 1 + size])?)
+        at = line + size + 2
+    }
+    found
+}
+
+priv fn told(found: Vec<str>, good: str) -> u8 needs { std.sys.Stdio } fails { kit.Problem } {
+    for line in found { kit.say(line)? }
+    if !found.is_empty() { fail kit.problem("this must not be public, because it has private words (${found.len()} found)") }
+    kit.say(good)?
+    0
+}
+
+priv fn read_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } fails { kit.Problem } {
+    std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { e => fail broken(e) }
+}
+
+priv fn private_push(set: settings.Settings) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let updates = updates_of(std.text.from_utf8_lossy(read_stdin()?))?
+    if updates.is_empty() { return told([], "the push adds nothing")? }
+    let words = private_words(set)?
+    let new = added(set.root, updates)?
+    told(words_in_push(set.root, words, updates, new)?, "no private word in the ${new.things.len()} commits, tags and files of the push")?
+}
+
+priv fn private_text(set: settings.Settings, file: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let words = private_words(set)?
+    let (place, bytes) = if file == "-" { ("stdin", read_stdin()?) } else { (file.clone(), kit.files.read(file)?) }
+    told(words_in_file(words, place, bytes)?, "no private word in $place")?
 }
