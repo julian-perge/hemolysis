@@ -28,14 +28,15 @@ priv fn cloned(folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     kit.files.write("$root/a.txt", std.bytes.of_str("a\n"))?
     let _ = by_someone(root, ["init", "-q", "-b", "main"])?
     let _ = committed(root, "one")?
+    let _ = by_someone(root, ["init", "-q", "--bare", "../bare"])?
     let _ = by_someone(root, ["remote", "add", "origin", "../bare"])?
-    let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
+    let _ = by_someone(root, ["push", "-q", "origin", "main"])?
     root
 }
 
-priv fn found_in(root: str, id: str, name: str = "refs/heads/main", remote: str = "origin", url: str = "../bare") -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+priv fn found_in(root: str, id: str, name: str = "refs/heads/main", url: str = "../bare") -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
     let updates: Vec<Update> = [Update { id: id.clone(), name: name.clone() }]
-    words_in_push(root, zanzibar(), updates, added(root, remote, url, updates)?)?
+    words_in_push(root, zanzibar(), updates, added(root, url, updates)?)?
 }
 
 test "a private word in a name, a text, a program or the commit is found" {
@@ -148,18 +149,20 @@ test "a tag and the name of a branch are searched, also when the remote has the 
     }
 }
 
-test "what the remote has is not searched again, and a remote without tracking refs has nothing" {
+test "only what the address has now is not searched again, whatever the tracking refs say" {
     provide { std.sys.Host } {
         let folder = std.r#test.TempDir.with_prefix("dev")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = cloned(folder.path())?
         let old = committed(root, "Zanzibar")?
-        let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
         let new = committed(root, "clean")?
-        assert found_in(root, new)?.is_empty()
-        assert found_in(root, new, "refs/heads/main", "../bare")? == ["commit ${old[..8]}:6: Zanzibar"]
-        assert found_in(root, new, "refs/heads/main", "other")? == ["commit ${old[..8]}:6: Zanzibar"]
-        assert found_in(root, new, "refs/heads/main", "origin", "../another")? == ["commit ${old[..8]}:6: Zanzibar"]
+        let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", old.clone()])?
+        assert found_in(root, new)? == ["commit ${old[..8]}:6: Zanzibar"]
+        let _ = by_someone(root, ["init", "-q", "--bare", "../another"])?
+        let _ = by_someone(root, ["push", "-q", "../another", "$old:refs/heads/main"])?
+        assert found_in(root, new, "refs/heads/main", "../another")?.is_empty()
+        assert found_in(root, new)? == ["commit ${old[..8]}:6: Zanzibar"]
+        assert (try found_in(root, new, "refs/heads/main", "../nowhere")) is .Err(_)
     }
 }
 

@@ -38,8 +38,8 @@ priv const USAGE: str = """
       backup     a bundle of all refs into the folder "backup" of the settings, verified. The last 5 stay
       private    refuses private words: those in run/private-words.txt of "ref", and the names of this computer and its user.
                  Exit code 1 when one is found, or when the search cannot be made
-                 push REMOTE URL  what a push adds: commits, tags, files and names that the tracking refs of REMOTE do not
-                                have. git gives the refs on stdin
+                 push REMOTE URL  what a push adds: commits, tags, files and names that URL does not have now. git gives
+                                the refs on stdin
                  text FILE      a text, before it goes into an issue or a pull request. "-" is stdin
                  install        writes the pre-push hook that runs push, for all worktrees of this checkout, and gives
                                 the checkout the public name and mail address
@@ -51,7 +51,9 @@ priv fn run(args: Vec<str>) -> u8
     let command = if args.is_empty() { "" } else { args[0].clone() }
     let set = settings.here()
     if set.problem != "" { fail kit.problem(set.problem) }
-    if !kit.path.is_there("${set.root}/workspace.blood") { fail kit.problem("${set.root} is in no checkout of hemolysis") }
+    // The hook runs in the main checkout, whose branch can have none of hemo's files.
+    let is_hook = command == "private" && args.len() == 4
+    if !is_hook && !kit.path.is_there("${set.root}/workspace.blood") { fail kit.problem("${set.root} is in no checkout of hemolysis") }
     match command {
         "check" => check(set, memory.bytes(), args.slice(1, args.len()))?,
         "step" if args.len() == 3 => step(set, args[1], args[2])?,

@@ -200,16 +200,21 @@ priv fn files_of(changes: str) -> Added {
     new
 }
 
-/// Every commit, tag and file that the refs reach and the tracking refs of the remote do not.
-/// The tracking refs tell what the address has that git fetches from. A push to another address, or to a URL without a remote, has none.
-priv fn added(root: str, remote: str, url: str, updates: Vec<Update>) -> Added needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+/// The commits and tags that the address of the push has now, of those that this repo knows. The tracking refs can be those of another address.
+priv fn there_already(root: str, url: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let ids = [line.split("\t")[0].clone() for line in git_lines(root, ["ls-remote", "--quiet", "--", url.clone()])?]
+    let known = git_lines(root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], ids)?
+    [line.split(" ")[0].clone() for line in known if line.ends_with(" commit") || line.ends_with(" tag")]
+}
+
+/// Every commit, tag and file that the refs reach and that the address of the push does not have.
+priv fn added(root: str, url: str, updates: Vec<Update>) -> Added needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
     let kinds = git_lines(root, ["cat-file", "--batch-check=%(objecttype)"], ["${one.id}^{}" for one in updates])?
     for i in 0..updates.len() {
         if kinds.get_cloned(i) != .Some("commit") { fail kit.problem("${updates[i].name} would be no commit and no tag of one, and nothing else is searched") }
     }
     let range = [one.id.clone() for one in updates]
-    let is_tracked = remote != url && git_lines(root, ["ls-remote", "--get-url", remote.clone()])? == [url.clone()]
-    if is_tracked { for id in git_lines(root, ["for-each-ref", "--format=%(objectname)", "refs/remotes/$remote/"])? { range.push("^$id") } }
+    for id in there_already(root, url)? { range.push("^$id") }
 
     let commits = git_lines(root, ["rev-list", "--reverse", "--stdin"], range)?
     let changes = git(root, ["diff-tree", "--stdin", "-r", "-t", "-m", "--root", "--no-renames", "--ignore-submodules=none", "--diff-filter=d", "--raw", "--no-abbrev", "-z"], commits)?
@@ -256,7 +261,7 @@ priv fn private_push(set: settings.Settings, remote: str, url: str) -> u8 needs 
     let updates = updates_of(std.text.from_utf8_lossy(read_stdin()?))?
     if updates.is_empty() { return told([], "the push adds nothing")? }
     let words = private_words(set)?
-    let new = added(set.root, remote, url, updates)?
+    let new = added(set.root, url, updates)?
     told(words_in_push(set.root, words, updates, new)?, "no private word in the ${new.things.len()} commits, tags and files that $remote does not have")?
 }
 
