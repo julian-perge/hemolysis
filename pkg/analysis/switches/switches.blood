@@ -1,0 +1,111 @@
+namespace analysis.switches
+
+// Jumps through a table. The engine finds where they go, and it needs the bodies of the functions for that, which need the targets of the jumps. So both are
+// made again until the tables stay the same.
+
+pub struct Settled {
+    /// In order of address.
+    pub tables: Vec<program.engine.JumpTable> = []
+    /// How often the engine was asked. The last time it gave nothing new.
+    pub rounds: u32 = 0
+    /// The jumps whose table still changed in the last round. Empty unless `MOST_ROUNDS` ended the search.
+    pub unsettled: Vec<u64> = []
+    /// The functions that the engine could not read in the last round, and why.
+    pub failed: Vec<(u64, str)> = []
+}
+
+/// The game takes 2 rounds. Two tables that make each other come and go would take rounds without end.
+pub const MOST_ROUNDS: u32 = 10
+
+/// Fill in the bodies of `p` and what follows from them, and find all tables. `tell` puts facts into `p` that depend on the bodies, after each time that they
+/// were made.
+pub fn settle(env: ir.Env, mut c: analysis.body.Code, mut p: program.Program, tell: (mut program.Program) -> ()) -> Settled needs { std.tasks.Tasks } fails { program.engine.Failed } {
+    c.read(env.code[0], p)
+    repeat<program.engine.Failed>(env.code[0], mut c, mut p, tell) { code, facts, mut failed => find(env, code, facts, mut failed)? }?
+}
+
+priv fn repeat<E>(
+    s: sleigh.Sla,
+    mut c: analysis.body.Code,
+    mut p: program.Program,
+    tell: (mut program.Program) -> (),
+    ask: (analysis.body.Code, program.Program, mut Vec<(u64, str)>) -> Vec<program.engine.JumpTable> fails E,
+) -> Settled fails E {
+    let r = Settled {}
+    loop {
+        let jumps: Map<u64, Vec<u64>> = Map.new()
+        for t in r.tables { jumps.insert(t.at, targets(t)) }
+        c.fill(s, jumps, mut p)
+        tell(mut p)
+        if r.rounds > 0 && r.unsettled.is_empty() || r.rounds == MOST_ROUNDS { return r }
+        r.rounds += 1
+        r.failed.clear()
+        let found = ask(c, p, mut r.failed)?
+        r.unsettled = changed(r.tables, found)
+        r.tables = move found
+    }
+}
+
+/// Where a jump goes. The place for all other values is none of them, because the jump does not go there: the comparison before it does.
+pub fn targets(t: program.engine.JumpTable) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.to.len() { if !is_default(t, i) && !out.contains(t.to[i]) { out.push(t.to[i]) } }
+    out
+}
+/// DecompilerSwitchAnalysisCmd.isDefaultCase: the first place without a value.
+priv fn is_default(t: program.engine.JumpTable, i: u64) -> bool { i == t.values.len() }
+
+/// Ask the engine about every function with a jump that no instruction explains.
+priv fn find(env: ir.Env, c: analysis.body.Code, p: program.Program, mut failed: Vec<(u64, str)>) -> Vec<program.engine.JumpTable> needs { std.tasks.Tasks } fails { program.engine.Failed } {
+    let asked: Vec<u32> = []
+    for k in 0..c.steps.len() {
+        let x = c.steps[k]
+        if !(x.kind is .ComputedJump | .ConditionalComputedJump) || c.owners[k] == analysis.body.NONE { continue }
+        if x.through is .Some(cell) { if p.import_at(cell) is .Some(_) { continue } }
+        asked.push(c.owners[k])
+    }
+    asked.sort()
+    asked.dedup()
+    let sections = [program.engine.Section { at: s.start, size: s.size, bytes: s.data.clone() } for s in c.memory.sections]
+    let out: Vec<program.engine.JumpTable> = []
+    for x in program.engine.tables_of(env, sections, p, [p.functions[i].entry for i in asked])? {
+        let tables: Vec<program.engine.JumpTable> = match x.1 { .Ok(all) => all.clone(), .Err(why) => { failed.push((x.0, why.clone())); continue } }
+        // A jump in code that another function has belongs to that one. No function has it yet when it is behind a table that is found only now.
+        let i = p.function_at(x.0) ?? 0
+        for t in tables { if !t.to.is_empty() && (c.owner(t.at) ?? i) == i && !(out.any { u => u.at == t.at }) { out.push(t.clone()) } }
+    }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+/// The jumps whose targets are not the same in two lists.
+priv fn changed(old: Vec<program.engine.JumpTable>, new: Vec<program.engine.JumpTable>) -> Vec<u64> {
+    let before: Map<u64, Vec<u64>> = Map.new()
+    for t in old { before.insert(t.at, targets(t)) }
+    let out: Vec<u64> = []
+    for t in new { if before.remove(t.at) != .Some(targets(t)) { out.push(t.at) } }
+    for at in before.keys_view() { out.push(at) }
+    out.sort()
+    out
+}
+
+// ---- What is written down about a table
+
+/// The names of the jump, its cases and the numbers it reads. Where several names stand at one address, the first of them counts:
+/// DecompilerSwitchAnalysisCmd.labelSwitch.
+pub fn labels(tables: Vec<program.engine.JumpTable>) -> Vec<program.Label> {
+    let out: Vec<program.Label> = []
+    let numbers: Set<u64> = Set.new()
+    for t in tables {
+        let within = "switchD_${hex(t.at)}"
+        out.push(program.Label { at: t.at, name: "switchD", within: within.clone() })
+        for i in 0..t.to.len() {
+            let value = if i < t.values.len() { t.values[i].to_u64() } else { i }
+            out.push(program.Label { at: t.to[i], name: if is_default(t, i) { "default" } else { "caseD_${std.text.fmt_hex_u64(value, 1)}" }, within: within.clone() })
+        }
+        // Numbers that several switches read get only the name that the first one gives them.
+        for r in t.reads { if numbers.insert(r.at) { out.push(program.Label { at: r.at, name: "switchdataD_${hex(r.at)}", within: within.clone() }) } }
+    }
+    out
+}
+priv fn hex(at: u64) -> str { std.text.fmt_hex_u64(at, 8) }

@@ -1,0 +1,246 @@
+namespace analysis.constant
+
+// The references that come from values which are known only after several instructions, such as MOV ESI,0x2e1c00 and CALL [ESI + 0x8]. Ported from the evaluator
+// of Ghidra's X86Analyzer, ConstantPropagationContextEvaluator, and from SymbolicPropogator.makeReference.
+//
+// Parameters are not looked at again: what a function gets on the stack was stored there, and the store has the reference already. No supported program says
+// that a function takes something in a register.
+
+/// The options of Ghidra's analyzer, with its defaults for 32 bits.
+@derive(Copy)
+pub struct Options {
+    /// Numbers below this, or as near to the end of memory as `near_end`, are no addresses unless an instruction reads or writes there.
+    pub lowest: u64 = 1024
+    pub near_end: u64 = 256
+    /// The same for places that an instruction reads or writes.
+    pub lowest_used: u64 = 4
+    /// Whether the value in writable memory counts.
+    pub trust_written: bool = true
+}
+
+pub struct Constants {
+    pub options: Options = Options {}
+    /// In the order in which the instructions were followed. It grows until the caller empties it.
+    pub accesses: Vec<Access> = []
+    /// Where computed jumps go, also those that get no reference because their targets are known. It grows like `accesses`.
+    pub flows: Vec<u64> = []
+    /// Addresses outside the memory that this work found for certain, beside those of the scene.
+    found: Set<u64> = Set.new()
+    /// The targets that a computed jump had before this work, by instruction.
+    jumps: Map<u32, Vec<analysis.Reference.Target>> = Map.new()
+}
+
+/// An instruction that reads or writes memory, and how many bytes.
+@derive(Copy)
+pub struct Access { pub from: u64, pub at: u64, pub size: u32 }
+
+/// The references of the instructions in `b`: those that they make themselves, the targets of the jumps through a table, those that come from values, and
+/// those that come from plain numbers. `tables` has the targets by the address of the jump, in the order in which they were found: Ghidra follows the last one
+/// first, and that decides which value a register has where the ways meet.
+pub fn references(s: analysis.values.Scene, b: analysis.values.Body, tables: Map<u64, Vec<u64>>, mut c: Constants) -> analysis.values.Flow {
+    let f = analysis.values.Flow.new(s, b)
+    for k in 0..b.steps.len() {
+        let from = b.steps[k].i.addr
+        for to in tables.lookup(from) ?? [] {
+            analysis.insert(mut f.refs[k], analysis.Reference { from, to: .Memory(to), operand: .None, kind: .Flow(.ComputedJump), source: .Analysis, primary: true })
+        }
+    }
+    c.jumps.clear()
+    c.found.clear()
+    f.run(s, b, mut c)
+    add_numbers(s, b, mut f)
+    f
+}
+
+/// Something that may become a reference.
+@derive(Copy)
+priv struct Claim {
+    step: u32
+    operand: Option<u32> = .None
+    to: analysis.Reference.Target
+    kind: analysis.Reference.Kind
+    op: u8
+    sure: bool
+    /// How many bytes a read or a write uses.
+    size: u32 = 0
+}
+
+impl analysis.values.Evaluator for Constants {
+    fn trust(c: Self) -> analysis.values.Trust { if c.options.trust_written { .Yes } else { .Near } }
+
+    fn uses(mut c: Self, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, u: analysis.values.Use) {
+        let x = b.steps[u.step]
+        let operand: Option<u32> = .None
+        if u.pointer is .Some(v) {
+            operand = operand_with(x.i, v)
+            // An offset from something unknown that is as large as an address may be one: a table with an index.
+            if !x.kind.is_call() && u.place.is_relative() && !s.is_on_stack(u.place) {
+                if c.is_likely(u.place.offset, s.sla().spaces[s.sla().code].highest) {
+                    c.claim(s, b, mut f, Claim { step: u.step, to: .Memory(u.place.offset), kind: .Data, op: u.op, sure: false })
+                }
+                return
+            }
+        }
+        if u.place.is_relative() { return }
+        c.claim(s, b, mut f, Claim { step: u.step, operand, to: analysis.values.target_of(u.place), kind: u.kind, op: u.op, sure: u.sure, size: u.place.size })
+    }
+
+    fn stores(mut c: Self, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, step: u32, v: analysis.values.Value) {
+        if v.number() is .Some(n) { c.guess(s, b, mut f, step, n, num.STORE) }
+    }
+
+    /// The number that a function gives back, where it was put into the register.
+    fn returns(mut c: Self, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, step: u32) {
+        let .Some(r) = result(s, b) else { return }
+        let .Some(v) = f.t.get(s, analysis.values.register(r), false, .Doubtful).number() else { return }
+        let n = v & s.sla().spaces[s.sla().code].highest
+        if n == 0 { return }
+        let k = if f.t.set_at(r) is .Some(at) { b.step_at(at) ?? step } else { step }
+        if f.refs[k].any({ x => x.to == .Memory(n) }) { return }
+        c.guess(s, b, mut f, k, n, 0)
+    }
+
+    /// LEA makes an address and uses no memory.
+    fn after(mut c: Self, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, step: u32) {
+        let i = b.steps[step].i
+        if !i.text.starts_with("LEA ") || i.operands.is_empty() { return }
+        let h = i.operands[0].handle
+        if !h.fresh || h.ptr_space != sleigh.NONE || h.space != s.registers() { return }
+        let .Some(n) = f.t.get(s, analysis.values.register(proto.Loc { space: h.space, offset: h.offset, size: h.size }), false, .Doubtful).number() else { return }
+        let at = if n.to_i64() < 0 { n & s.sla().spaces[s.sla().code].highest } else { n }
+        if n.to_i64() >= 0 && n <= 4096 || s.memory.count(at, 1) == 0 || f.refs[step].any({ x => x.operand == .Some(1) }) { return }
+        analysis.insert(mut f.refs[step], analysis.Reference { from: i.addr, to: .Memory(at), operand: .Some(1), kind: .Data, source: .Analysis, primary: true })
+    }
+}
+
+/// The register in which the function gives back an address, if it can: SymbolicPropogator.getReturnLocationStorage.
+priv fn result(s: analysis.values.Scene, b: analysis.values.Body) -> Option<proto.Loc> {
+    let a = s.env.arch
+    let size = s.sla().spaces[s.sla().code].size
+    let model = a.default_model
+    if b.function is .Some(i) {
+        let g = s.program.functions[i]
+        if g.convention is .Some(name) { let m = a.model(name); if m != proto.NONE { model = m } }
+        if g.returns is .Some(r) {
+            match r.at { .Nowhere => return .None, .Register { size: n, .. } if n < size => return .None, _ => {} }
+        }
+    }
+    for e in a.models[model].output.entries {
+        if e.space == s.registers() && e.class == proto.GENERAL && e.min_size <= size.to_i32() && e.size >= size.to_i32() { return .Some(proto.Loc { space: e.space, offset: e.base, size }) }
+    }
+    .None
+}
+
+/// Whether a number can be an address that nothing uses: ConstantPropagationContextEvaluator.evaluateConstant. `end` is the last address of its space.
+priv fn Constants.is_likely(c: Constants, n: u64, end: u64) -> bool { n >= c.options.lowest && (if n < end { end - n } else { n - end }) >= c.options.near_end && n != 0xffff_ffff && n != 0xffff }
+
+/// A number of which nobody knows the space.
+priv fn Constants.guess(mut c: Constants, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, step: u32, n: u64, op: u8) {
+    let end = s.sla().spaces[s.sla().code].highest
+    if n <= 4 || n == std.u64.MAX { return }
+    // A negative number loses its sign, one that is too large is none.
+    if n.to_i64() > 0 && n > end { return }
+    c.claim(s, b, mut f, Claim { step, to: .Memory(n & end), kind: .Data, op, sure: false })
+}
+
+/// Make a reference of it if it passes. SymbolicPropogator.makeReference.
+priv fn Constants.claim(mut c: Constants, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, x: Claim) {
+    let i = b.steps[x.step].i
+    if x.to is .Memory(at) {
+        if !c.passes(s, b.steps[x.step], x, at) { return }
+        if !x.kind.is_flow() && x.size > 0 { c.accesses.push(Access { from: i.addr, at, size: x.size }) }
+    }
+    if x.kind is .Flow(.ComputedJump | .ConditionalComputedJump) {
+        if x.to is .Memory(at) { c.flows.push(at) }
+        if !c.jumps.contains(x.step) { c.jumps.insert(x.step, [r.to for r in f.refs[x.step] if r.kind is .Flow(_)]) }
+        let old = c.jumps.lookup(x.step) ?? []
+        // A table is known already.
+        if old.len() > 1 || old.contains(x.to) { return }
+    }
+    if x.to is .Memory(at) { if s.memory.count(at, 1) == 0 { let _ = c.found.insert(at) } }
+    let n = match x.to { .Memory(at) => at, .External(at) => at, .Stack(at) => at.to_u64() }
+    let operand = operand_for(s, i, f, x, n)
+    analysis.insert(mut f.refs[x.step], analysis.Reference { from: i.addr, to: x.to, operand, kind: x.kind, source: .Analysis, primary: true })
+}
+
+priv fn Constants.passes(mut c: Constants, s: analysis.values.Scene, x: analysis.values.Step, u: Claim, at: u64) -> bool {
+    let end = s.sla().spaces[s.sla().code].highest
+    let flow = u.kind.is_flow()
+    let inside = s.memory.count(at, 1) == 1
+    if at == 0 || !inside && flow { return false }
+    if !u.sure && (!inside && !s.outside.contains(at) && !c.found.contains(at) || !c.is_likely(at, std.u64.MAX)) { return false }
+    if u.op != num.COPY && (at < c.options.lowest_used || end - at < c.options.lowest_used) && x.i.pcode.ops.len() > 1 { return false }
+    if !(u.kind is .Data) { return true }
+    // The address behind the instruction is where it goes on, or where a call comes back to.
+    if (x.kind.falls() || x.over is .Some(_)) && at == x.i.addr + x.i.whole.to_u64() { return false }
+    !inside || !s.is_amid_code(at)
+}
+
+/// The operand whose p-code makes this temporary. SymbolicPropogator.findOperandWithVarnodeAssignment.
+priv fn operand_with(i: listing.Instruction, v: sleigh.Var) -> Option<u32> {
+    for n in 0..i.operands.len() { if i.operands[n].writes.any({ w => w.space == v.space && w.offset == v.offset && w.size == v.size }) { return .Some(n.to_u32()) } }
+    .None
+}
+
+/// The operand that shows the address best. It is the last one if none does, and a flow then belongs to the whole instruction. SymbolicPropogator.findOpIndexForRef
+/// and the end of makeReference.
+@overflow(wrap)
+priv fn operand_for(s: analysis.values.Scene, i: listing.Instruction, f: analysis.values.Flow, x: Claim, n: u64) -> Option<u32> {
+    let best = x.operand
+    for k in 0..i.operands.len().to_u32() {
+        let o = i.operands[k]
+        let h = o.handle
+        let plain = h.fresh && h.ptr_space == sleigh.NONE
+        // What the operand refers to already comes before what it shows.
+        let shown: Option<u64> = if f.refs[x.step].find_index({ r => r.operand == .Some(k) && r.primary }) is .Some(at) { address_of(f.refs[x.step][at].to) }
+            else if plain && h.space == s.sla().code { .Some(h.offset & s.sla().spaces[h.space].highest) } else { .None }
+        if shown == .Some(n) { return .Some(k) }
+        if plain && h.space == 0 { let v = scalar(s, h); if v == n || v == n >> 1 { return .Some(k) } }
+        // The others count only while there is none.
+        if best is .Some(_) { continue }
+        if plain && h.space == s.registers() {
+            let r = proto.Loc { space: h.space, offset: h.offset, size: h.size }
+            let near = is_near(s, f, r, n) || (if s.register_around(r) is .Some(whole) { is_near(s, f, whole, n) } else { false })
+            if near { best = .Some(k); if x.kind.is_flow() { return best } }
+        } else if !plain || h.space == s.sla().unique {
+            // The sum of its parts is the address, or one of them is.
+            let (base, minus, plus) = (0u64, n, n)
+            for p in o.shown {
+                if p.ptr_space == sleigh.NONE && p.space == 0 {
+                    let v = scalar(s, p)
+                    if v == n || v == n >> 1 || v + base == n { best = .Some(k); break }
+                    let signed = analysis.values.extend(v, bytes(s, p))
+                    minus -= signed
+                    plus += signed
+                } else {
+                    let r = if p.ptr_space == s.registers() { proto.Loc { space: p.ptr_space, offset: p.offset, size: p.ptr_size } } else { proto.Loc { space: p.space, offset: p.offset, size: p.size } }
+                    if r.space != s.registers() { continue }
+                    let .Some(v) = f.t.get(s, analysis.values.register(r), false, .Doubtful).number() else { continue }
+                    base = v
+                    if v & s.sla().spaces[s.sla().code].highest == n { best = .Some(k) }
+                    minus -= v
+                    plus -= v
+                }
+            }
+            if minus == 0 || plus == 0 { return .Some(k) }
+            if best is .None && k + 1 == i.operands.len() && !o.shown.is_empty() { best = .Some(k) }
+        }
+    }
+    if best is .Some(_) || i.operands.is_empty() { return best }
+    let outside = x.to is .External(_)
+    let last = i.operands.len().to_u32() - 1
+    if x.kind.is_flow() && !outside || outside && !f.refs[x.step].is_empty() || i.operands[last].shown.is_empty() { .None } else { .Some(last) }
+}
+
+priv fn address_of(t: analysis.Reference.Target) -> Option<u64> { match t { .Memory(at) => .Some(at), .External(at) => .Some(at), .Stack(at) => .Some(at.to_u64()) } }
+
+/// The bytes of a number that an operand shows.
+priv fn bytes(s: analysis.values.Scene, h: sleigh.Hand) -> u32 { if h.size != 0 { h.size } else if h.ptr_size != 0 { h.ptr_size } else { s.sla().spaces[s.sla().code].size } }
+priv fn scalar(s: analysis.values.Scene, h: sleigh.Hand) -> u64 { let n = bytes(s, h); if n >= 8 { h.offset } else { h.offset & ((1u64 << (8 * n)) - 1) } }
+
+/// Whether a register holds the address, or differs from it in the lowest bit.
+priv fn is_near(s: analysis.values.Scene, f: analysis.values.Flow, r: proto.Loc, n: u64) -> bool {
+    let .Some(v) = f.t.get(s, analysis.values.register(r), false, .Doubtful).number() else { return false }
+    let at = v & s.sla().spaces[s.sla().code].highest
+    at == n || at ^ n == 1
+}

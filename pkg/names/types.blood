@@ -1,0 +1,294 @@
+namespace names
+
+priv struct Unreadable { why: str }
+
+priv struct Words { all: Vec<str>, at: u64 = 0 }
+
+priv fn is_mark(c: u8) -> bool { c == '*' || c == '(' || c == ')' || c == ',' || c == ';' || c == '{' || c == '}' || c == '[' || c == ']' }
+
+priv fn Words.of(text: str) -> Words {
+    let w = Words { all: [] }
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        let mark = i < text.len() && is_mark(text.byte(i))
+        if i < text.len() && text.byte(i) != ' ' && !mark { continue }
+        if i > from { w.all.push(text[from..i].clone()) }
+        if mark { w.all.push(text[i..i + 1].clone()) }
+        from = i + 1
+    }
+    w
+}
+
+priv fn Words.next_is(w: Words, word: str) -> bool { w.at < w.all.len() && w.all[w.at] == word }
+
+priv fn Words.has(mut w: Words, word: str) -> bool {
+    let found = w.next_is(word)
+    if found { w.at += 1 }
+    found
+}
+
+priv fn Words.want(mut w: Words, word: str) fails { Unreadable } { if !w.has(word) { fail Unreadable { why: "'$word' is missing ${w.place()}" } } }
+
+priv fn Words.place(w: Words) -> str { if w.at < w.all.len() { "before '${w.all[w.at]}'" } else { "at the end" } }
+
+priv fn Words.word(mut w: Words, what: str) -> str fails { Unreadable } {
+    if w.at == w.all.len() || is_mark(w.all[w.at].byte(0)) { fail Unreadable { why: "$what is missing ${w.place()}" } }
+    w.at += 1
+    w.all[w.at - 1].clone()
+}
+
+priv fn Words.number(mut w: Words, what: str) -> u32 fails { Unreadable } {
+    let word = w.word(what)?
+    let .Some(v) = number(word) else { fail Unreadable { why: "'$word' is not a number, but $what belongs here" } }
+    v
+}
+
+priv fn Words.done(w: Words) fails { Unreadable } { if w.at < w.all.len() { fail Unreadable { why: "'${w.all[w.at]}' does not belong here" } } }
+
+priv const POINTER: u32 = 4
+
+priv struct Definition { line: u64, id: u64, words: Vec<str> }
+
+pub struct Types {
+    pub file: str = ""
+    pub all: Vec<program.Type> = []
+    priv definitions: Map<str, Definition> = Map.new()
+    /// The folder of a type in Ghidra, by its id.
+    priv folders: Map<u64, str> = Map.new()
+}
+
+priv struct Measured { ty: program.Type, size: u32, float: bool = false }
+
+/// No types, which is enough for a function whose types nobody named.
+pub fn Types.new() -> Types { Types {} }
+pub fn Types.read(file: str, text: str) -> Types fails { Bad } {
+    let t = table_of(file, text, "name\tid\tdefinition\tsource")?
+    let types = Types { file: file.clone() }
+    for row in t.rows {
+        let name = name_cell(t, row, 0)?
+        if types.definitions.get_view(name) is .Some(other) { fail bad_row(t, row.line, "the type $name is already in line ${other.line}") }
+        let id: u64 = 0
+        if row.cells[1].starts_with("0x") { id = std.num.parse_u64_radix(row.cells[1][2..], 16) ?? 0 }
+        if "0x${std.text.fmt_hex_u64(id, 1)}" != row.cells[1] || id == 0 { fail bad_row(t, row.line, "'${row.cells[1]}' is not an id such as 0x500000000000005") }
+        let source = filled_cell(t, row, 3, "source")?.split(" ")
+        if source.len() > 1 { let path = source[1].split("/"); types.folders.insert(id, std.text.join(path[..path.len() - 1].to_vec(), "/")) }
+        types.definitions.insert(name, Definition { line: row.line, id, words: Words.of(row.cells[2]).all })
+    }
+    for row in t.rows {
+        let ty = types.define(row.cells[0]) catch { Unreadable { why } => fail bad_row(t, row.line, why) }
+        types.all.push(move ty)
+    }
+    types
+}
+
+priv fn short_name(name: str) -> str { name[(name.find("/") catch { NotFound {} => return name.clone() }) + 1..].clone() }
+
+priv fn base(name: str, id: u64, mut w: Words, kind: program.Kind) -> program.Type fails { Unreadable } {
+    let size = w.number("the size")?
+    let letters: program.Letters = if w.has("char") { .Char } else { if w.has("wide") { .Wide } else { .No } }
+    .Base { name: short_name(name), id, size, kind, letters }
+}
+
+priv fn Types.define(t: Types, name: str) -> program.Type fails { Unreadable } {
+    let .Some(d) = t.definitions.get_view(name) else { fail Unreadable { why: "there is no type $name" } }
+    let w = Words { all: d.words.clone() }
+    let id = d.id
+    let ty: program.Type = match w.word("the definition")? {
+        "int" => base(name, id, mut w, .Int)?,
+        "uint" => base(name, id, mut w, .Uint)?,
+        "float" => base(name, id, mut w, .Float)?,
+        "typedef" => .Typedef { name: short_name(name), id, of: Box.new(t.ty(mut w)?.ty.clone()) },
+        "function" => {
+            let s = t.declaration(mut w)?
+            if s.convention is .Some(_) || s.dots is .Some(_) { fail Unreadable { why: "a function type has neither a convention nor '...'" } }
+            .Function { name: short_name(name), id, size: 1, signature: Box.new(program.Signature { returns: s.returns.ty.clone(), params: [(p.name.clone(), p.ty.ty.clone()) for p in s.params] }) }
+        }
+        "struct" => {
+            let size = w.number("the size")?
+            let align = w.number("the alignment")?
+            let fields: Vec<program.Field> = []
+            let end: u32 = 0
+            w.want("{")?
+            loop {
+                let offset = w.number("the offset of a field")?
+                let f = t.ty(mut w)?
+                let field = w.word("the name of the field")?
+                if offset < end || offset.to_u64() + f.size.to_u64() > size.to_u64() { fail Unreadable { why: "the field $field overlaps another one or the end of the struct" } }
+                end = offset + f.size
+                fields.push(program.Field { name: field, offset, ty: f.ty.clone() })
+                if !w.has(";") { break }
+            }
+            w.want("}")?
+            .Struct { name: short_name(name), id, size, align, fields }
+        }
+        other => fail Unreadable { why: "'$other' is not a kind of type. The kinds are int, uint, float, typedef, struct and function" },
+    }
+    w.done()?
+    ty
+}
+
+priv fn Types.measure(t: Types, name: str, depth: u64) -> (u32, bool) fails { Unreadable } {
+    let .Some(d) = t.definitions.get_view(name) else { fail Unreadable { why: "there is no type $name" } }
+    if depth > t.definitions.len() { fail Unreadable { why: "the type $name is made of itself" } }
+    if d.words.len() < 2 { fail Unreadable { why: "the definition of $name is not complete" } }
+    let last = d.words[d.words.len() - 1].clone()
+    if d.words[0] == "typedef" {
+        if last == "*" { return (POINTER, false) }
+        if last == "]" { fail Unreadable { why: "there is no rule for $name, which is an array" } }
+        return if d.words[1] == "void" { (0, false) } else { t.measure(d.words[1], depth + 1)? }
+    }
+    if d.words[0] == "function" { return (1, false) }
+    let size = number(d.words[1]) ?? 0
+    if size == 0 { fail Unreadable { why: "the type $name has no size" } }
+    (size, d.words[0] == "float")
+}
+
+/// https://github.com/NationalSecurityAgency/ghidra/blob/Ghidra_12.2_build/Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/pcode/PcodeDataTypeManager.java#L940 writes integers and types without a size in full, and all others by name.
+priv fn Types.reference(t: Types, name: str) -> Measured fails { Unreadable } {
+    if name == "void" { return Measured { ty: .Void, size: 0 } }
+    let (size, float) = t.measure(name, 0)?
+    let .Some(d) = t.definitions.get_view(name) else { fail Unreadable { why: "there is no type $name" } }
+    let is_integer = (d.words[0] == "int" || d.words[0] == "uint") && !d.words.contains("wide")
+    let ty: program.Type = if is_integer || size == 0 { t.define(name)? } else { .Named { name: short_name(name), id: d.id, size: if d.words[0] == "function" { .Some(1) } else { .None } } }
+    Measured { ty, size, float }
+}
+
+priv fn Types.ty(t: Types, mut w: Words) -> Measured fails { Unreadable } {
+    let m = t.reference(w.word("a type")?)?
+    loop {
+        if w.has("*") {
+            m = Measured { ty: .Pointer { size: POINTER, to: Box.new(m.ty.clone()) }, size: POINTER }
+        } else if w.has("[") {
+            let count = w.number("the length of the array")?
+            w.want("]")?
+            let size = m.size.checked_mul(count) catch { std.Overflow {} => fail Unreadable { why: "the array is too long" } }
+            m = Measured { ty: .Array { size, count, of: Box.new(m.ty.clone()) }, size }
+        } else { return m }
+    }
+}
+
+priv struct Parameter { name: str, ty: Measured }
+
+priv struct Declaration {
+    returns: Measured
+    convention: Option<str> = .None
+    params: Vec<Parameter> = []
+    takes_nothing: bool = false
+    dots: Option<u64> = .None
+}
+
+priv fn Types.declaration(t: Types, mut w: Words) -> Declaration fails { Unreadable } {
+    let d = Declaration { returns: t.ty(mut w)? }
+    if !w.next_is("(") { d.convention = .Some(w.word("'('")?) }
+    w.want("(")?
+    if w.has(")") { fail Unreadable { why: "a function without parameters has (void)" } }
+    loop {
+        if w.has("...") {
+            if d.dots is .Some(_) { fail Unreadable { why: "there are two '...'" } }
+            d.dots = .Some(d.params.len())
+        } else {
+            let ty = t.ty(mut w)?
+            if ty.ty is .Void {
+                if d.params.len() > 0 || d.dots is .Some(_) || !w.next_is(")") { fail Unreadable { why: "a parameter has the type void" } }
+                d.takes_nothing = true
+            } else {
+                let name = if w.next_is(",") || w.next_is(")") { "" } else { w.word("the name of a parameter")? }
+                d.params.push(Parameter { name, ty })
+            }
+        }
+        if !w.has(",") { break }
+    }
+    w.want(")")?
+    d
+}
+
+priv fn declared(t: Types, text: str) -> Declaration fails { Unreadable } {
+    let w = Words.of(text)
+    let d = t.declaration(mut w)?
+    w.done()?
+    d
+}
+
+priv fn call_signature(d: Declaration) -> program.Signature fails { Unreadable } {
+    if d.convention is .Some(_) || d.takes_nothing { fail Unreadable { why: "a call has parameters and no convention" } }
+    program.Signature {
+        returns: d.returns.ty.clone()
+        params: [(if d.params[i].name.is_empty() { "param$i" } else { d.params[i].name.clone() }, d.params[i].ty.ty.clone()) for i in 0..d.params.len()]
+        fixed: match d.dots { .Some(n) => .Some(n.to_u32()), .None => .None }
+    }
+}
+
+priv const EAX: u32 = 0
+priv const ST0: u32 = 0x1100
+priv const ST0_SIZE: u32 = 10
+
+priv fn give(d: Declaration, mut f: program.Function) fails { Unreadable } {
+    if d.dots is .Some(n) { if n != d.params.len() || n == 0 { fail Unreadable { why: "'...' stands behind the last parameter" } } }
+    if d.convention is .Some(name) {
+        if name != "__cdecl" && name != "__stdcall" { fail Unreadable { why: "there is no rule for the parameters of $name" } }
+    }
+    let r = d.returns
+    let place: program.Storage = if r.ty is .Void { .Nowhere } else { if r.float { .Part { offset: ST0, held: ST0_SIZE, size: r.size } } else { .Register { offset: EAX, size: r.size } } }
+    if !r.float && r.size > 4 { fail Unreadable { why: "there is no rule for a return value of ${r.size} bytes" } }
+    f.returns = .Some(program.Returned { ty: r.ty.clone(), at: place })
+    f.convention = d.convention.clone()
+    f.takes_nothing = d.takes_nothing
+    f.varargs = d.dots is .Some(_)
+    f.params = []
+    let offset: u32 = 4
+    for i in 0..d.params.len() {
+        let p = d.params[i]
+        if p.ty.size == 0 || p.ty.size > 4096 { fail Unreadable { why: "a parameter of ${p.ty.size} bytes" } }
+        f.params.push(program.Param { name: if p.name.is_empty() { "param_${i + 1}" } else { p.name.clone() }, ty: p.ty.ty.clone(), at: .Stack { offset: offset.to_i32(), size: p.ty.size } })
+        offset += (p.ty.size + 3) / 4 * 4
+    }
+}
+
+pub fn type_text(t: program.Type) -> str {
+    match t {
+        .Void => "void",
+        .Pointer { to, .. } => "${type_text(to.view())} *",
+        .Array { count, of, .. } => "${type_text(of.view())}[$count]",
+        .Named { name, .. } | .Base { name, .. } | .Struct { name, .. } | .Typedef { name, .. } | .Function { name, .. } => name.clone(),
+    }
+}
+
+/// Where a type stands in Ghidra, such as "/stdio.h/FILE *".
+priv fn Types.path(t: Types, ty: program.Type) -> str { "${t.folders.lookup(id_of(ty)) ?? ""}/${type_text(ty)}" }
+priv fn id_of(t: program.Type) -> u64 {
+    match t {
+        .Pointer { to, .. } => id_of(to.view())
+        .Array { of, .. } => id_of(of.view())
+        .Named { id, .. } | .Base { id, .. } | .Struct { id, .. } | .Typedef { id, .. } | .Function { id, .. } => id
+        .Void => 0
+    }
+}
+/// The lines of ref/m0/variables.tsv for a function: its parameters and the variables on its stack. A thunk has none of its own.
+pub fn Types.variables(t: Types, f: program.Function) -> Vec<str> {
+    if f.thunk is .Some(_) { return [] }
+    let out = [t.variable(f.entry, "param", x.name, x.ty, x.at, if x.name.starts_with("param_") { "DEFAULT" } else { "USER_DEFINED" }) for x in f.params]
+    for x in f.locals { out.push(t.variable(f.entry, "local", x.name, x.ty, x.at, "DEFAULT")) }
+    out
+}
+priv fn Types.variable(t: Types, entry: u64, kind: str, name: str, ty: program.Type, at: program.Storage, source: str) -> str {
+    let place = match at { .Stack { offset, size } => "Stack[${if offset < 0 { "-" } else { "" }}0x${std.text.fmt_hex_u64(offset.unsigned_abs().to_u64(), 1)}]:$size", _ => "?" }
+    "${std.text.fmt_hex_u64(entry, 8)}\t$kind\t$name\t${t.path(ty)}\t$place\t0\t$source\t-\n"
+}
+
+pub fn prototype(f: program.Function) -> str {
+    let .Some(r) = f.returns else { return "undefined ${f.name}()" }
+    let params = ["${type_text(p.ty)} ${p.name}" for p in f.params]
+    if f.takes_nothing { params.push("void") }
+    if f.varargs { params.push("...") }
+    let convention = match f.convention { .Some(c) => "$c ", .None => "" }
+    "${type_text(r.ty)} $convention${f.name}(${std.text.join(params, ", ")})"
+}
+
+/// The label that Ghidra puts at a call whose arguments it knows. It holds a CRC of the prototype:
+/// https://github.com/NationalSecurityAgency/ghidra/blob/Ghidra_12.2_build/Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/pcode/DataTypeSymbol.java
+pub fn call_label(at: u32, s: program.Signature) -> str {
+    let params = ["${type_text(p.1)} ${p.0}" for p in s.params]
+    let text = "${type_text(s.returns)} tmpname(${std.text.join(params, ", ")})"
+    let crc = std.crc32_ieee_update(0x12CF_91AB ^ std.u32.MAX, std.bytes.of_str(text)) ^ std.u32.MAX
+    "prt_${std.text.fmt_hex_u64(at.to_u64(), 1)}_${std.text.fmt_hex_u64(crc.to_u64(), 1)}"
+}

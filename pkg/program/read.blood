@@ -1,0 +1,670 @@
+namespace program
+
+// The record format: one line for each record, with tabs between its kind, its key and what it says. tools/reference/ghidra_scripts/HemoProgram.java
+// lists the kinds. The third field is mostly the XML that Ghidra sends to its decompiler.
+//
+// The records stand in the order of `write`. A line that is out of order or whose key contradicts its text is refused before anything is read.
+//
+// After a record is read, it is written again and must come out the same. So everything in it is in the model, and the parsers below may skip what follows
+// from the rest.
+
+/// Why a text is not a program: the line, counted from 1, and what is wrong there.
+pub struct Bad { pub line: u64, pub why: str }
+
+@derive(Copy, Eq)
+pub enum RecordKind { Core, Options, Space, Block, Data, Label, Import, Library, Undefined, Callee, Own, Body, Comments, Registers, Flow, Place, Text, Type, Namespace }
+priv const NAMES: [(str, RecordKind); 19] = [
+    ("callee", .Callee), ("own", .Own), ("body", .Body), ("name", .Place), ("data", .Data), ("undef", .Undefined), ("flow", .Flow), ("string", .Text),
+    ("label", .Label), ("path", .Namespace), ("comments", .Comments), ("exref", .Import), ("extern", .Library), ("type", .Type), ("block", .Block),
+    ("space", .Space), ("tracked", .Registers), ("core", .Core), ("options", .Options),
+]
+
+/// One line: its kind, its key if that is an address, and where line, third field and end are.
+@derive(Copy)
+pub struct Line { pub kind: RecordKind, pub at: u64, pub start: u64, pub from: u64, pub end: u64 }
+
+/// A text whose lines are found but not read.
+pub struct Index {
+    text: Vec<u8>
+    pub lines: Vec<Line> = []
+    /// Numbers of lines, each list in order of address: data, labels and imports; undefined bytes; functions; names of places.
+    pub symbols: Vec<u32> = []
+    pub undefined: Vec<u32> = []
+    pub functions: Vec<u32> = []
+    pub places: Vec<u32> = []
+}
+
+pub fn read(move text: Vec<u8>) -> Program fails { Bad } {
+    let x = Index.open(move text)?
+    let p = Program {}
+    for i in 0..x.lines.len() { x.add(i, mut p)? }
+    x.check_paths(p)?
+    move p
+}
+
+/// Refuse paths of namespaces that are not those of the program.
+priv fn Index.check_paths(x: Index, p: Program) fails { Bad } {
+    let paths: Vec<(str, u64)> = []
+    let known: Set<str> = Set.new()
+    for i in 0..x.lines.len() {
+        let l = x.lines[i]
+        if !(l.kind is .Namespace) { continue }
+        let path = std.text.from_utf8_lossy(x.text.view_of()[l.start + "path\t".len()..l.from - 1])
+        let o = std.bytes.Bytes.new()
+        put_namespace(mut o, path)
+        x.compare(i, o, "")?
+        if paths.len() > 0 && paths[paths.len() - 1].0 >= path { fail Bad { line: i + 1, why: "the paths are not in order" } }
+        let _ = known.insert(path.clone())
+        paths.push((move path, i))
+    }
+    let used = p.namespaces()
+    for i in 0..x.lines.len() {
+        if !(x.lines[i].kind is .Data | .Label | .Own) { continue }
+        let c = x.cursor(i)
+        let within = c.within() catch { Wrong { why } => fail Bad { line: i + 1, why } }
+        if !within.is_empty() && !known.contains(within) { fail Bad { line: i + 1, why: "the namespace $within has no path record" } }
+    }
+    for k in 0..paths.len() { if k >= used.len() || used[k] != paths[k].0 { fail Bad { line: paths[k].1 + 1, why: "nothing is in the namespace ${paths[k].0}" } } }
+}
+
+/// Find the lines. The records must stand in the order in which they are written, with the lines of one function or import together.
+pub fn Index.open(move text: Vec<u8>) -> Index fails { Bad } {
+    let x = Index { text: move text }
+    let d = x.text.view_of()
+    // Lines that do not belong to the line before.
+    let heads: Vec<u32> = []
+    let start: u64 = 0
+    while start < d.len() {
+        let n = x.lines.len() + 1
+        let end = std.bytes.find_byte(d, start, d.len(), '\n')
+        if end == d.len() { fail Bad { line: n, why: "the text ends within a line" } }
+        let a = std.bytes.find_byte(d, start, end, '\t')
+        let b = if a < end { std.bytes.find_byte(d, a + 1, end, '\t') } else { end }
+        if b == end { fail Bad { line: n, why: "a record has three fields with tabs between" } }
+        let .Some(kind) = kind_of(d[start..a]) else { fail Bad { line: n, why: "no such kind of record: ${std.text.from_utf8_lossy(d[start..a])}" } }
+        if (n == 1) != (kind is .Core) || (n == 2) != (kind is .Options) { fail Bad { line: n, why: "line 1 is the core record, line 2 the options record, and no other line is" } }
+        let l = Line { kind, at: 0, start, from: b + 1, end }
+        if !(kind is .Core | .Options | .Space | .Type | .Namespace) {
+            let c = Cursor { d, at: a + 1, end: b }
+            l.at = c.address() catch { Wrong { why } => fail Bad { line: n, why } }
+            if c.at != b { fail Bad { line: n, why: "the key is no address" } }
+            check_key(d, l) catch { Wrong { why } => fail Bad { line: n, why } }
+        }
+        let (last, last_at) = if n > 1 { (x.lines[n - 2].kind, x.lines[n - 2].at) } else { (kind, 0u64) }
+        let (wanted, joined) = match kind {
+            .Own => ("callee", last is .Callee),
+            .Body => ("own", last is .Own),
+            .Comments => ("body", last is .Body),
+            .Registers => ("body or comments", last is .Body | .Comments),
+            .Library => ("exref", last is .Import),
+            _ => ("", false),
+        }
+        if !wanted.is_empty() && !(joined && last_at == l.at) { fail Bad { line: n, why: "the $wanted record for this address must be the line before" } }
+        let next = match last { .Callee => "own", .Own => "body", .Import => "extern", _ => "" }
+        if !next.is_empty() && wanted.is_empty() { fail Bad { line: n, why: "the $next record is missing before this line" } }
+        let i = (n - 1).to_u32()
+        if wanted.is_empty() { heads.push(i) }
+        match kind { .Data | .Label | .Import => x.symbols.push(i), .Undefined => x.undefined.push(i), .Callee => x.functions.push(i), .Place => x.places.push(i), _ => {} }
+        x.lines.push(l)
+        start = end + 1
+    }
+    if x.lines.len() < 2 { fail Bad { line: x.lines.len() + 1, why: "the core and options records are missing" } }
+    if x.lines[x.lines.len() - 1].kind is .Callee | .Own | .Import { fail Bad { line: x.lines.len(), why: "the records of this address end here" } }
+    x.check_order(heads)?
+    move x
+}
+
+/// Refuse a key that the third field contradicts. A field that is too broken to say is refused when the record is read.
+priv fn check_key(d: [u8], l: Line) fails { Wrong } {
+    match l.kind {
+        .Data | .Label | .Import | .Library | .Callee | .Own => {
+            let at = place(d, l) ?? l.at
+            if at != l.at { fail Wrong { why: "the key is not the address in the record, 0x${hex_text(at)}" } }
+        }
+        .Block | .Undefined => { let c = Cursor { d, at: l.from, end: l.end }; let last = c.address() catch { Wrong { .. } => return }; let _ = span(l.at, last)? }
+        _ => {}
+    }
+}
+priv fn hex_text(v: u64) -> str { let o = std.bytes.Bytes.new(); put_hex(mut o, v); o.into_str_lossy() }
+
+/// The address at the end of a `<doc>`, as `close_doc` writes it.
+priv fn place(d: [u8], l: Line) -> Option<u64> {
+    let at = before(d, l.from, l.end, "\"/><rangelist/></mapsym></doc>")?
+    while at > l.from && d[at - 1] >= '0' && d[at - 1] <= '9' { at -= 1 }
+    let end = before(d, l.from, at, "\" size=\"")?
+    at = end
+    while at > l.from && d[at - 1] != 'x' { at -= 1 }
+    let _ = before(d, l.from, at, "<addr space=\"ram\" offset=\"0x")?
+    let c = Cursor { d, at, end }
+    let v = c.hex() catch { Wrong { .. } => return .None }
+    if c.at == end { .Some(v) } else { .None }
+}
+/// Where `s` begins, if it ends at `end` and does not begin before `from`.
+priv fn before(d: [u8], from: u64, end: u64, s: str) -> Option<u64> {
+    if end >= from + s.len() && d[end - s.len()..end].eq(s) { .Some(end - s.len()) } else { .None }
+}
+
+/// Refuse lines that are not in order. The one to blame is the one without which its neighbours are in order. If that is true of both, it is the one that does
+/// not have its address in its text, as most names of places do. If that does not tell either, the error names both.
+priv fn Index.check_order(x: Index, heads: Vec<u32>) fails { Bad } {
+    let n = heads.len()
+    for i in 1..n {
+        let l = x.lines[heads[i]]
+        if l.kind is .Text && !x.has_data(l.at) { fail Bad { line: heads[i].to_u64() + 1, why: "there is no data at the address of this string" } }
+        if x.follows(heads[i - 1], heads[i]) { continue }
+        let without_first = i == 1 || x.follows(heads[i - 2], heads[i])
+        let without_second = i + 1 == n || x.follows(heads[i - 1], heads[i + 1])
+        let (first, second) = (heads[i - 1].to_u64(), heads[i].to_u64())
+        let (a, b) = if without_first != without_second { (without_second, without_first) } else { (x.has_address(first), x.has_address(second)) }
+        let (is_first, is_sure) = (b && !a, a != b)
+        let (line, other) = if is_first { (first + 1, second + 1) } else { (second + 1, first + 1) }
+        fail Bad { line, why: if is_sure { "the record is not in order" } else { "the record is not in order, or line $other is not" } }
+    }
+}
+priv fn Index.has_address(x: Index, i: u64) -> bool {
+    let l = x.lines[i]
+    let o = std.bytes.Bytes.new()
+    put_address(mut o, l.at)
+    std.bytes.find(x.text.view_of(), l.from, l.end, o.into_str_lossy()) < l.end
+}
+/// Whether line `b` may stand behind line `a`: its kind comes later, or its address does. At one address a flow comes before a name.
+priv fn Index.follows(x: Index, a: u32, b: u32) -> bool {
+    let (p, q) = (x.lines[a], x.lines[b])
+    if stage(p.kind) != stage(q.kind) { return stage(p.kind) < stage(q.kind) }
+    p.at < q.at || (p.at == q.at && (q.kind is .Space | .Type | .Namespace || (p.kind is .Flow && q.kind is .Place)))
+}
+/// The order of the kinds in a file. Those with the same number are mixed, in order of address.
+priv fn stage(k: RecordKind) -> u64 {
+    match k {
+        .Core => 0, .Options => 1, .Space => 2, .Block => 3, .Data | .Label | .Import | .Library => 4, .Undefined => 5,
+        .Callee | .Own | .Body | .Comments | .Registers => 6, .Flow | .Place => 7, .Text => 8, .Type => 9, .Namespace => 10,
+    }
+}
+priv fn Index.has_data(x: Index, at: u64) -> bool {
+    let k = position(x.symbols.len(), at) { k => x.lines[x.symbols[k]].at }
+    k < x.symbols.len() && x.lines[x.symbols[k]].at == at && x.lines[x.symbols[k]].kind is .Data
+}
+priv fn kind_of(d: [u8]) -> Option<RecordKind> {
+    for i in 0..NAMES.len() { if d.eq(NAMES[i].0) { return .Some(NAMES[i].1) } }
+    .None
+}
+/// Read the record of a line into the program. The first line of a function or an import stands for all of its lines, and the others for nothing.
+pub fn Index.add(x: Index, i: u64, mut p: Program) fails { Bad } {
+    let l = x.lines[i]
+    let o = std.bytes.Bytes.new()
+    let c = x.cursor(i)
+    try {
+        match l.kind {
+            .Core => { c.past("<coretypes>")?; while c.has("<type") { p.core.push(c.core()?) }; put_core_record(mut o, p.core) }
+            .Options => { p.options = c.options()?; put_options(mut o, p.options) }
+            .Space => {
+                let key = Cursor { d: c.d, at: std.bytes.find_byte(c.d, l.start, l.end, '\t') + 1, end: l.from - 1 }
+                p.spaces.push((key.small()?, std.text.from_utf8_lossy(c.d[l.from..l.end])))
+                put_space(mut o, p.spaces[p.spaces.len() - 1])
+            }
+            .Block => { p.blocks.push(c.block(l.at)?); put_block(mut o, p.blocks[p.blocks.len() - 1]) }
+            .Data => { p.data.push(c.data(l.at)?); put_data(mut o, p.data[p.data.len() - 1]) }
+            .Label => { p.labels.push(c.label(l.at)?); put_label(mut o, p.labels[p.labels.len() - 1]) }
+            .Undefined => { p.undefined.push(span(l.at, c.address()?)?); put_undefined(mut o, p.undefined[p.undefined.len() - 1]) }
+            .Flow => { p.flows.push((l.at, c.flow()?)); put_flow(mut o, l.at, p.flows[p.flows.len() - 1].1) }
+            .Place => { p.places.push((l.at, unescaped(c.d[l.from..l.end])?)); put_place(mut o, l.at, p.places[p.places.len() - 1].1) }
+            .Text => { p.strings.push(c.string(l.at)?); put_string(mut o, p.strings[p.strings.len() - 1]) }
+            .Type => { p.types.push(c.ty()?); put_named_type(mut o, p.types[p.types.len() - 1]) }
+            .Import => { p.imports.push(x.import(i)?); return }
+            .Callee => { p.functions.push(x.function(i)?); return }
+            .Own | .Body | .Comments | .Registers | .Library | .Namespace => return,
+        }
+    } catch { Wrong { why } => fail Bad { line: i + 1, why }, Bad { line, why } => fail Bad { line, why } }
+    x.compare(i, o, "")?
+}
+
+/// The import whose first line is `i`. The second line says all of it.
+priv fn Index.import(x: Index, i: u64) -> Import fails { Bad } {
+    let c = x.cursor(i + 1)
+    let r = c.import(x.lines[i].at) catch { Wrong { why } => fail Bad { line: i + 2, why } }
+    let o = std.bytes.Bytes.new()
+    put_library(mut o, r)
+    x.compare(i + 1, o, "")?
+    o.clear()
+    put_pointer(mut o, r)
+    x.compare(i, o, " as in line ${i + 2}")?
+    move r
+}
+
+/// The function whose first line is `i`. The callee line comes last, because it only repeats what the others say.
+priv fn Index.function(x: Index, i: u64) -> Function fails { Bad } {
+    let at = x.lines[i].at
+    let o = std.bytes.Bytes.new()
+    let c = x.cursor(i + 1)
+    let (f, size) = c.function(at) catch { Wrong { why } => fail Bad { line: i + 2, why } }
+    f.body = x.body(i)?
+    put_body(mut o, f)
+    x.compare(i + 2, o, "")?
+    let k = i + 3
+    if k < x.lines.len() && x.lines[k].kind is .Comments {
+        let c = x.cursor(k)
+        f.comments = c.comments() catch { Wrong { why } => fail Bad { line: k + 1, why } }
+        if f.comments.is_empty() { fail Bad { line: k + 1, why: "a comments record without a comment" } }
+        o.clear()
+        put_comments(mut o, f)
+        x.compare(k, o, "")?
+        k += 1
+    }
+    if k < x.lines.len() && x.lines[k].kind is .Registers {
+        let c = x.cursor(k)
+        let list = c.registers() catch { Wrong { why } => fail Bad { line: k + 1, why } }
+        o.clear()
+        put_registers(mut o, at, list)
+        x.compare(k, o, "")?
+        f.registers = .Some(move list)
+    }
+    o.clear()
+    put_own(mut o, f, size)
+    x.compare(i + 1, o, "")?
+    if size != f.entry_size() { fail Bad { line: i + 3, why: "the body has ${f.entry_size()} bytes at the entry, but $size in line ${i + 2}" } }
+    o.clear()
+    put_callee(mut o, f, size)
+    x.compare(i, o, " as in line ${i + 2}")?
+    move f
+}
+priv fn Index.cursor(x: Index, i: u64) -> Cursor from { x } { let l = x.lines[i]; Cursor { d: x.text.view_of(), at: l.from, end: l.end } }
+
+/// The body of a function without the rest, from its first line.
+pub fn Index.body(x: Index, i: u64) -> Vec<Span> fails { Bad } { let c = x.cursor(i + 2); c.spans() catch { Wrong { why } => fail Bad { line: i + 3, why } } }
+
+/// The last address that a record says something about.
+pub fn Index.last(x: Index, i: u64) -> u64 fails { Bad } {
+    let l = x.lines[i]
+    let c = x.cursor(i)
+    try {
+        match l.kind {
+            .Data => l.at + c.data(l.at)?.size.to_u64() - 1,
+            .Undefined => c.address()?,
+            .Import => l.at + POINTER - 1,
+            .Callee => l.at + FUNCTION_SYMBOL - 1,
+            _ => l.at,
+        }
+    } catch { Wrong { why } => fail Bad { line: i + 1, why } }
+}
+
+/// Refuse a line that is not as it would be written. `source` says where the expected text comes from, if from another line.
+priv fn Index.compare(x: Index, i: u64, written: std.bytes.Bytes, source: str) fails { Bad } {
+    let d = x.text.view_of()[x.lines[i].start..x.lines[i].end + 1]
+    let w = written.view_of()
+    if d.eq(w) { return }
+    let k: u64 = 0
+    while k < d.len() && k < w.len() && d[k] == w[k] { k += 1 }
+    fail Bad { line: i + 1, why: "column ${k + 1}: found ${excerpt(d, k)}, expected ${excerpt(w, k)}$source" }
+}
+priv fn excerpt(d: [u8], at: u64) -> str {
+    let to = std.num.min(at + 40, std.bytes.find_byte(d, at, d.len(), '\n'))
+    if at == to { "the end of the line" } else { "`${std.text.from_utf8_lossy(d[at..to])}`" }
+}
+
+// ---- Parsers of the third field
+
+/// What a parser did not find.
+priv struct Wrong { why: str }
+/// A place in one field, which ends at `end`.
+@derive(Copy)
+priv struct Cursor { d: [u8], at: u64, end: u64 }
+
+/// Skip `s` if it comes next.
+priv fn Cursor.has(mut c: Cursor, s: str) -> bool {
+    let to = c.at + s.len()
+    if to > c.end || !c.d[c.at..to].eq(s) { return false }
+    c.at = to
+    true
+}
+/// Skip everything up to and with `s`.
+priv fn Cursor.past(mut c: Cursor, s: str) fails { Wrong } {
+    let to = std.bytes.find(c.d, c.at, c.end, s)
+    if to == c.end { fail Wrong { why: "no `$s` where it belongs" } }
+    c.at = to + s.len()
+}
+priv fn Cursor.hex(mut c: Cursor) -> u64 fails { Wrong } {
+    let from = c.at
+    let v: u64 = 0
+    while c.at < c.end {
+        let b = c.d[c.at]
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else { if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { break } }
+        v = (v << 4) | digit.to_u64()
+        c.at += 1
+    }
+    if c.at == from || c.at > from + 16 { fail Wrong { why: "a hexadecimal number is missing or too long" } }
+    v
+}
+priv fn Cursor.address(mut c: Cursor) -> u64 fails { Wrong } {
+    let v = c.hex()?
+    if v > std.u32.MAX { fail Wrong { why: "an address has more than 32 bits" } }
+    v
+}
+/// A decimal number.
+priv fn Cursor.small(mut c: Cursor) -> u32 fails { Wrong } {
+    let from = c.at
+    let v: u64 = 0
+    while c.at < c.end && c.d[c.at] >= '0' && c.d[c.at] <= '9' && v <= std.u32.MAX { v = v * 10 + (c.d[c.at] - '0').to_u64(); c.at += 1 }
+    if c.at == from || v > std.u32.MAX { fail Wrong { why: "a number is missing or too large" } }
+    v.to_u32()
+}
+/// The rest of an attribute, and its closing quote.
+priv fn Cursor.quoted(mut c: Cursor) -> str fails { Wrong } {
+    let from = c.at
+    c.past("\"")?
+    unescaped(c.d[from..c.at - 1])?
+}
+/// Text up to the next element.
+priv fn Cursor.content(mut c: Cursor) -> str fails { Wrong } {
+    let from = c.at
+    c.past("<")?
+    c.at -= 1
+    unescaped(c.d[from..c.at])?
+}
+priv const MARKS: [(str, u8); 8] = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&apos;", '\''), ("&#x9;", '\t'), ("&#xa;", '\n'), ("&#xd;", '\r')]
+priv fn unescaped(d: [u8]) -> str fails { Wrong } {
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let to = std.bytes.find_byte(d, at, d.len(), '&')
+        o.push_bytes(d[at..to])
+        at = to
+        if at == d.len() { break }
+        let n = at
+        for m in MARKS { if at + m.0.len() <= d.len() && d[at..at + m.0.len()].eq(m.0) { o.push_byte(m.1); n = at + m.0.len(); break } }
+        // A name of a place may have a bare one.
+        if n == at { o.push_byte('&'); n = at + 1 }
+        at = n
+    }
+    o.into_str() catch { Malformed { .. } => fail Wrong { why: "a text is not UTF-8" } }
+}
+
+priv fn span(first: u64, last: u64) -> Span fails { Wrong } {
+    if last < first { fail Wrong { why: "a range ends before it begins" } }
+    Span { first, last }
+}
+priv fn Cursor.spans(mut c: Cursor) -> Vec<Span> fails { Wrong } {
+    let out: Vec<Span> = []
+    loop {
+        let first = c.address()?
+        if !c.has("-") { fail Wrong { why: "a range has no end" } }
+        if out.len() > 0 && first <= out[out.len() - 1].last { fail Wrong { why: "the ranges are not in order" } }
+        out.push(span(first, c.address()?)?)
+        if !c.has(" ") { return move out }
+    }
+}
+
+priv fn Cursor.options(mut c: Cursor) -> Options fails { Wrong } {
+    c.past("<readonly>")?
+    let constants = c.has("on")
+    c.past("<setlanguage>")?
+    let language = c.content()?
+    c.past("<protoeval>")?
+    Options { constants, language, convention: c.content()? }
+}
+priv fn Cursor.block(mut c: Cursor, at: u64) -> Block fails { Wrong } {
+    let s = span(at, c.address()?)?
+    c.past("&#x9;")?
+    let (read, write, execute, volatile) = (c.flag("r"), c.flag("w"), c.flag("x"), c.flag("v"))
+    c.past("&#x9;")?
+    Block { name: unescaped(c.d[c.at..c.end])?, span: s, read, write, execute, volatile }
+}
+priv fn Cursor.flag(mut c: Cursor, letter: str) -> bool {
+    if c.has(letter) { return true }
+    let _ = c.has("-")
+    false
+}
+
+/// The path of the namespace in a `<doc>`.
+priv fn Cursor.within(mut c: Cursor) -> str fails { Wrong } {
+    c.past("<doc id=\"")?
+    if c.has("0x0\"") { "" } else { c.quoted()? }
+}
+priv fn Cursor.data(mut c: Cursor, at: u64) -> Data fails { Wrong } {
+    let within = c.within()?
+    c.past("<symbol")?
+    let named_by: NamedBy = if c.has(" id=\"0x0\"") { .Nobody } else { if c.has(" id=") { .Symbol } else { .Reference } }
+    c.past(" name=\"")?
+    let name = c.quoted()?
+    c.past(" namelock=\"true\"")?
+    let constant = c.has(" readonly=\"true\"")
+    c.past(">")?
+    let ty = c.ty()?
+    c.past(" size=\"")?
+    let size = c.small()?
+    if size == 0 { fail Wrong { why: "data without a size" } }
+    Data { at, size, name, named_by, within, constant, ty: move ty }
+}
+priv fn Cursor.label(mut c: Cursor, at: u64) -> Label fails { Wrong } {
+    let within = c.within()?
+    c.past(" name=\"")?
+    let name = c.quoted()?
+    c.past(" namelock=\"true\"")?
+    Label { at, name, within, constant: c.has(" readonly=\"true\"") }
+}
+priv fn Cursor.import(mut c: Cursor, at: u64) -> Import fails { Wrong } {
+    c.past("<function id=\"")?
+    let id = c.quoted()?
+    c.past(" name=\"")?
+    let name = c.quoted()?
+    c.past(" size=\"")?
+    let function = c.small()? != 1
+    if !id.ends_with("::$name") { fail Wrong { why: "the id of an import is its library and its name" } }
+    Import { at, library: id[..id.len() - name.len() - 2].clone(), name, function }
+}
+priv fn Cursor.registers(mut c: Cursor) -> Vec<Register> fails { Wrong } {
+    let out: Vec<Register> = []
+    c.past(">")?
+    while c.has("<set space=\"register\" offset=\"0x") {
+        let offset = c.address()?.to_u32()
+        c.past(" size=\"")?
+        let size = c.small()?
+        c.past(" val=\"0x")?
+        out.push(Register { offset, size, value: c.hex()? })
+        c.past("/>")?
+    }
+    move out
+}
+priv fn Cursor.flow(mut c: Cursor) -> Flow fails { Wrong } {
+    match std.text.from_utf8_lossy(c.d[c.at..c.end]) { "BRANCH" => .Branch, "CALL" => .Call, "CALL_RETURN" => .CallReturn, "RETURN" => .Return, w => fail Wrong { why: "no such flow: $w" } }
+}
+priv fn Cursor.string(mut c: Cursor, at: u64) -> Text fails { Wrong } {
+    let from = c.at
+    c.past("\t")?
+    let ty = std.text.from_utf8_lossy(c.d[from..c.at - 1])
+    let size = c.small()?
+    c.past("\t")?
+    if c.has("-") { return Text { at, ty, size, text: .None } }
+    let text = std.bytes.Bytes.new()
+    let _ = text.push_hex_decoded(std.text.from_utf8_lossy(c.d[c.at..c.end])) catch { Malformed { .. } => fail Wrong { why: "the bytes of a text are no hexadecimal digits" } }
+    Text { at, ty, size, text: .Some(text.into_vec()) }
+}
+
+/// A function without body and comments, and how many bytes the record gives its symbol.
+priv fn Cursor.function(mut c: Cursor, entry: u64) -> (Function, u32) fails { Wrong } {
+    let f = Function { entry, name: "", body: [] }
+    f.within = c.within()?
+    c.past(" name=\"")?
+    f.name = c.quoted()?
+    c.past(" size=\"")?
+    let size = c.small()?
+    c.past("<symbollist")?
+    if c.has(">") { c.variables(mut f)? }
+    c.past("<prototype extrapop=\"")?
+    if !c.has("unknown") {
+        let below = c.has("-")
+        let n = c.small()?.to_i64()
+        f.purge = .Some(((if below { -n } else { n }) - RETURN_ADDRESS.to_i64()).to_i32())
+    }
+    c.past(" model=\"")?
+    let model = c.quoted()?
+    if c.has(" modellock=\"true\"") { f.convention = .Some(move model) }
+    f.varargs = c.has(" dotdotdot=\"true\"")
+    f.takes_nothing = c.has(" voidlock=\"true\"")
+    f.no_return = c.has(" noreturn=\"true\"")
+    c.past("<returnsym")?
+    if c.has(" typelock=\"true\">") { let at = c.storage()?; f.returns = .Some(Returned { ty: c.ty()?, at: move at }) }
+    c.past("</returnsym>")?
+    if c.has("<inject>") { f.fixup = .Some(c.content()?) }
+    c.past("</prototype>")?
+    if c.has("<override>") {
+        while c.has("<protooverride>") {
+            c.past(" offset=\"0x")?
+            let at = c.address()?
+            f.calls.push((at, c.signature()?))
+            c.past("</protooverride>")?
+        }
+    }
+    (move f, size)
+}
+priv fn Cursor.variables(mut c: Cursor, mut f: Function) fails { Wrong } {
+    let params: Vec<(u64, Param)> = []
+    while c.has("<mapsym><symbol id=\"@") {
+        let owner = c.address()?
+        c.past(" name=\"")?
+        let name = c.quoted()?
+        c.past(" cat=\"")?
+        let is_local = c.has("-1\"")
+        let i: u64 = 0
+        if !is_local { c.past(" index=\"0x")?; i = c.hex()?; if owner != f.entry { f.thunk = .Some(owner) } }
+        c.past(">")?
+        let ty = c.ty()?
+        c.past("</symbol>")?
+        let at = c.storage()?
+        if is_local { f.locals.push(Local { name, ty: move ty, at: move at }) } else { params.push((i, Param { name, ty: move ty, at: move at })) }
+        c.past("</mapsym>")?
+    }
+    params.sort_by { a, b => a.0.cmp(b.0) }
+    for x in move params { f.params.push(x.1) }
+}
+priv fn Cursor.comments(mut c: Cursor) -> Vec<Comment> fails { Wrong } {
+    let out: Vec<Comment> = []
+    c.past("<commentdb>")?
+    while c.has("<comment type=\"") {
+        let place: CommentPlace = match c.quoted()? { "header" => .Header, "user1" => .EndOfLine, "user2" => .Before, "user3" => .After, w => fail Wrong { why: "no such comment: $w" } }
+        c.past("<addr ")?
+        c.past("<addr space=\"ram\" offset=\"0x")?
+        let at = c.address()?
+        c.past("<text>")?
+        out.push(Comment { at, place, text: c.content()? })
+        c.past("</comment>")?
+    }
+    move out
+}
+
+priv fn Cursor.storage(mut c: Cursor) -> Storage fails { Wrong } {
+    if c.has("<addr/>") { return .Nowhere }
+    if c.has("<addr space=\"join\" piece1=\"register:0x") {
+        let offset = c.address()?.to_u32()
+        c.past(":")?
+        let held = c.small()?
+        c.past(" logicalsize=\"0x")?
+        let size = c.address()?.to_u32()
+        c.past("/>")?
+        return .Part { offset, held, size }
+    }
+    let stack = c.has("<addr space=\"stack\" offset=\"0x")
+    if !stack && !c.has("<addr space=\"register\" offset=\"0x") { fail Wrong { why: "a variable is neither on the stack nor in a register" } }
+    let offset = c.address()?.to_u32()
+    c.past(" size=\"")?
+    let size = c.small()?
+    c.past("/>")?
+    if stack { .Stack { offset: offset.to_i32(), size } } else { .Register { offset, size } }
+}
+priv fn Cursor.signature(mut c: Cursor) -> Signature fails { Wrong } {
+    c.past("<returnsym typelock=\"true\"><addr/>")?
+    let s = Signature { returns: c.ty()?, params: [] }
+    c.past("<internallist")?
+    if c.has(" first=\"") { s.fixed = .Some(c.small()?) }
+    c.past(">")?
+    while c.has("<param") {
+        let name = if c.has(" name=\"") { c.quoted()? } else { "" }
+        c.past("<addr/>")?
+        s.params.push((name, c.ty()?))
+        c.past("</param>")?
+    }
+    move s
+}
+
+priv fn Cursor.ty(mut c: Cursor) -> Type fails { Wrong } {
+    if c.has("<void/>") { return .Void }
+    if c.has("<typeref name=\"") {
+        let name = c.quoted()?
+        let id = c.id()?
+        let size: Option<u32> = .None
+        if c.has(" size=\"") { size = .Some(c.small()?) }
+        c.past("/>")?
+        return .Named { name, id, size }
+    }
+    if c.has("<def name=\"") {
+        let name = c.quoted()?
+        let id = c.id()?
+        c.past(">")?
+        let of = Box.new(c.ty()?)
+        c.past("</def>")?
+        return .Typedef { name, id, of: move of }
+    }
+    if !c.has("<type name=\"") { fail Wrong { why: "no type where one belongs" } }
+    let name = c.quoted()?
+    let id: u64 = if name.is_empty() { 0 } else { c.id()? }
+    c.past(" metatype=\"")?
+    let kind = c.quoted()?
+    c.past(" size=\"")?
+    let size = c.small()?
+    match kind {
+        "ptr" => { c.past(">")?; let to = Box.new(c.ty()?); c.past("</type>")?; return .Pointer { size, to: move to } }
+        "array" => {
+            c.past(" arraysize=\"")?
+            let count = c.small()?
+            c.past(">")?
+            let of = Box.new(c.ty()?)
+            c.past("</type>")?
+            return .Array { size, count, of: move of }
+        }
+        "struct" => {
+            c.past(" alignment=\"")?
+            let align = c.small()?
+            let fields: Vec<Field> = []
+            c.past(">")?
+            while c.has("<field name=\"") {
+                let field = c.quoted()?
+                c.past(" offset=\"")?
+                let offset = c.small()?
+                c.past(">")?
+                fields.push(Field { name: field, offset, ty: c.ty()? })
+                c.past("</field>")?
+            }
+            c.past("</type>")?
+            return .Struct { name, id, size, align, fields: move fields }
+        }
+        "code" => {
+            if c.has("\"/>") { return .Base { name, id, size, kind: .Code, letters: .No } }
+            let signature = Box.new(c.signature()?)
+            c.past("</type>")?
+            return .Function { name, id, size, signature: move signature }
+        }
+        _ => {}
+    }
+    let letters = c.letters()
+    c.past("/>")?
+    .Base { name, id, size, kind: kind_named(kind)?, letters }
+}
+priv fn Cursor.core(mut c: Cursor) -> Type fails { Wrong } {
+    c.past(" name=\"")?
+    let name = c.quoted()?
+    c.past(" size=\"")?
+    let size = c.small()?
+    c.past(" metatype=\"")?
+    let kind = kind_named(c.quoted()?)?
+    c.at -= 1
+    let letters = c.letters()
+    c.at += if letters is .No { 1 } else { 0 }
+    let id = c.id()?
+    c.past("/>")?
+    .Base { name, id, size, kind, letters }
+}
+/// The mark of a letter behind the last attribute, whose closing quote comes next.
+priv fn Cursor.letters(mut c: Cursor) -> Letters { if c.has("\" char=\"true\"") { .Char } else { if c.has("\" utf=\"true\"") { .Wide } else { .No } } }
+priv fn Cursor.id(mut c: Cursor) -> u64 fails { Wrong } { c.past(" id=\"0x")?; let v = c.hex()?; c.past("\"")?; v }
+priv fn kind_named(name: str) -> Kind fails { Wrong } {
+    match name { "unknown" => .Unknown, "int" => .Int, "uint" => .Uint, "float" => .Float, "bool" => .Bool, "code" => .Code, "void" => .Void, _ => fail Wrong { why: "no such kind of type: $name" } }
+}

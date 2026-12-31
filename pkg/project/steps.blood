@@ -1,0 +1,238 @@
+namespace project
+
+// The analysis of the code, step by step.
+
+/// Everything that the facts about the code may depend on. The analysis gets this and nothing else, and all of it is in the key of the cache. So a step
+/// that needs more gets a field here, and nothing else has to change.
+///
+/// Names from symbols.txt and xbsymdb.tsv are not here. They change often, and no fact about the code may depend on them.
+@derive(bind.Pack)
+pub struct Given {
+    /// The game file.
+    pub file: Vec<u8>
+    /// Where a function begins, says symbols.txt. In order.
+    pub starts: Vec<u32>
+    /// The text of library.tsv and types.tsv.
+    pub library: str
+    pub types: str
+    /// Language files, name and bytes, in place of those that are built in.
+    pub processors: Vec<(str, Vec<u8>)>
+}
+
+pub struct Failed { pub why: str }
+
+/// The parts of `Facts`. `Functions` has the bodies, thunks and purges, and the variables of the functions.
+@derive(Copy, Eq, std.Show)
+priv enum Part { Functions, Data, Labels, Undefined, Imports, Flows, Places, Strings, Instructions, Switches, References, Items }
+
+priv struct Step { name: str, reads: Vec<Part>, writes: Vec<Part>, job: Job }
+@derive(Copy)
+priv enum Job { Bodies, References, Outside, Returns }
+
+/// All steps, in their order. A new step is one line here, one in `run` and its function below. At the start, `begin` has filled in what the file and library.tsv
+/// say: the functions with nothing but their start, prototype and comments, the imports, the blocks and the types.
+///
+/// Each step runs once. What "outside" adds is in no function, and the steps before it look at functions only, as Ghidra does before it knows that code. And
+/// "returns" gives the only instruction of some thunks a flow. No value and no place on the stack depends on that, and the reference of the jump goes to the
+/// start of a function, where "outside" does not ask if it is a jump or a call. A test runs the steps again with these flows, and apps/data-tables and
+/// apps/stack-tables do so with the whole game.
+///
+/// What repeats is inside a step and ends by itself. "bodies" goes over the switches until their targets stay the same, at most 10 times. "outside" goes on only
+/// while it puts code or data where nothing stood.
+priv fn steps() -> Vec<Step> {
+    [
+        Step { name: "bodies", job: .Bodies, reads: [], writes: [.Functions, .Imports, .Flows, .Instructions, .Switches] }
+        Step { name: "references", job: .References, reads: [.Functions, .Imports, .Flows, .Instructions, .Switches], writes: [.References, .Functions, .Imports] }
+        Step { name: "outside", job: .Outside, reads: [.Functions, .Imports, .Flows, .Instructions, .Switches, .References], writes: [.Instructions, .Switches, .Flows, .Imports, .References, .Items, .Data, .Undefined, .Strings] }
+        Step { name: "returns", job: .Returns, reads: [.Functions, .Instructions, .References], writes: [.Flows, .References] }
+    ]
+}
+
+priv fn run(j: Job, mut w: Work) -> Result<(), str> needs { std.tasks.Tasks } {
+    match j { .Bodies => bodies(mut w), .References => references(mut w), .Outside => outside(mut w), .Returns => returns(mut w) }
+}
+
+/// What the steps work on.
+pub struct Work {
+    pub env: ir.Env
+    pub image: xbe.Image
+    /// What library.tsv and types.tsv give. The functions have names made from their address.
+    pub given: names.Names
+    pub types: names.Types
+    pub code: analysis.body.Code
+    pub program: program.Program
+    pub switches: Vec<program.engine.JumpTable> = []
+    pub references: Vec<analysis.Reference> = []
+    /// What the code in functions reads and writes, and where its values lead as jumps. Only the search for code outside functions needs that.
+    pub accesses: Vec<analysis.constant.Access> = []
+    pub leads: Vec<u64> = []
+    /// The code that is in no function.
+    pub outside: Vec<analysis.outside.Piece> = []
+    pub items: Vec<analysis.data.Item> = []
+    pub problems: Vec<Problem> = []
+}
+
+priv fn begin(g: Given) -> Work fails { Failed } {
+    try {
+        let image = xbe.Image.parse(g.file.clone())?
+        let types = names.Types.read("types.tsv", g.types)?
+        let given = names.join(image, names.Tables {
+            database: names.Database { file: "", names: [] }
+            library: names.Library.read("library.tsv", g.library)?
+            types: types.clone()
+            symbols: names.SymbolsFile { file: "", entries: [names.Entry { line: 0, at, kind: .Function, size: 1, name: "FUN_${std.text.fmt_hex_u64(at.to_u64(), 8)}", tier: .Auto, evidence: "" } for at in g.starts] }
+        })?
+        let env = builtin.env(g.processors)?
+        let code = analysis.body.Code.new(listing.Decoder.of(env), xbe.listing.image(image))
+        let p = given.program(image, types)
+        p.types.append_move(analysis.data.types(image))
+        put_registers(env, mut p)
+        Work { env: move env, image: move image, given: move given, types: move types, code: move code, program: move p }
+    } catch {
+        xbe.Error { field, why } => fail Failed { why: "$field: $why" }
+        names.Bad { file, line, why } => fail Failed { why: "$file:$line: $why" }
+        ir.BadEnv { why } => fail Failed { why }
+    }
+}
+
+/// Note where the registers with a known value change from one function to the next.
+priv fn put_registers(env: ir.Env, mut p: program.Program) {
+    let last: Option<Vec<program.Register>> = .None
+    for f in mut p.functions {
+        let list = [program.Register { offset: r.at.offset.to_u32(), size: r.at.size, value: r.val } for r in env.arch.tracked.at(proto.Addr { space: env.arch.machine.code, offset: f.entry })]
+        if last is .Some(known) && known == list { continue }
+        last = .Some(list.clone())
+        f.registers = .Some(move list)
+    }
+}
+
+/// Run all steps. The answer is what `read_facts` takes. `done` gets the name of each step behind it, and at the end that of the packing.
+pub fn analyze(g: Given, done: str -> ()) -> Vec<u8> needs { std.tasks.Tasks } fails { Failed } {
+    let w = begin(g)?
+    done("begin")
+    for s in steps() {
+        if run(s.job, mut w) is .Err(why) { fail Failed { why: "${s.name}: $why" } }
+        done(s.name)
+    }
+    let bytes = write_facts(facts_of(w))
+    done("pack")
+    bytes
+}
+
+// ---- The steps
+
+/// Bodies, thunks, purges, jumps that are calls, and the tables of switches.
+priv fn bodies(mut w: Work) -> Result<(), str> needs { std.tasks.Tasks } {
+    let (n, types) = (w.given.clone(), w.types.clone())
+    let s = analysis.switches.settle(w.env, mut w.code, mut w.program, { q => n.put_into(types, mut q) }) catch { program.engine.Failed { why } => return .Err(why.clone()) }
+    for at in s.unsettled { w.problems.push(Problem { step: "bodies", at, why: "the targets of the switch still changed in the last round" }) }
+    for x in s.failed { w.problems.push(Problem { step: "bodies", at: x.0, why: "no switch tables: ${x.1}" }) }
+    w.switches = s.tables.clone()
+    .Ok(())
+}
+
+/// Every reference of the code in functions, and the variables on the stack. The references are those that the instructions make themselves, the cases of
+/// switches, those that come from values, plain numbers that are an address, which keep the source `.Number`, and those to the stack.
+///
+/// A jump whose targets are known only from values, such as the one at 000c3143, gets references to them and no larger body, as in Ghidra. So the code there is
+/// in no function. The C of all functions is the same with the larger bodies.
+priv fn references(mut w: Work) -> Result<(), str> needs { std.tasks.Tasks } {
+    let s = scene(w)
+    let tables = jumps_of(w)
+    w.references = []
+    w.accesses = []
+    w.leads = []
+    let i: u64 = 0
+    for part in std.tasks.par_map_dynamic(shares(s.program.functions.len(), SHARE), 1, { x => look_at(s, tables, x.0, x.1) }) {
+        w.references.append_copy(part.references)
+        w.accesses.append_copy(part.accesses)
+        w.leads.append_copy(part.leads)
+        for list in part.locals { w.program.functions[i].locals = list.clone(); i += 1 }
+    }
+    note_calls(mut w)
+    .Ok(())
+}
+
+/// What some functions do. All is in the order of the functions, and of the instructions in each.
+priv struct Looked { references: Vec<analysis.Reference> = [], accesses: Vec<analysis.constant.Access> = [], leads: Vec<u64> = [], locals: Vec<Vec<program.Local>> = [] }
+
+/// Look at the functions from position `first` to `end`.
+priv fn look_at(s: analysis.values.Scene, tables: Map<u64, Vec<u64>>, first: u64, end: u64) -> Looked {
+    let d = listing.Decoder.of(s.env)
+    let c = analysis.constant.Constants {}
+    let out = Looked {}
+    for i in first..end {
+        let b = analysis.values.Body.of(s, mut d, i)
+        let f = analysis.constant.references(s, b, tables, mut c)
+        out.locals.push(analysis.stack.analyze(s, b, mut f))
+        for list in f.refs { out.references.append_copy(list) }
+    }
+    out.accesses = std.mem.take(mut c.accesses)
+    out.leads = std.mem.take(mut c.flows)
+    out
+}
+
+/// Code that is in no function, with its switches and references, and all data. One leads to the other, so analysis.outside finds them together. It also finds
+/// more places where a jump in a function goes, and plain numbers that go into the middle of the new code and so are none.
+priv fn outside(mut w: Work) -> Result<(), str> needs { std.tasks.Tasks } {
+    let f = analysis.outside.find(analysis.outside.Given {
+        env: w.env.clone(), memory: w.code.memory.clone(), loaded: analysis.data.loaded(w.image), program: w.program.clone(), code: code_of(w), jumps: jumps_of(w), read: .Some(w.code.clone())
+        switches: [analysis.data.Switch { at: t.at, to: t.to.clone(), reads: [(r.at, r.size, r.count) for r in t.reads] } for t in w.switches]
+        inside: .Some(analysis.outside.Inside { references: std.mem.take(mut w.references), accesses: std.mem.take(mut w.accesses), leads: std.mem.take(mut w.leads) })
+    }) catch { program.engine.Failed { why } => return .Err(why.clone()) }
+    for x in f.failed { w.problems.push(Problem { step: "outside", at: x.0, why: "no switch tables: ${x.1}" }) }
+    w.outside = f.code.clone()
+    for x in f.code { if x.over is .Some(over) { w.program.flows.push((x.at, over)) } }
+    w.program.flows.sort_by { a, b => a.0.cmp(b.0) }
+    for t in f.tables { w.switches.push(t.clone()) }
+    w.switches.sort_by { a, b => a.at.cmp(b.at) }
+    w.items = f.data.items.clone()
+    w.references = f.references.clone()
+    w.references.append_copy(f.data.references)
+    note_calls(mut w)
+    let code = [analysis.data.Code { at: x.0, length: x.1, falls: false } for x in code_of(w)]
+    f.data.put_records(w.references, code, [], mut w.program)
+    .Ok(())
+}
+
+/// Which thunks end in a call and a return, see thunks.blood. The jump is the only instruction there.
+priv fn returns(mut w: Work) -> Result<(), str> {
+    let late = late_thunks(mut w)
+    for at in late { w.program.flows.push((at, .CallReturn)) }
+    w.program.flows.sort_by { a, b => a.0.cmp(b.0) }
+    let all: Set<u64> = Set.new()
+    for at in late { let _ = all.insert(at) }
+    for r in mut w.references { if all.contains(r.from) { r.kind = .Flow(.Call) } }
+    .Ok(())
+}
+
+// ---- For several steps
+
+/// An import is a function when a call goes there, also through a register: FunctionAnalyzer.java:86.
+priv fn note_calls(mut w: Work) { for r in w.references { if r.to is .External(n) && r.kind is .Flow(k) && k.is_call() { w.program.imports[n - 1].function = true } } }
+
+/// Where each jump through a table goes.
+priv fn jumps_of(w: Work) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for t in w.switches { out.insert(t.at, analysis.switches.targets(t)) }
+    out
+}
+
+/// Address and length of each known instruction.
+priv fn code_of(w: Work) -> Vec<(u64, u32)> {
+    let out = [(w.code.steps[k].at, w.code.steps[k].length) for k in 0..w.code.owners.len() if w.code.owners[k] != analysis.body.NONE]
+    for x in w.outside { out.push((x.at, x.length)) }
+    out
+}
+
+/// The program as the steps before left it, for the steps that look at the code of all functions.
+priv fn scene(w: Work) -> analysis.values.Scene needs { std.tasks.Tasks } {
+    let code = code_of(w)
+    let named = std.tasks.par_map(shares(code.len(), CODE_SHARE)) { x => analysis.values.names(w.env, w.code.memory, code[x.0..x.1]) }
+    analysis.values.Scene.new(w.env.clone(), w.code.memory.clone(), w.program.clone(), code, named)
+}
+
+/// How many instructions, or functions, one thread takes at once.
+priv const CODE_SHARE: u64 = 10_000
+priv const SHARE: u64 = 32
+priv fn shares(count: u64, size: u64) -> Vec<(u64, u64)> { [(k * size, std.num.min((k + 1) * size, count)) for k in 0..(count + size - 1) / size] }

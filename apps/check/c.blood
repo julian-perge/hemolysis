@@ -1,0 +1,122 @@
+namespace check
+
+pub struct Text {
+    pub address: str
+    pub span: Span
+    pub failed: bool
+}
+
+/// The C of many functions, in one piece of memory.
+pub struct Texts { pub data: Vec<u8>, pub items: Vec<Text> }
+
+priv fn is_address(s: str) -> bool {
+    if s.len() != 8 { return false }
+    for b in std.bytes.of_str(s) { if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+pub fn read_texts(path: str) -> Texts needs { std.sys.Fs } fails { Stop } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail wrong("$path: ${kind.message()}") }
+    if s.kind is .Dir { read_folder(path)? } else { read_stream(path, read_file(path)?)? }
+}
+
+priv fn read_folder(path: str) -> Texts needs { std.sys.Fs } fails { Stop } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(path) catch { std.sys.IoError { kind, .. } => fail wrong("$path: ${kind.message()}") }]
+    if names.is_empty() { fail Stop { code: 3, why: "$path has no files" } }
+    names.sort()
+    let t = Texts { data: [], items: [] }
+    for name in names {
+        if name.len() != 10 || !name.ends_with(".c") || !is_address(name[0..8]) {
+            fail Stop { code: 3, why: "$path/$name is not named after the address of a function, as 00011010.c is" }
+        }
+        let start = t.data.len()
+        t.data.append_copy(std.sys.Fs.read("$path/$name") catch { std.sys.IoError { kind, .. } => fail wrong("$path/$name: ${kind.message()}") })
+        t.items.push(Text { address: name[0..8].clone(), span: Span { start, end: t.data.len() }, failed: false })
+    }
+    t
+}
+
+priv fn broken_at(path: str, d: [u8], at: u64, why: str) -> Stop {
+    let line: u64 = 1
+    for b in d[0..at] { if b == '\n' { line += 1 } }
+    broken(path, line, why)
+}
+
+/// Read answers of the form "=== ADDRESS LENGTH", the text and a line feed, or "=== ADDRESS failed WHY".
+priv fn read_stream(path: str, move data: Vec<u8>) -> Texts fails { Stop } {
+    let items: Vec<Text> = []
+    let d = data.view_of()
+    let at: u64 = 0
+    while at < d.len() {
+        let start = at
+        let end = std.bytes.find_byte(d, start, d.len(), '\n')
+        let shown = excerpt(d[start..end], 0)
+        if end == d.len() { fail broken_at(path, d, start, "the file is cut: it ends inside this line, '$shown'") }
+        let words = std.text.from_utf8_lossy(d[start..end]).split(" ")
+        if words.len() < 3 || words[0] != "===" || !is_address(words[1]) {
+            fail broken_at(path, d, start, "an answer starts with '=== ADDRESS LENGTH' or '=== ADDRESS failed WHY', and this is '$shown'")
+        }
+        let address = words[1].clone()
+        at = end + 1
+        if words[2] == "failed" {
+            items.push(Text { address, span: Span { start: start + "=== 00000000 ".len(), end }, failed: true })
+            continue
+        }
+        let length = std.num.parse_u64(words[2]) catch { _ => fail broken_at(path, d, start, "'${words[2]}' is no length") }
+        if words.len() != 3 || "$length" != words[2] { fail broken_at(path, d, start, "behind the address stands more than a plain length, '$shown'") }
+        if length >= d.len() - at { fail broken_at(path, d, start, "the file is cut: it ends inside the $length bytes of $address") }
+        if d[at + length] != '\n' { fail broken_at(path, d, start, "the C of $address does not end after $length bytes") }
+        items.push(Text { address, span: Span { start: at, end: at + length }, failed: false })
+        at += length + 1
+    }
+    Texts { data, items }
+}
+
+/// Our answers for one function. Several count as different, and the value names each of them in an order that does not depend on the file.
+priv fn answers_text(ours: Texts, mine: Vec<u64>) -> str {
+    let all = [short(ours.data.view_of()[ours.items[i].span.start..ours.items[i].span.end]) for i in mine]
+    if all.len() == 1 { return all[0].clone() }
+    all.sort()
+    "${all.len()} answers: ${join_cells(all)}"
+}
+
+/// Every function of the reference needs one answer that equals it.
+pub fn compare_texts(reference: Texts, ours: Texts) -> Comparison {
+    let n = Counts {}
+    let found: Vec<Found> = []
+    let answers: Map<str, Vec<u64>> = Map.new()
+    for i in 0..ours.items.len() { answers.push_entry(ours.items[i].address.clone(), i) }
+    let nothing = Span { start: 0, end: 0 }
+    for r in reference.items {
+        n.rows += 1
+        let a = reference.data.view_of()[r.span.start..r.span.end]
+        let mine = answers.remove(r.address) ?? []
+        if mine.is_empty() {
+            n.lost += 1
+            found.push(Found { key: r.address.clone(), what: "lost", reference: short(a), ours: "", a: r.span, b: nothing })
+            continue
+        }
+        let o = ours.items[mine[0]]
+        let b = ours.data.view_of()[o.span.start..o.span.end]
+        if mine.len() == 1 && !o.failed && std.bytes.eq(a, b) {
+            n.equal += 1
+            continue
+        }
+        n.changed += 1
+        let doubled = mine.len() > 1
+        found.push(Found {
+            key: r.address.clone(),
+            what: if doubled { "doubled" } else { if o.failed { "failed" } else { "text" } },
+            reference: short(a),
+            ours: answers_text(ours, mine),
+            a: r.span,
+            b: if doubled { nothing } else { o.span },
+        })
+    }
+    for o in ours.items {
+        let .Some(mine) = answers.remove(o.address) else { continue }
+        n.extra += 1
+        found.push(Found { key: o.address.clone(), what: "extra", reference: "", ours: answers_text(ours, mine), a: nothing, b: if mine.len() > 1 { nothing } else { o.span } })
+    }
+    Comparison { counts: n, found }
+}

@@ -1,0 +1,115 @@
+namespace constants
+
+priv const INPUT: str = "ghidra-input"
+priv const OWN: str = "own"
+
+priv struct Reason { reason: str, evidence: str }
+priv fn because(reason: str, evidence: str) -> Option<Reason> { .Some(Reason { reason: reason.clone(), evidence: evidence.clone() }) }
+priv fn put_reason(mut d: check.Listed, r: Option<Reason>) {
+    d.reason = if r is .Some(x) { x.reason.clone() } else { "" }
+    d.evidence = if r is .Some(x) { x.evidence.clone() } else { "" }
+}
+
+priv struct Near { key: str, what: str, is_primary: bool }
+
+priv struct Case {
+    k: view Known
+    set: str
+    listed: Set<str> = Set.new()
+    given_in_input: Map<str, Reason> = Map.new()
+    one_sided_at_operand: Map<str, Vec<Near>> = Map.new()
+}
+
+priv fn difference(d: check.Listed) -> str { std.text.join([d.table.clone(), d.key.clone(), d.what.clone(), d.reference.clone(), d.ours.clone()], "\t") }
+
+priv fn is_jump_target(d: check.Listed) -> bool { d.table == "references" && d.key.ends_with("|-1") && (d.reference.contains("COMPUTED_JUMP") || d.ours.contains("COMPUTED_JUMP")) }
+priv fn is_on_stack(d: check.Listed) -> bool { d.table == "references" && d.key.contains("|Stack[") }
+
+priv fn listed_in(set: str, rows: Vec<check.Listed>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for d in rows { if d.set == set && (d.table != "functions" || d.what == "body") { let _ = out.insert("${d.table}/${d.key}") } }
+    out
+}
+
+priv fn with_reasons(k: Known, set: str, rows: Vec<check.Listed>) -> Vec<check.Listed> fails { Wrong } {
+    let c = Case { k, set: set.clone(), listed: listed_in(set, rows) }
+    for d in rows {
+        if d.table != "references" { continue }
+        if d.set == INPUT { c.given_in_input.insert(difference(d), Reason { reason: d.reason.clone(), evidence: d.evidence.clone() }) }
+        if d.set == set && (d.what == "lost" || d.what == "extra") {
+            let w = d.key.split("|")
+            c.one_sided_at_operand.push_entry("${w[0]}|${w[2]}", Near { key: d.key.clone(), what: d.what.clone(), is_primary: "${d.reference}${d.ours}".contains("|primary|") })
+        }
+    }
+    let out = rows.clone()
+    for d in mut out {
+        if d.table != "references" || d.set != set || is_jump_target(d) || is_on_stack(d) { continue }
+        let at = hex(d.key.split("|")[0])?
+        if k.theirs.at(at) is .None && k.ours.at(at) is .None { continue }
+        let r = c.of_reference(d, at)
+        put_reason(mut d, r)
+    }
+    out
+}
+
+pub fn Case.other(c: Case, d: check.Listed, what: str, is_primary: bool) -> Option<str> {
+    let w = d.key.split("|")
+    for x in c.one_sided_at_operand.lookup("${w[0]}|${w[2]}") ?? [] { if x.what == what && x.key != d.key && (!is_primary || x.is_primary) { return .Some(x.key.clone()) } }
+    .None
+}
+
+pub fn Case.of_reference(c: Case, d: check.Listed, at: u64) -> Option<Reason> {
+    let k: view Known = c.k
+    let w = d.key.split("|")
+    if c.set != INPUT {
+        if k.theirs.at(at) is .None && k.code_at(at) != .Some(at) && k.ours.at(at) is .Some(f) {
+            if c.listed.contains("functions/${hex8(f)}") { return because("follows:functions/${hex8(f)}", if d.what == "extra" { "Only our body of ${hex8(f)} has an instruction at ${w[0]}" } else { "Our body of ${hex8(f)} has code at ${w[0]}, where Ghidra has data" }) }
+        }
+        if d.what == "type" && d.reference == "UNCONDITIONAL_JUMP" && d.ours == "UNCONDITIONAL_CALL" && c.listed.contains("instructions/${w[0]}") {
+            return because("follows:instructions/${w[0]}", "The jump is a call and a return here, and a jump for Ghidra")
+        }
+        if c.given_in_input.lookup(difference(d)) is .Some(r) { if r.reason != "code-outside" { return .Some(r) } }
+    }
+    match d.what { "primary" => c.of_primary(d), "extra" => c.of_extra(d, w), "lost" => c.of_lost(d, w, at), _ => .None }
+}
+
+pub fn Case.of_primary(c: Case, d: check.Listed) -> Option<Reason> {
+    let other = c.other(d, if d.reference == "-" { "lost" } else { "extra" }, true)?
+    because("follows:references/$other", "The operand has a second reference that only one side found, and it came first there")
+}
+
+pub fn Case.of_extra(c: Case, d: check.Listed, w: Vec<str>) -> Option<Reason> {
+    let k: view Known = c.k
+    if k.our_numbers.lookup(d.key) is .Some(kind) {
+        let was_searched = k.searched_for_numbers.contains(w[0])
+        if !was_searched && k.found_when_searched_again.contains("${d.key}|$kind") { return because("order", "ref/c4/later.tsv: Ghidra makes it when it looks for plain numbers here, which it did only in later code") }
+        if c.other(d, "lost", false) is .Some(other) { return because("follows:references/$other", "A plain number is no reference where the operand has one, and only Ghidra has the other one") }
+        if !was_searched && k.made_without_target_code.contains(d.key) { return because("order", "ref/c4/numbers.txt: Ghidra looked for plain numbers only in later code, not here. ref/c7/without.tsv: it makes this one when it does, before there is code at ${w[1]}") }
+        return .None
+    }
+    if k.target_was_always_code.contains(d.key) { return because("order", "ref/c6: Ghidra made the code at ${w[1]} before it followed ${w[0]}. ref/c7/without.tsv: it makes the reference when there is none. hemo follows all functions first") }
+    .None
+}
+
+pub fn Case.of_lost(c: Case, d: check.Listed, w: Vec<str>, at: u64) -> Option<Reason> {
+    let k: view Known = c.k
+    let to = memory_address(w[1])
+    let from = k.theirs.at(at)
+    let target: Option<u64> = if to is .Some(x) { k.theirs.at(x) } else { .None }
+    if k.last_made.lookup(d.key) is .Some(then) {
+        if k.ours_without_code.contains(d.key) && to is .Some(x) {
+            let is_inside = k.code_at(x) is .Some(begin) && begin != x || target is .Some(f) && f != x
+            if !then.code_at_target && is_inside { return because("order", "ref/c4/when.tsv: Ghidra made it before there was code at ${w[1]}. SymbolicPropogator.evaluatePureDataRef refuses it when there is") }
+            if from is .Some(f) && !then.function_around && target == from && f != x { return because("order", "ref/c4/when.tsv: Ghidra made it before there was a function at ${hex8(f)}. SymbolicPropogator.evaluatePureDataRef refuses an address inside a function") }
+        }
+        if from is .Some(f) && !then.function_around && k.ours_from_other_start.lookup(d.key) is .Some(start) { return because("order", "ref/c4/when.tsv: Ghidra made it before there was a function at ${hex8(f)}. apps/constants makes it too when it comes into this code from $start") }
+    }
+    if d.reference.starts_with("COMPUTED_JUMP") && k.ours_from_other_start.lookup(d.key) is .Some(start) {
+        if memory_address(start) is .Some(x) && k.theirs.at(x) is .None { return because("code-outside", "The code at $start is in no function and puts this target into the register. apps/constants makes the reference when it starts there") }
+    }
+    if c.set != INPUT && d.reference.contains("|ANALYSIS|") && target is .None && to is .Some(x) {
+        let f = k.ours.at(x)?
+        if c.listed.contains("functions/${hex8(f)}") { return because("follows:functions/${hex8(f)}", "Our body of ${hex8(f)} has the code at ${w[1]}, so SymbolicPropogator.evaluatePureDataRef refuses the address") }
+    }
+    .None
+}

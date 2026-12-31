@@ -1,0 +1,129 @@
+namespace analysis.data
+
+// The data of a program: which bytes are a pointer, a text or a number, and what the pointers refer to. Ported from the parts of Ghidra that make data, in the
+// order of their priorities there:
+//
+//   the loader                                     the structures of the file, the import cells and .XTLID
+//   DecompilerSwitchAnalysisCmd                    the tables of switches
+//   ConstantPropagationContextEvaluator            bytes that an instruction reads or writes
+//   OperandReferenceAnalyzer                       texts and single pointers where a reference of the code goes (follow.blood)
+//   DataOperandReferenceAnalyzer                   the same where a pointer goes, again and again
+//   AddressTableAnalyzer                           runs of pointers, in one way from the first address to the last (tables.blood)
+//
+// Ghidra does this while it still finds code and functions, and so it sees less than there is here. A row that differs for this reason is an order effect.
+//
+// Not here: what a reference to something that looks like code does. That finds code, which is not the work of this package.
+
+pub struct Given {
+    pub env: ir.Env
+    pub memory: listing.Image
+    pub loaded: Vec<Loaded>
+    /// All known instructions, in functions and outside.
+    pub code: Vec<Code>
+    /// Only their entries and bodies count.
+    pub functions: Vec<program.Function>
+    /// In order of address.
+    pub switches: Vec<Switch>
+    /// Where instructions read or write, and how many bytes. Of two at one address the later one counts, as in Ghidra, which has no order of its own there: it
+    /// follows the functions in the order of a hash table, two at a time.
+    pub accesses: Vec<(u64, u32)>
+    /// Those that instructions make, in order of address. Plain numbers count too. Ghidra looked for those only in a part of the code, but the C of more functions
+    /// is Ghidra's with them than without.
+    pub references: Vec<analysis.Reference>
+}
+
+/// Data that the loader places, and where its pointers are and go.
+pub struct Loaded { pub item: Item, pub pointers: Vec<(u64, analysis.Reference.Target)> = [] }
+
+@derive(Copy)
+pub struct Code { pub at: u64, pub length: u32, pub falls: bool }
+
+/// A jump, where it goes, and the rows of numbers that it reads: address, size of one and count.
+pub struct Switch { pub at: u64, pub to: Vec<u64>, pub reads: Vec<(u64, u32, u32)> }
+
+pub struct Found {
+    /// In order of address.
+    pub items: Vec<Item> = []
+    /// Those that the items make, in order of address.
+    pub references: Vec<analysis.Reference> = []
+    /// What stands at each address in the end.
+    pub sheet: Sheet
+}
+
+/// Give a byte of unknown type to each of these addresses where nothing stands. The project has one at each address that symbols.txt names as data.
+pub fn Found.add_named(mut f: Found, at: Vec<u64>) {
+    for x in at { if f.sheet.is_empty(x) { f.sheet.put(Item { at: x, size: 1, what: .Undefined }) } }
+    f.list()
+}
+/// Bring `items` in line with `sheet`.
+pub fn Found.list(mut f: Found) {
+    f.items = f.sheet.items.values()
+    f.items.sort_by { a, b => a.at.cmp(b.at) }
+}
+
+/// The state of the work. Like `Sheet` it is public only because the methods of a private type cannot be called from another file.
+pub struct Work {
+    s: Sheet
+    /// The pointers of what the loader placed, by its address.
+    loaded: Map<u64, Vec<(u64, analysis.Reference.Target)>> = Map.new()
+    /// Items whose pointers nobody has followed yet.
+    fresh: Vec<u64> = []
+}
+
+pub fn find(g: Given) -> Found {
+    let w = begin(g)
+    w.follow_code(g.env, g.memory, g.references)
+    w.follow_data()
+    w.add_tables()
+    w.found()
+}
+
+/// What is known before anything is followed.
+pub fn begin(g: Given) -> Work {
+    let w = Work { s: Sheet.new(g.memory) }
+    for x in g.code { w.s.set_code(x) }
+    for f in g.functions { w.s.own(f.entry, f.body) }
+    for x in g.loaded {
+        w.s.put(x.item)
+        for p in x.pointers { if p.1 is .Memory(to) { w.s.refer(.Data, to) } }
+        w.loaded.insert(x.item.at, x.pointers.clone())
+        w.fresh.push(x.item.at)
+    }
+    for r in g.references { if r.to is .Memory(to) { w.s.refer(r.kind, to) } }
+    for t in g.switches { w.add_switch(t) }
+    for (at, size) in g.accesses { w.s.use(at, size) }
+    move w
+}
+
+/// The numbers that a switch reads. They are pointers if each of them is a place where the jump goes. DecompilerSwitchAnalysisCmd.labelLoadTable.
+pub fn Work.add_switch(mut w: Work, t: Switch) {
+    for (first, size, count) in t.reads {
+        if size < 1 || size > 8 { continue }
+        let places = [first + i.to_u64() * size.to_u64() for i in 0..count]
+        let leads = size == 4 && !(places.any { at => if w.s.number(at, 4) is .Some(v) { !t.to.contains(v) } else { true } })
+        for at in places {
+            // Ghidra takes away what is in the way in part, but only the loader and other switches have been here.
+            if !w.s.holds(at, size.to_u64()) || !w.s.is_free(at, size.to_u64()) { continue }
+            w.add(Item { at, size, what: if leads { .Pointer } else { .Index }, constant: true })
+        }
+    }
+}
+
+pub fn Work.add(mut w: Work, i: Item) { w.s.add(i); w.fresh.push(i.at) }
+
+pub fn Work.found(w: Work) -> Found {
+    let f = Found { sheet: w.s.clone() }
+    f.list()
+    for i in f.items {
+        for (from, to) in w.pointers(i) {
+            let source: analysis.Reference.Source = if to is .External(_) { .Imported } else { .Default }
+            f.references.push(analysis.Reference { from, to, operand: .Some(0), kind: .Data, source, primary: true })
+        }
+    }
+    f
+}
+/// The pointers in an item: where they are and go.
+pub fn Work.pointers(w: Work, i: Item) -> Vec<(u64, analysis.Reference.Target)> {
+    if w.loaded.lookup(i.at) is .Some(all) { return all }
+    if w.s.pointee(i) is .Some(to) { [(i.at, .Memory(to))] } else { [] }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "slot"
+    entry: "slot.main"
+    deps: [Dep { name: "settings" }, Dep { name: "memory", allow_ffi: true }]
+    test_deps: [Dep { name: "kit", caps: [.Env, .Fs, .Process, .Stdio] }]
+    // Without libvcruntime, a program needs VCRUNTIME140.dll, which Windows does not come with (https://github.com/anomalyco/blood/issues/1470).
+    ffi: Ffi {
+        symbols: ["CreateJobObjectW", "SetInformationJobObject", "GetCurrentProcess", "AssignProcessToJobObject", "QueryInformationJobObject", "GetProcessTimes"]
+        windows: Link { libs: ["libvcruntime"] }
+    }
+}

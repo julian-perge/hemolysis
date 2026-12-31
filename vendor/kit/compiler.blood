@@ -1,0 +1,23 @@
+/// Where the Blood compiler is.
+namespace kit.compiler
+
+/// The `blood` on PATH, or the one in the folder of its installer. A git hook and launchd do not have it on PATH.
+pub fn path(home: str, is_windows: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("blood", .BinaryOnly) is .Some(found) { return .Some(found) }
+    let folder = if is_windows { std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? "", "Programs/Blood") } else { std.path.join(home, ".blood") }
+    let installed = std.path.join(folder, if is_windows { "bin/blood.exe" } else { "bin/blood" })
+    if kit.path.is_there(installed) { .Some(installed) } else { .None }
+}
+
+/// Our environment with other values for some names, for a compiler that we start. `blood run` leaves a mark in the environment of the program when it switched to the version that `workspace.blood` pins, and a `blood` that finds the mark does not switch.
+pub fn environment(own: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    [entry.clone() for entry in kit.run.environment(own) if !entry.starts_with("BLOOD_TOOLCHAIN_ACTIVE=")]
+}
+
+test "a compiler that we start chooses its version itself" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_TOOLCHAIN_ACTIVE", "1")
+        std.sys.Env.Test.set("BLOOD_DB", "/db")
+        assert environment([("A", "1")]) == (["A=1", "BLOOD_DB=/db"])
+    }
+}

@@ -1,0 +1,38 @@
+namespace program.engine
+
+// The jumps through a table that the engine finds in a function, as DecompilerSwitchAnalyzer.java of Ghidra asks for them.
+
+@derive(bind.Pack)
+pub struct JumpTable {
+    /// The address of the jump.
+    pub at: u64
+    /// Where it goes, in the order of the table.
+    pub to: Vec<u64>
+    /// The value of the switch for each of `to`. There can be fewer: a place without a value gives none, and those behind it move up. That is how
+    /// JumpTable.java reads what the decompiler sends.
+    pub values: Vec<u32>
+    /// The memory that the jump reads.
+    pub reads: Vec<TableRead>
+}
+
+/// `count` numbers of `size` bytes from `at` on.
+@derive(Copy, Eq, bind.Pack)
+pub struct TableRead { pub at: u64, pub size: u32, pub count: u32 }
+
+/// The tables of the function at an address.
+pub fn Engine.jump_tables(mut e: Engine, at: u64) -> Vec<JumpTable> fails { Failed } {
+    // Ghidra keeps code that is never reached here, because a switch could be in it.
+    let options = e.env.options.flowoptions
+    e.env.options.flowoptions = options | flow.RECORD_JUMPLOADS
+    e.d.passes.keeps_unreachable = true
+    let r = try analyze(mut e, at)
+    e.env.options.flowoptions = options
+    e.d.passes.keeps_unreachable = false
+    if r is .Err(x) { fail Failed { why: x.why.clone() } }
+    [JumpTable {
+        at: t.addr.offset
+        to: [a.offset for a in t.addresses]
+        values: [v.to_u32() for v in t.labels if v != flow.NO_LABEL]
+        reads: [TableRead { at: r.at.offset, size: r.size.to_u32(), count: r.count.to_u32() } for r in t.loads]
+    } for t in e.d.fd.now.jumps]
+}

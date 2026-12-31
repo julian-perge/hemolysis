@@ -1,0 +1,9 @@
+Package {
+    name: "fact_tables"
+    entry: "fact_tables.main"
+    deps: [
+        Dep { name: "names", caps: [] }, Dep { name: "program", caps: [] }, Dep { name: "program.engine", caps: [.Process] }, Dep { name: "xbe" }, Dep { name: "xbe.listing" }, Dep { name: "listing" }, Dep { name: "ir" }, Dep { name: "proto" }
+        Dep { name: "builtin", caps: [.Fs] }, Dep { name: "analysis" }, Dep { name: "analysis.data" }, Dep { name: "analysis.stack" }, Dep { name: "delink" }, Dep { name: "delink.tables", caps: [.Fs] }, Dep { name: "labels" }, Dep { name: "labels.records" }, Dep { name: "differences", caps: [.Fs] }
+        Dep { name: "project", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "settings", caps: [.Env, .Fs] }, Dep { name: "kit", caps: [.Env, .Fs, .Process, .Stdio] }, Dep { name: "regex", source: .Blood }
+    ]
+}

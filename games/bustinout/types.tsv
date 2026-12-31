@@ -1,0 +1,27 @@
+name	id	definition	source
+FILE	0x500000000000009	typedef _IO_FILE	generic_clib.gdt /stdio.h/FILE
+_IO_FILE	0x100000000000006	struct 152 8 { 0 int _flags; 4 char * _IO_read_ptr; 8 char * _IO_read_end; 12 char * _IO_read_base; 16 char * _IO_write_base; 20 char * _IO_write_ptr; 24 char * _IO_write_end; 28 char * _IO_buf_base; 32 char * _IO_buf_end; 36 char * _IO_save_base; 40 char * _IO_backup_base; 44 char * _IO_save_end; 48 _IO_marker * _markers; 52 _IO_FILE * _chain; 56 int _fileno; 60 int _flags2; 64 __off_t _old_offset; 68 ushort _cur_column; 70 char _vtable_offset; 71 char[1] _shortbuf; 72 _IO_lock_t * _lock; 80 __off64_t _offset; 88 void * __pad1; 92 void * __pad2; 96 void * __pad3; 100 void * __pad4; 104 size_t __pad5; 108 int _mode; 112 char[40] _unused2 }	generic_clib.gdt /stdio.h/_IO_FILE
+_IO_lock_t	0x500000000000007	typedef void	generic_clib.gdt /libio.h/_IO_lock_t
+_IO_marker	0x100000000000007	struct 12 4 { 0 _IO_marker * _next; 4 _IO_FILE * _sbuf; 8 int _pos }	generic_clib.gdt /libio.h/_IO_marker
+__FILE	0x500000000000006	typedef _IO_FILE	generic_clib.gdt /stdio.h/__FILE
+__compar_fn_t	0x500000000000008	typedef functions/__compar_fn_t *	generic_clib.gdt /stdlib.h/__compar_fn_t
+__func	0x600000000000001	function void (int __status, void * __arg)	generic_clib.gdt /stdlib.h/functions/__func
+__gnuc_va_list	0x50000000000000a	typedef void *	generic_clib.gdt /stdarg.h/__gnuc_va_list
+__off64_t	0x500000000000004	typedef __quad_t	generic_clib.gdt /types.h/__off64_t
+__off_t	0x500000000000002	typedef long	generic_clib.gdt /types.h/__off_t
+__quad_t	0x500000000000003	typedef longlong	generic_clib.gdt /types.h/__quad_t
+__time_t	0x500000000000000	typedef long	generic_clib.gdt /types.h/__time_t
+char	0xc00000000000007b	int 1 char	Ghidra
+double	0xc000000000000082	float 8	Ghidra
+functions/__compar_fn_t	0x600000000000000	function int (void *, void *)	generic_clib.gdt /stdlib.h/functions/__compar_fn_t
+int	0xc000000000000099	int 4	Ghidra
+long	0xc00000000000009b	int 4	Ghidra
+longlong	0xc00000000000009e	int 8	Ghidra
+size_t	0x500000000000005	typedef ulong	generic_clib.gdt /stddef.h/size_t
+time_t	0x500000000000001	typedef __time_t	generic_clib.gdt /time.h/time_t
+tm	0x100000000000005	struct 44 4 { 0 int tm_sec; 4 int tm_min; 8 int tm_hour; 12 int tm_mday; 16 int tm_mon; 20 int tm_year; 24 int tm_wday; 28 int tm_yday; 32 int tm_isdst; 36 long tm_gmtoff; 40 char * tm_zone }	generic_clib.gdt /time.h/tm
+uchar	0xc0000000000000c7	uint 1 char	Ghidra
+uint	0xc0000000000000cd	uint 4	Ghidra
+ulong	0xc0000000000000cf	uint 4	Ghidra
+ushort	0xc0000000000000d2	uint 2	Ghidra
+wchar_t	0xc0000000000000d7	int 2 wide	Ghidra

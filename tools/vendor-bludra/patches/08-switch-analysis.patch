@@ -1,0 +1,20 @@
+--- a/pkg/decomp/passes.blood
++++ b/pkg/decomp/passes.blood
+@@ -54,6 +54,8 @@
+     /// Whether varnodes and ops get new numbers without gaps when dead code was removed: see pkg/ir/renumber.blood. The C is always the
+     /// same. `Decompiler.new` takes `.Big`; whoever watches the passes gets the numbers of the original.
+     pub close: ir.Close = .Never
++    /// Leave out the action group `unreachable`, as Ghidra's analyzer for switches does: SwitchAnalysisDecompileConfigurer.java.
++    pub keeps_unreachable: bool = false
+ }
+ 
+ pub fn Passes.new() -> Passes {
+@@ -362,7 +364,7 @@
+     if t.has(BLOCKRECOVERY) { n += did(structure.block_structure(mut fd.now, env, mut p.structure)?, mut w, fd.now, env, "blockstructure") }
+     if t.has(TYPERECOVERY) { n += did(live.constant_ptr(mut fd.now, env, mut p.live, mut p.constantptr)?, mut w, fd.now, env, "constantptr") }
+     n += p.pool(t.prop2, mut fd, env, mut w, "oppool2")?
+-    if t.has(UNREACHABLE) {
++    if t.has(UNREACHABLE) && !p.keeps_unreachable {
+         n += did(structure.determined_branch(mut fd.now, mut p.structure)?, mut w, fd.now, env, "determinedbranch")
+         n += did(structure.unreachable(mut fd.now)?, mut w, fd.now, env, "unreachable")
+     }

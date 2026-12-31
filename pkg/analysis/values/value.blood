@@ -1,0 +1,111 @@
+namespace analysis.values
+
+// What is known about a value, and how much of that is left after an operation. Ported from the arithmetic of Ghidra's VarnodeContext, where a value is a
+// Varnode: a number is in the space of constants, a doubtful one in "SuspectConst", and one behind a register in a space with the name of that register.
+
+/// What the offset of a value counts from.
+@derive(Copy, Eq, Hash)
+pub enum Base {
+    /// Nothing: the value is this number.
+    Zero
+    /// The same, but it may be another one when the code runs. A 0 or -1 out of a register counts as doubtful too, because it often says "nothing".
+    Doubt
+    /// A space of the processor. As a value this is a register of which nothing is known, and otherwise a place.
+    Space { index: u32 }
+    /// What this register held when the function began, or after the instruction at `since` put something unknown into it.
+    Held { register: u32, size: u32, since: u64 }
+    /// The number that Ghidra gave to a thing in a library.
+    Outside
+    Unknown
+    /// Something unknown and a number.
+    NearUnknown
+}
+pub const BEGIN: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+pub struct Value { pub base: Base, pub offset: u64 = 0, pub size: u32 = 0 }
+priv const UNKNOWN: Value = Value { base: .Unknown }
+
+/// A value of `size` bytes. The numbers of one byte are cut to it, others are not. An offset from a register is as wide as an address, or as the register if that is wider.
+pub fn value(base: Base, offset: u64, size: u32) -> Value {
+    match base {
+        .Zero => Value { base, offset: if size == 1 { offset & 0xff } else { offset }, size },
+        .Held { size: wide, .. } => Value { base, offset: offset & mask(std.num.clamp(wide, POINTER, 8)), size },
+        .NearUnknown => Value { base, offset: offset & mask(POINTER), size },
+        .Unknown => Value { base, offset: 0, size },
+        _ => Value { base, offset, size },
+    }
+}
+pub fn number(n: u64, size: u32) -> Value { value(.Zero, n, size) }
+
+/// The bytes of an address. Every processor that has a loader so far uses 4.
+priv const POINTER: u32 = 4
+
+/// What a register holds when the function begins, as something to count from.
+pub fn at_entry(r: proto.Loc) -> Value { value(.Held { register: r.offset.to_u32(), size: r.size, since: BEGIN }, 0, r.size) }
+
+pub fn Value.number(v: Value) -> Option<u64> { if v.base is .Zero | .Doubt { .Some(v.offset) } else { .None } }
+/// An offset from what a register held, or from something unknown: VarnodeContext.isSymbolicSpace.
+pub fn Value.is_relative(v: Value) -> bool { v.base is .Held { .. } | .Unknown | .NearUnknown }
+priv fn Value.is_register(v: Value) -> bool { v.base is .Space(_) }
+
+/// The low `size` bytes. 0 and more than 8 leave all of them, as a shift in Java does.
+priv fn mask(size: u32) -> u64 { std.u64.MAX >> (8u32.wrapping_sub(size).wrapping_mul(8) & 63) }
+/// The low `size` bytes as a signed number.
+pub fn extend(n: u64, size: u32) -> u64 { let up = (8u32.wrapping_sub(size).wrapping_mul(8) & 63).to_i64(); ((n.to_i64() << up) >> up).to_u64() }
+
+/// A register of which nothing is known, as something to count from.
+priv fn counted(v: Value) -> Value { if v.base is .Space(space) { at_entry(proto.Loc { space, offset: v.offset, size: v.size }) } else { v } }
+
+priv fn known(a: Value) -> bool { a.number() is .Some(_) }
+
+/// Of two values the one to count from, and the number to go on with. Two numbers change places.
+priv fn split(a: Value, b: Value) -> (Value, Value) { if known(a) { (b, a) } else { (a, b) } }
+
+/// The base of two numbers: doubtful if one of them is.
+priv fn joined(a: Value, b: Value) -> Base { if a.base is .Doubt { a.base } else { b.base } }
+
+@overflow(wrap)
+pub fn add(a: Value, b: Value) -> Value {
+    let (x, y) = split(a, b)
+    let .Some(n) = y.number() else { return UNKNOWN }
+    if x.base is .Outside { return UNKNOWN }
+    let base: Base = match x.base { .Zero | .Doubt => joined(x, y), .Unknown => .NearUnknown, _ => counted(x).base }
+    value(base, (counted(x).offset + n) & mask(x.size), x.size)
+}
+
+@overflow(wrap)
+pub fn subtract(a: Value, b: Value) -> Value {
+    if a == b { return if a.base is .Unknown | .NearUnknown { a } else { number(0, std.num.max(a.size, 1)) } }
+    let .Some(n) = b.number() else { return UNKNOWN }
+    if a.base is .Outside { return UNKNOWN }
+    let base = if known(a) { joined(a, b) } else { counted(a).base }
+    value(base, (counted(a).offset - n) & mask(a.size), a.size)
+}
+
+pub fn and(a: Value, b: Value) -> Value {
+    if a == b { return a }
+    let (x, y) = split(a, b)
+    if x.base is .Outside { return x }
+    let .Some(n) = y.number() else { return UNKNOWN }
+    // A doubtful number in this place is lost. Ghidra compares only with the space of constants here.
+    if x.base is .Doubt { return UNKNOWN }
+    // An odd mask is no alignment.
+    if x.is_relative() && y.base is .Zero && n & 1 != 0 { return UNKNOWN }
+    let base = if x.base is .Zero { y.base } else { counted(x).base }
+    value(base, counted(x).offset & n & mask(x.size), x.size)
+}
+
+pub fn or(a: Value, b: Value) -> Value {
+    if a == b { return a }
+    let (x, y) = split(a, b)
+    let .Some(n) = y.number() else { return UNKNOWN }
+    if n == 0 && y.base is .Zero { return x }
+    let .Some(m) = x.number() else { return UNKNOWN }
+    value(if n == 0 { y.base } else { x.base }, m | n, x.size)
+}
+
+pub fn left(a: Value, b: Value) -> Value {
+    if a.number() is .Some(m) && b.number() is .Some(n) { return value(a.base, (m << (n & 63)) & mask(a.size), a.size) }
+    UNKNOWN
+}

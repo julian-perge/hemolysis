@@ -1,0 +1,60 @@
+namespace constants
+
+priv fn listed(table: str, key: str, set: str, what: str, reference: str, ours: str) -> check.Listed {
+    check.Listed { line: 0, table: table.clone(), key: key.clone(), set: set.clone(), what: what.clone(), reference: reference.clone(), ours: ours.clone(), reason: "wrong", evidence: "wrong" }
+}
+priv fn small_program() -> Known {
+    Known { theirs: Owners { spans: [(0xe1100, 0xe110f, 0xe1100)] }, ours: Owners { spans: [(0xe1100, 0xe111f, 0xe1100)] }, code: [(0xe1100, 4), (0xe1104, 2)] }
+}
+priv fn reason_of(k: Known, set: str, rows: Vec<check.Listed>) -> str fails { Wrong } { with_reasons(k, set, rows)?[0].reason.clone() }
+
+test "an address such as 000e1100 is no number that is 0 or 1e+100" {
+    let k = small_program()
+    assert k.theirs.at(0xe1100) == .Some(0xe1100) && k.theirs.at(0xe1110).is_none() && k.theirs.at(0xe10ff).is_none()
+    assert memory_address("000e1100") == .Some(0xe1100) && memory_address("Stack[0x4]").is_none() && memory_address("EXTERNAL:0000000a").is_none()
+    k.our_numbers.insert("000e1100|00321c40|1", "DATA")
+    let row = listed("references", "000e1100|00321c40|1", INPUT, "extra", "", "DATA|ANALYSIS|primary|-")
+    assert reason_of(k, INPUT, [row.clone()])? == ""
+    k.found_when_searched_again.insert("000e1100|00321c40|1|DATA")
+    assert reason_of(k, INPUT, [row.clone()])? == "order"
+    k.searched_for_numbers.insert("000e1100")
+    assert reason_of(k, INPUT, [row])? == ""
+}
+
+test "a lost reference needs the log and a run that agree" {
+    let row = listed("references", "000e1100|000e1102|0", INPUT, "lost", "DATA|ANALYSIS|primary|-", "")
+    let k = small_program()
+    k.ours_without_code.insert("000e1100|000e1102|0")
+    assert reason_of(k, INPUT, [row.clone()])? == ""
+    k.last_made.insert("000e1100|000e1102|0", Moment { code_at_target: true, function_around: true })
+    assert reason_of(k, INPUT, [row.clone()])? == ""
+    k.last_made.insert("000e1100|000e1102|0", Moment { code_at_target: false, function_around: true })
+    assert reason_of(k, INPUT, [row])? == "order"
+}
+
+test "a row that is not for these reasons keeps what it has" {
+    for row in [listed("references", "000e1100|Stack[0x4]|0", OWN, "lost", "", ""), listed("references", "000f0000|000e1100|0", OWN, "lost", "", ""), listed("references", "000e1100|000e1104|-1", OWN, "extra", "", "COMPUTED_JUMP|ANALYSIS|-|-"), listed("data", "000e1100", OWN, "lost", "", "")] {
+        assert reason_of(small_program(), OWN, [row.clone()])? == "wrong"
+    }
+}
+
+priv fn is_tested(d: check.Listed) -> bool { is_tested_here(OWN, [("000e1100", "000e111f")], [("000e1100", "000e110f")], d) }
+
+test "every row about a function but its frame is tested, and those of other programs are not" {
+    for row in [listed("references", "000e1110|00000000|0", OWN, "lost", "", ""), listed("instructions", "000e1100", OWN, "flow", "", ""), listed("functions", "000e1100", OWN, "purge", "", ""), listed("symbols", "00000001|a|b", OWN, "lost", "", ""), listed("a new table", "x", OWN, "lost", "", "")] { assert is_tested(row) }
+    for row in [listed("references", "000e1100|Stack[0x4]|0", OWN, "lost", "", ""), listed("references", "000e1120|00000000|0", OWN, "lost", "", ""), listed("instructions", "000e1110", OWN, "extra", "", ""), listed("functions", "000e1100", OWN, "frame", "", ""), listed("c", "000e1100", OWN, "text", "", ""), listed("symbols", "00000001|a|b", INPUT, "lost", "", "")] { assert !is_tested(row) }
+}
+
+test "a mark has to be that of the analyzer that made the reference" {
+    let k = small_program()
+    k.from_numbers.insert("1|2|0")
+    k.from_values.insert("3|4|0")
+    let rows: Vec<str> = ["1\t2\t0\tDATA\tANALYSIS", "3\t4\t0\tDATA\tANALYSIS", "5\t6\t0\tDATA\tDEFAULT"]
+    let marked: Set<str> = Set.new()
+    marked.insert("1|2|0")
+    assert marks(k, marked, rows).wrong.is_empty()
+    marked.insert("3|4|0")
+    assert marks(k, marked, rows).wrong == (["3|4|0"])
+    marked.remove("1|2|0")
+    assert marks(k, marked, rows).wrong == (["1|2|0", "3|4|0"])
+}

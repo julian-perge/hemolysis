@@ -1,0 +1,118 @@
+namespace commands.export
+
+// The files that the decomp cuts its units from, and the texts of each function. They take the place of ExportTextObject.java, ExportDelinkTables.java and
+// ExportStringRefs.java of bustin-out-decomp.
+
+priv const OBJECT: str = "text.obj"
+priv const RELOCS: str = "relocs.tsv"
+priv const SYMBOLS: str = "symbols.tsv"
+priv const STRINGS: str = "strings.tsv"
+
+pub fn all() -> Vec<commands.Command> {
+    [commands.Command {
+        name: "export"
+        help: "write relocations, symbols and strings for the units of the decomp"
+        when: "Use it before bodecomp.unitsplit cuts the units, or after a change in symbols.txt. It replaces files."
+        params: [
+            commands.Param { name: "dir", kind: .Text, help: "the build folder, which is made if it is missing", positional: true, required: true }
+            commands.Param { name: "only", kind: .Words([OBJECT, RELOCS, SYMBOLS, STRINGS]), help: "write only these files" }
+        ]
+        inputs: [.Facts, .Labels]
+        writes: true
+        more: """
+            target/relocs.tsv has the places in .text that hold an address, target/symbols.tsv a name for each address that has one, and
+            target/text.obj the comment that each unit gets. bodecomp.unitsplit reads all three, and target/units.txt of bodecomp.split.
+            strings.tsv has the texts that each function uses, for bodecomp.names and bodecomp.trivial.
+
+              hemo export build
+              wrote build/target/text.obj, 133 bytes
+              wrote build/target/relocs.tsv, 129370 rows
+              wrote build/target/symbols.tsv, 89176 rows
+              wrote build/strings.tsv, 3560 rows
+
+            Files are replaced when all of them are ready. If one cannot be written, the old ones stay and the exit code is 3.
+            """
+        answer: export
+    }]
+}
+
+@derive(std.Json)
+priv struct Written { path: str, bytes: u64, rows: Option<u64> }
+
+priv fn export(g: commands.Game, a: commands.Args) -> commands.Answer {
+    let out = commands.Answer.whole(a)
+    out.folder = a.text("dir") ?? ""
+    if out.folder.is_empty() { return commands.Answer.refused("DIR is empty") }
+    let only = a.texts("only")
+    if only.is_empty() { only = [OBJECT, RELOCS, SYMBOLS, STRINGS] }
+    if only.contains(OBJECT) { out.add("target/$OBJECT", delink.symbol.comment_object(), .None) }
+    if only == [OBJECT] { return out }
+    let made: Result<(), commands.Refused> = match g.facts { .Ok(p) => try from_facts(g, p, only, mut out), .Err(why) => .Err(commands.Refused { why: why.clone() }) }
+    if made is .Err(e) {
+        // Nothing is written when a part is missing.
+        let none = commands.Answer.whole(a)
+        none.failed("the facts about the code", e.why)
+        return none
+    }
+    out
+}
+
+priv fn from_facts(g: commands.Game, p: project.Project, only: Vec<str>, mut out: commands.Answer) fails { commands.Refused } {
+    if p.code.references.len() == 0 { fail commands.Refused { why: "they have no references" } }
+    if only.contains(RELOCS) || only.contains(SYMBOLS) { tables(g, p, only, mut out)? }
+    if only.contains(STRINGS) { strings(g, p, mut out)? }
+}
+
+priv fn commands.Answer.add(mut out: commands.Answer, name: str, move bytes: Vec<u8>, rows: Option<u64>) {
+    let path = std.path.join(out.folder, name)
+    let count = bytes.len()
+    if out.json { out.line(std.json.encode(Written { path, bytes: count, rows })) } else { out.line("wrote $path, ${if rows is .Some(n) { "$n rows" } else { "$count bytes" }}") }
+    out.files.push((name.clone(), move bytes))
+}
+
+priv fn tables(g: commands.Game, p: project.Project, only: Vec<str>, mut out: commands.Answer) fails { commands.Refused } {
+    if p.code.data.len() == 0 { fail commands.Refused { why: "they have no data, so pointers would be missing" } }
+    let q = input(g, p)
+    let .Some(text) = q.memory.sections.find_index({ s => s.name == ".text" }) else { fail commands.Refused { why: "the game has no .text" } }
+    let s = program.Span { first: q.memory.sections[text].start, last: q.memory.sections[text].start + q.memory.sections[text].size - 1 }
+    if only.contains(RELOCS) {
+        let all = delink.reloc.relocations(q, s) catch { delink.reloc.Clash { at } => fail commands.Refused { why: "two different relocations at ${commands.address(at.to_u32())}" } }
+        let table = std.bytes.Bytes.new()
+        for r in all { r.push_row(mut table) }
+        out.add("target/$RELOCS", table.into_vec(), .Some(all.len()))
+    }
+    if only.contains(SYMBOLS) {
+        let all = delink.symbol.symbols(q)
+        let table = std.bytes.Bytes.new()
+        for y in all { y.push_row(mut table) }
+        out.add("target/$SYMBOLS", table.into_vec(), .Some(all.len()))
+    }
+}
+
+priv fn strings(g: commands.Game, p: project.Project, mut out: commands.Answer) fails { commands.Refused } {
+    if p.code.strings.len() == 0 { fail commands.Refused { why: "they have no texts" } }
+    let all = commands.code.used_texts(g, p)
+    let table = std.bytes.Bytes.new()
+    for u in all {
+        table.push_str("${commands.hex8(u.function.to_u32())}\t${commands.hex8(u.at.to_u32())}\t")
+        push_escaped(mut table, u.text)
+        table.push_byte('\n')
+    }
+    out.add(STRINGS, table.into_vec(), .Some(all.len()))
+}
+
+/// As bodecomp.strings reads it back: letters beyond ASCII and control characters as \u and 4 hex digits of UTF-16.
+priv fn push_escaped(mut out: std.bytes.Bytes, text: str) {
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\")
+            '\t' => out.push_str("\\t")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            c if c >= 0x20 && c < 0x7f => out.push_byte(c.to_u8())
+            c if c >= 0x1_0000 => { push_unit(mut out, 0xd800 + ((c - 0x1_0000) >> 10)); push_unit(mut out, 0xdc00 + ((c - 0x1_0000) & 0x3ff)) }
+            c => push_unit(mut out, c)
+        }
+    }
+}
+priv fn push_unit(mut out: std.bytes.Bytes, unit: u32) { out.push_str("\\u"); out.push_hex(unit.to_u64(), 4, .Lower) }

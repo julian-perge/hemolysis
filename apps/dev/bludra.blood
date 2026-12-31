@@ -1,0 +1,210 @@
+/// Makes vendor/bludra: the packages of flarialmc/bludra that hemo needs, changed so that Blood 0.0.26 takes them and so that they print Ghidra's C only.
+/// Our own changes are here and in tools/vendor-bludra: overlay (whole files) and patches. Change those, never vendor/bludra itself.
+namespace dev
+
+priv const COMMIT: str = "5036038"
+
+/// What `decomp`, `langs` and `sleigh` need, and `script` for Ghidra's datatests.
+priv const PACKAGES: str = """
+    arm64 calls decomp dmang eh expr flow heritage idioms image infer ir itanium langs live locals marks merge num parts pe plain print proto rules script
+    share sign sleigh structure symbols tries types wide words
+    """
+
+/// Tests that switch an improvement on do not come along: that code never runs in hemo, and the switches are sealed below. In these files every test does
+/// it, or a helper that the tests share. From the other files only the single tests go (`cut_tests`).
+priv const DROPPED: str = """
+      pkg/calls/frame_tests.blood           both tests turn on known_calls or frame_checks
+      pkg/decomp/decomp_tests.blood         its one test turns on whole
+      pkg/ir/better_tests.blood             tests turn_on and accepted, which are cut out
+      pkg/print/spell_bits_tests.blood      a helper turns on float_bits, corrections, or all that are accepted
+      pkg/print/spell_division_tests.blood  a helper turns on c_signs
+      pkg/print/spell_rules_tests.blood     both tests turn on float_bits or declared_types
+      pkg/print/spell_signs_tests.blood     helpers turn on c_signs, fewer_casts or declared_types
+    """
+
+priv const TURNS_ON: Option<regex.Matcher> = kit.re.compiled(r"better(\.[a-z_]+)? = |[^a-z]Better \{ *[a-z]|accepted\(|turn_on\(")
+
+priv const PRIVATE_FIELD: Option<regex.Matcher> = kit.re.compiled(r"(^ +|[{,] *)priv [a-z_0-9]+ *:")
+
+/// `text` without the tests that turn an improvement on, and the titles of those.
+priv fn cut_tests(text: str) -> (str, Vec<str>) {
+    let (kept, block, title) = ("", "", "")
+    let titles: Vec<str> = []
+    let (is_inside, is_hit) = (false, false)
+    for line in text.lines() {
+        if line.starts_with("test ") {
+            is_inside = true
+            is_hit = false
+            block = ""
+            title = if line.ends_with(" {") { line[..line.len() - 2].clone() } else { line.clone() }
+        }
+        if !is_inside { kept.push("$line\n"); continue }
+        block.push("$line\n")
+        if kit.re.matches(TURNS_ON, line) { is_hit = true }
+        if line.starts_with("}") || (line.starts_with("test ") && line.ends_with("}")) {
+            if is_hit { titles.push(title.clone()) } else { kept.push(block) }
+            is_inside = false
+        }
+    }
+    (kept, titles)
+}
+
+/// The sources while they are changed. Every change has to find its place, so a new commit of bludra cannot pass without a look at them.
+priv struct Sources { folder: str }
+
+priv fn text_of(s: Sources, file: str) -> str needs { Machine } fails { kit.Problem } { kit.files.read_text("${s.folder}/$file")? }
+
+priv fn put(s: Sources, file: str, text: str) needs { Machine } fails { kit.Problem } { kit.files.write("${s.folder}/$file", std.bytes.of_str(text))? }
+
+/// The first `from` of each line becomes `to`, or only in line `at` when that is not 0.
+priv fn change(s: Sources, file: str, from: str, to: str, at: u64 = 0) needs { Machine } fails { kit.Problem } {
+    let (n, hits): (u64, u64) = (0, 0)
+    let out = ""
+    for line in text_of(s, file)?.lines() {
+        n += 1
+        if (at == 0 || n == at) && (try line.split_once(from)) is .Ok(cut) {
+            hits += 1
+            out.push("${cut.before}$to${cut.after}\n")
+        } else { out.push("$line\n") }
+    }
+    if hits == 0 { fail kit.problem("$file: '$from' is not where it was") }
+    put(s, file, out)?
+}
+
+/// The text without the lines from one that starts with `from` to the next one that starts with `to`, which stays. An empty `to` is the end of the file.
+priv fn cut_lines(s: Sources, file: str, from: str, to: str) needs { Machine } fails { kit.Problem } {
+    let text = text_of(s, file)?
+    let start = text.find("\n$from") catch { NotFound { .. } => fail kit.problem("$file: '$from' is not where it was") }
+    let end = if to == "" { text.len() - 1 } else { text.find_from("\n$to", start + 1) catch { NotFound { .. } => fail kit.problem("$file: '$to' is not where it was") } }
+    put(s, file, "${text[..start]}${text[end..]}")?
+}
+
+/// A `priv` field could be read, not written, from other packages. Now it cannot be read, and bludra reads them everywhere.
+priv fn with_public_fields(text: str) -> str {
+    let .Some(matcher) = PRIVATE_FIELD else { return text.clone() }
+    if !text.contains("priv ") { return text.clone() }
+    let out = ""
+    for line in text.lines() {
+        let from: u64 = 0
+        for span in regex.find_all(matcher, line).view_of() {
+            let at = line.find_from("priv ", span.lo) ?? span.lo
+            out.push("${line[from..at]}pub ")
+            from = at + 5
+        }
+        out.push("${line[from..]}\n")
+    }
+    out
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// `options.better` as a call, where no word goes on before or behind it.
+priv fn with_better_as_call(text: str) -> str {
+    let name = "options.better"
+    let out = ""
+    let from: u64 = 0
+    while (try text.find_from(name, from)) is .Ok(at) {
+        let end = at + name.len()
+        let is_whole = (at == 0 || !is_word(text.byte(at - 1))) && (end == text.len() || !is_word(text.byte(end)))
+        out.push(text[from..end])
+        if is_whole { out.push("()") }
+        from = end
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn done(words: Vec<str>, folder: str, env: Vec<(str, str)> = []) -> str needs { Machine } fails { kit.Problem } {
+    let answer = kit.run.Start { words: words.clone(), folder: folder.clone(), env: env.clone() }.output()?
+    if !(answer.status is .Code(0)) { fail kit.problem("${std.text.join(words, " ")}: ${answer.stdout}${answer.stderr}") }
+    answer.stdout.trim()
+}
+
+/// Makes the files of vendor/bludra in the folder `out`, from a clone of bludra. `scratch` is an empty folder.
+priv fn make_bludra(at: Place, clone: str, out: str) needs { Machine } fails { kit.Problem, std.sys.IoError } {
+    let ours = "${at.set.root}/tools/vendor-bludra"
+    let s = Sources { folder: "${at.scratch}/sources" }
+    std.sys.Fs.make_dir_all(s.folder)?
+    if !kit.path.is_folder(clone) { fail kit.problem("$clone is not there: git clone https://github.com/flarialmc/bludra $clone") }
+    let commit = done(["git", "-C", clone.clone(), "rev-parse", COMMIT.clone()], "")?
+    let words: Vec<str> = ["git", "-C", clone.clone(), "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "-o", "${at.scratch}/sources.tar", commit.clone(), "LICENSE", "NOTICE"]
+    for name in PACKAGES.split_whitespace() { words.push("pkg/$name") }
+    let _ = done(words, "")?
+    // A path with a drive letter is a computer for the tar of Git Bash.
+    let _ = done(["tar", "-xf", "../sources.tar"], s.folder)?
+
+    for line in DROPPED.lines() { std.sys.Fs.remove("${s.folder}/${line.split_whitespace()[0]}")? }
+    let titles: Vec<str> = []
+    for file in files_in(s.folder)? {
+        if !file.ends_with("_tests.blood") { continue }
+        let (text, cut) = cut_tests(text_of(s, file)?)
+        if cut.is_empty() { continue }
+        put(s, file, text)?
+        for title in cut { titles.push("  $file  $title") }
+    }
+
+    // Bludra's own programs map a file with C's `mmap`. hemo reads it, so this goes with its test, and no vendored package calls C.
+    std.sys.Fs.remove("${s.folder}/pkg/image/program.blood")?
+    cut_lines(s, "pkg/image/package.blood", "    ffi:", "}")?
+    cut_lines(s, "pkg/image/image_tests.blood", "// A program with one section of", "")?
+
+    copy_folder("$ours/overlay", "${s.folder}/pkg")?
+    change(s, "pkg/proto/cpp.blood", "pub fn sort_exact<", "fn sort_gnu<")?
+    change(s, "pkg/sleigh/text.blood", "priv fn Lifter.named(", "fn Lifter.named(")?
+    change(s, "pkg/sleigh/build.blood", "priv fn Lifter.term(", "fn Lifter.term(")?
+    for name in kit.files.names("$ours/patches")? {
+        // Outside of a repo `git apply` is a plain `patch`, which Windows does not have.
+        let _ = done(["git", "apply", "--whitespace=nowarn", "$ours/patches/$name"], s.folder, [("GIT_CEILING_DIRECTORIES", at.scratch.clone())])?
+    }
+
+    // 1. A borrowed number is copied by itself now, and `to_owned` on it is refused.
+    change(s, "pkg/image/image.blood", "i.to_owned()", "i", 59)?
+    change(s, "pkg/image/image.blood", "id.to_owned()", "id", 74)?
+    for line in [14u64, 431, 496] { change(s, "pkg/sleigh/load.blood", "i.to_owned()", "i", line)? }
+    // 2. A package has to name every package whose items it uses.
+    for name in ["expr", "live"] { change(s, "pkg/$name/package.blood", "deps: [", "deps: [Dep { name: \"symbols\" }, ")? }
+    change(s, "pkg/structure/package.blood", "deps: [", "deps: [Dep { name: \"num\" }, ")?
+    change(s, "pkg/langs/package.blood", "    deps: [", "    test_deps: [Dep { name: \"sleigh\" }]\n    deps: [")?
+    // 3. Fields that others read.
+    for file in files_in(s.folder)? {
+        if file.ends_with(".blood") { put(s, file, with_public_fields(text_of(s, file)?))? }
+    }
+
+    // Only the exact path. The functions that switch improvements on are cut out, and the switches of a program can be read but not written outside `ir`.
+    cut_lines(s, "pkg/ir/better.blood", "/// The list for a language of", "/// Whether pkg/idioms")?
+    change(s, "pkg/ir/env.blood", "    pub better: Better = Better {}", "    priv better: Better = Better {}")?
+    put(s, "pkg/ir/env.blood", """
+        ${text_of(s, "pkg/ir/env.blood")?}
+        /// The switches, for the other packages. Nothing can set one: the field is private, and hemo has no function that writes it.
+        @inline
+        pub fn Options.better(o: Options) -> Better { o.better }
+
+        """)?
+    for file in files_in(s.folder)? {
+        if file.ends_with(".blood") && !file.starts_with("pkg/ir/") { put(s, file, with_better_as_call(text_of(s, file)?))? }
+    }
+
+    // 4. Items without `pub` or `priv` are refused.
+    for file in files_in(s.folder)? {
+        if file.ends_with(".blood") && !file.ends_with("/package.blood") { put(s, file, with_visibility(text_of(s, file)?))? }
+    }
+
+    put(s, "UPSTREAM", """
+        https://github.com/flarialmc/bludra
+        commit $commit
+
+        Made by `dev vendor bludra`. Do not edit: change apps/dev/bludra.blood, or the files in tools/vendor-bludra.
+
+        Test files left out, because they switch improvements over Ghidra on:
+        $DROPPED
+
+        Single tests left out for the same reason:
+        ${std.text.join(titles, "\n")}
+
+        pkg/image/program.blood and its test are left out, because they need C's mmap.
+
+        """)?
+    if kit.path.is_there("$out/pkg") { std.sys.Fs.remove_tree("$out/pkg")? }
+    copy_folder("${s.folder}/pkg", "$out/pkg")?
+    for name in ["LICENSE", "NOTICE", "UPSTREAM"] { put(Sources { folder: out.clone() }, name, text_of(s, name)?)? }
+}

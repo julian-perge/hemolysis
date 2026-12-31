@@ -1,0 +1,23 @@
+--- a/pkg/ir/varnode.blood
++++ b/pkg/ir/varnode.blood
+@@ -800,6 +800,8 @@
+         let bad = fd.new_constant(size, 0xbaddef)
+         let code = fd.ops[op].code
+         if code == opc.MULTIEQUAL {
++            // The original reads behind the end of the list, and then anything can happen. See "0xB48E0" in docs/research/bludra.md.
++            if slot >= fd.blocks[bb].ins.len() { fail Lowlevel { why: "MULTIEQUAL has more inputs than its block" } }
+             let from = fd.blocks[bb].ins[slot].block
+             let copy = fd.new_op(1, fd.get_start(from))
+             let val = fd.new_unique_out(size, copy)?
+--- a/pkg/print/values.blood
++++ b/pkg/print/values.blood
+@@ -277,7 +277,8 @@
+             p.out.text.push_str(if v.is_nan() { "NAN" } else { "INFINITY" })
+         } else {
+             let sci = p.is_set(FORCE_SCINOTE)
+-            f.print_decimal(v, sci, mut p.out.text)
++            // Apple's streams do not take a number that is too large for the largest one, so the largest gets all its digits. GNU's do.
++            f.print_decimal(v, sci, mut p.out.text, false)
+             if !sci {
+                 let plain = for i in at..p.out.text.len() { if p.out.text.byte(i) == '.' || p.out.text.byte(i) == 'e' { break false } } else { true }
+                 if plain { p.out.text.push_str(".0") }

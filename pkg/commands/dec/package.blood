@@ -1,0 +1,9 @@
+Package {
+    name: "commands.dec"
+    caps: [.Fs, .Env, .Clock, .Process]
+    deps: [
+        Dep { name: "commands", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "project", caps: [.Fs, .Env, .Clock, .Process] }
+        Dep { name: "program", caps: [] }, Dep { name: "program.engine", caps: [.Process] }, Dep { name: "xbe", caps: [] }
+    ]
+    test_caps: [.Scheduler]
+}

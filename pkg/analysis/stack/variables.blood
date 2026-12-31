@@ -1,0 +1,113 @@
+namespace analysis.stack
+
+// The variables of a function, from the places on the stack that it uses. Ported from NewFunctionStackAnalysisCmd.accumulateVariable.
+
+@derive(Copy)
+priv struct Piece {
+    at: i64
+    /// 0 when only its address was taken. Then it has one byte.
+    size: u32
+}
+priv fn Piece.length(p: Piece) -> i64 { std.num.max(p.size, 1).to_i64() }
+priv fn Piece.last(p: Piece) -> i64 { p.at + p.length() - 1 }
+
+priv struct Uses {
+    /// What the caller put there begins here.
+    end: i64
+    /// In order of their offset. They can overlap, because Ghidra does not see all pieces that a use touches: see `touched`.
+    pieces: Vec<Piece> = []
+}
+
+/// The function uses `size` bytes at an offset.
+priv fn add_use(mut u: Uses, at: i64, size: u32) {
+    if at >= u.end { return }
+    let new = Piece { at, size }
+    let old = u.touched(new)
+    if !old.is_empty() {
+        let (first, last) = (u.pieces[old[0]], u.pieces[old[old.len() - 1]])
+        if first.length() == new.length() { return }
+        let from = std.num.min(first.at, at)
+        new = Piece { at: from, size: (std.num.max(last.last(), new.last()) - from + 1).to_u32() }
+        old.reverse()
+        for k in old { let _ = u.pieces.remove(k) ?? new }
+    }
+    let k = u.position(new.at)
+    // Ghidra stops here too when there are two at one offset.
+    assert k == 0 || u.pieces[k - 1].at < new.at
+    u.pieces.insert(k, new) ?? ()
+}
+
+/// The number of pieces that begin at an offset or before it.
+priv fn Uses.position(u: Uses, at: i64) -> u64 {
+    let (lo, hi) = (0u64, u.pieces.len())
+    while lo < hi { let mid = (lo + hi) / 2; if u.pieces[mid].at <= at { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// The positions of the pieces that Ghidra finds when it looks for those that `new` touches. Behind one it goes on as far as that is long, and not at its end. So
+/// it misses the next one if it meets the first in the middle.
+priv fn Uses.touched(u: Uses, new: Piece) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = new.at
+    while at <= new.last() {
+        let k = u.position(at)
+        if k > 0 && u.pieces[k - 1].last() >= at { out.push(k - 1); at += u.pieces[k - 1].length() } else { at += 1 }
+    }
+    out
+}
+
+/// The pieces as variables. One that overlaps a known parameter or the variable before it is left out. NewFunctionStackAnalysisCmd.addStackLocalVariables.
+priv fn variables_of(u: Uses, g: program.Function) -> Vec<program.Local> {
+    let out: Vec<program.Local> = []
+    let taken: Vec<(i64, i64)> = []
+    for x in g.params { if x.at is .Stack { offset, size } { taken.push((offset.to_i64(), offset.to_i64() + size.to_i64() - 1)) } }
+    for x in u.pieces {
+        if taken.any({ t => x.at <= t.1 && t.0 <= x.last() }) { continue }
+        taken.push((x.at, x.last()))
+        out.push(program.Local { name: name_of(x.at), ty: undefined(x.size), at: .Stack { offset: x.at.to_i32(), size: x.length().to_u32() } })
+    }
+    out
+}
+
+/// SymbolUtilities.getDefaultLocalName.
+priv fn name_of(at: i64) -> str { "${if at < 0 { "local_" } else { "local_res" }}${std.text.fmt_hex_u64(at.unsigned_abs(), 1)}" }
+
+/// The type for `size` bytes of which nothing is known. For 0 bytes that is not "undefined1" but "undefined". Undefined.getUndefinedDataType.
+priv fn undefined(size: u32) -> program.Type {
+    if size > 8 { return .Array { size, count: size, of: Box.new(undefined(1)) } }
+    let name = "undefined$size"
+    for t in program.core_types() { if t is .Base { name: n, id, .. } { if n == name { return .Named { name: n.clone(), id, size: .None } } } }
+    program.undefined()
+}
+
+// ---- Frame
+
+/// How much of the stack a function uses, in bytes.
+@derive(Copy, Eq)
+pub struct Frame {
+    /// From the lowest variable to the first parameter, with the return address.
+    pub locals: i32
+    pub parameters: i32
+    /// Where the parameters begin.
+    pub first: i32
+    pub return_address: i32
+}
+
+/// Its cell of ref/m0/functions.tsv.
+pub fn Frame.cell(x: Frame) -> str { "frame=${x.locals + x.parameters}/${x.locals}/${x.first}/${x.return_address}" }
+
+/// The frame of the function at position `i`, which is that of the target for a thunk. FunctionStackFrame.
+pub fn frame(a: proto.Arch, p: program.Program, i: u64) -> Frame {
+    let own = if p.behind(i) is .Some(at) { p.function_at(at) } else { Option.Some(i) }
+    if own is .Some(k) { frame_of(a, p.functions[k]) } else { frame_of_import(a) }
+}
+/// Nobody knows what a function in a library has on the stack.
+pub fn frame_of_import(a: proto.Arch) -> Frame { frame_of(a, program.Function { entry: 0, name: "", body: [] }) }
+/// The frame of a function that is no thunk.
+pub fn frame_of(a: proto.Arch, g: program.Function) -> Frame {
+    let first = first_parameter(a, g).to_i32()
+    let (low, high) = (0i32, first)
+    for x in g.locals { if x.at is .Stack { offset, .. } { low = std.num.min(low, offset) } }
+    for x in g.params { if x.at is .Stack { offset, size } { high = std.num.max(high, offset + size.to_i32()) } }
+    Frame { locals: first - low, parameters: high - first, first, return_address: a.return_address.offset.to_i32() }
+}

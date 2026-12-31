@@ -1,0 +1,111 @@
+/// Does hemo work without an installed Ghidra?
+///   1. a changed byte in a language file, or in its text in the program, is found by the tests of pkg/builtin
+///   2. every instruction of default.xbe, the C of all functions, and the answers of hemo are right in a run that cannot find Ghidra
+/// On macOS a sandbox denies every read of the installed Ghidra, so there the second part proves that none is read. Windows has no such command. There the
+/// programs run with copies of their input in a folder without a Ghidra beside it, and the settings name one that does not exist. A program that takes its
+/// languages from the settings fails in that run, which is tested too. A path in the program itself would still work, so the programs are searched for one.
+/// Left open on Windows: a program that looks for Ghidra on the disk, or that puts its path together from parts.
+namespace dev
+
+/// How a program runs: the words before its own, and what it gets in its environment.
+priv struct Manner { wrapper: Vec<str> = [], env: Vec<(str, str)> = [] }
+
+priv fn wrapped(how: Manner, words: Vec<str>) -> Vec<str> {
+    let all = how.wrapper.clone()
+    for word in words { all.push(word.clone()) }
+    all
+}
+
+/// One byte of a file in the copy becomes an X, and the tests of pkg/builtin have to name the file that is another one.
+priv fn plant_byte(at: Place, copy: str, file: str, offset: u64) -> bool needs { Machine } fails { kit.Problem } {
+    let saved = kit.files.read("$copy/$file")?
+    let bytes = saved.view_of().to_vec()
+    if bytes[offset] == 'X' { fail kit.problem("$file has an X at $offset already") }
+    bytes[offset] = 'X'
+    kit.files.write("$copy/$file", bytes)?
+    let done = builtin_tests(at, copy)?
+    kit.files.write("$copy/$file", saved)?
+    let is_found = !(done.status is .Code(0)) && "${done.stdout}${done.stderr}".contains("each file is the one in vendor/ghidra")
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: a changed byte in $file")?
+    is_found
+}
+
+priv fn builtin_tests(at: Place, copy: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    kit.run.output_in([at.blood.clone(), "--db", "${at.scratch}/db", "test", "pkg/builtin"], copy)?
+}
+
+priv fn is_tested(at: Place) -> bool needs { Machine } fails { kit.Problem } {
+    let copy = "${at.scratch}/copy"
+    for name in ["workspace.blood", "package.lock"] { kit.files.write("$copy/$name", kit.files.read("${at.set.root}/$name")?)? }
+    for name in ["pkg", "vendor", "apps", "tools/slot"] { copy_folder("${at.set.root}/$name", "$copy/$name")? }
+    let clean = builtin_tests(at, copy)?
+    if !(clean.status is .Code(0)) { fail kit.problem("the tests of pkg/builtin fail:\n${clean.stdout}${clean.stderr}") }
+    let good = true
+    for name in LANGUAGES { good = plant_byte(at, copy, "vendor/ghidra/$LANGUAGE_FOLDER/$name", 1000)? && good }
+    plant_byte(at, copy, "pkg/builtin/files.blood", 100_000)? && good
+}
+
+/// The texts that a program with a path to Ghidra has, for the installed one and for the defaults of pkg/settings.
+priv fn paths_of(ghidra: str) -> Vec<str> { [ghidra.clone(), ghidra.replace("/", "\\"), "ghidra_12", "Cellar/ghidra"] }
+
+priv fn holds_path(program: str, ghidra: str) -> Option<str> needs { Machine } fails { kit.Problem } {
+    let bytes = kit.files.read(program)?
+    for path in paths_of(ghidra) {
+        if std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str(path)) < bytes.len() { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Copies what the programs read into a folder that has no Ghidra beside it.
+priv fn copy_input(from: str, to: str) needs { Machine } fails { kit.Problem } {
+    for name in ["default.xbe", "m0/instructions.tsv", "m0/program.txt", "m0/symbols.txt", "bludra/headers.flat", "usage/replay-answers.jsonl"] {
+        kit.files.write("$to/$name", kit.files.read("$from/$name")?)?
+    }
+}
+
+priv fn languages(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    let good = is_tested(at)?
+    let ghidra = at.set.ghidra.value.clone()
+    let (reference, nowhere) = ("${at.scratch}/ref", "${at.scratch}/no-ghidra")
+    copy_input(at.set.reference.value, reference)?
+    let env: Vec<(str, str)> = []
+    for pair in hemo_environment(at) {
+        let (name, value) = pair
+        env.push((name.clone(), value.replace(at.set.reference.value, reference)))
+    }
+    env.push(("HEMO_GHIDRA", nowhere.clone()))
+    let w = Manner { wrapper: [], env }
+    if std.os.target() is .MacOs {
+        w.wrapper = ["sandbox-exec", "-p", "(version 1)(allow default)(deny file-read* file-write* (subpath \"$ghidra\"))"]
+        let read = kit.run.output(wrapped(w, ["cat", "$ghidra/LICENSE"]))?
+        if read.status is .Code(0) { fail kit.problem("the installed Ghidra can still be read") }
+    }
+
+    let (listing, facts_to_c, asker) = (built(at, "listing_files")?, built(at, "facts_to_c")?, built(at, "replay")?)
+    for program in [listing.clone(), facts_to_c.clone(), tool(at, "hemo")] {
+        let .Some(path) = holds_path(program, ghidra)? else { continue }
+        kit.say("${kit.path.name(program)} holds the path $path")?
+        good = false
+    }
+    // This program has such a path, so the search can find one.
+    if holds_path(tool(at, "dev"), ghidra)?.is_none() { fail kit.problem("the search for a path to Ghidra finds none in dev, which has one") }
+
+    let words: Vec<str> = [listing.clone(), "built-in", "$reference/default.xbe", "$reference/m0/instructions.tsv", "${at.scratch}/out"]
+    let decoded = kit.run.Start { words: wrapped(w, words), folder: at.scratch.clone(), env: w.env.clone() }.output()?
+    kit.say("${decoded.stdout}${decoded.stderr}".trim())?
+    good = decoded.status is .Code(0) && good
+    let wanted = first_cells(kit.files.read("${at.set.reference.value}/m0/instructions.tsv")?, 3)
+    good = same("address, length, text", wanted, kit.files.read("${at.scratch}/out/instructions.tsv")?)? && good
+    words[1] = nowhere
+    let control = kit.run.Start { words: wrapped(w, words), folder: at.scratch.clone(), env: w.env.clone() }.output()?
+    if control.status is .Code(0) { fail kit.problem("a program that reads its languages from the settings works here too, so this run proves nothing") }
+
+    good = hemo_right(at, w)? && good
+    good = replayed(at, asker, w, runs_of("ask", ["dec", "mem"]))? && good
+    let run = FactsToC { program: facts_to_c, facts: "$reference/m0/program.txt", image: "$reference/bludra/headers.flat", manner: w.clone(), folder: at.scratch.clone() }
+    good = c_from_facts(at, "${at.set.reference.value}/m0", run)? == 0 && good
+    if !good { return 1 }
+    kit.say("without an installed Ghidra: hemo, all instructions and the C of all functions are right")?
+    0
+}

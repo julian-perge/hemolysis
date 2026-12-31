@@ -1,0 +1,194 @@
+namespace replay
+
+priv const USAGE: str = """
+    replay ask HEMO COMMAND... [--set NAME] [--plant COMMAND] [--all] [--jobs N]
+        Send the questions that agents asked Ghidra to the program HEMO, and compare every fact of its answers with those that Ghidra gave. COMMAND is dec,
+        mem, dis, func, refs, find, strings or funcs. An address for which Ghidra has nothing must be an error with exit code 1.
+        --set NAME              for hemo's own facts, the set own. What hemo has to say comes from Ghidra's tables in $$HEMO_REF/m0 with each change that
+                                docs/differences.tsv lists for the set. Every fact that differs from Ghidra's is named with its rows of the list. A
+                                difference without a row is an error, and so is a row without its difference
+        --plant COMMAND         break one fact of hemo's answers. The run must fail then
+        --plant-listed COMMAND  the same with a fact that a row of the list excuses, so that the row does not cover it
+        --plant-gone COMMAND    give Ghidra's fact for one that the list says is different
+        --all                   print every difference and not only 4
+        --jobs N                so many programs at once (default: 8)
+        HEMO_GAME, HEMO_SYMBOLS and HEMO_TABLES have to be set, because other files than those under test could pass. hemo gets them, HEMO_CACHE,
+        HEMO_PROCESSORS and HEMO_FACTS, and no other variable HEMO_*. With HEMO_FACTS=$$HEMO_REF/m0 it works with Ghidra's facts in place of its own,
+        which tests a command and not the analysis.
+        The questions are in proto/usage/replay.tsv, and Ghidra's answers in $$HEMO_REF/usage/replay-answers.jsonl.
+    replay whole HEMO COMMAND... [--set NAME] [--plant COMMAND] [--all] [--jobs N]
+        The same for every address of the game: put the answers of dis, func, refs, find, strings, funcs or pcode together to a table, and compare it with
+        the one in $$HEMO_REF/m0. Without --set this is for HEMO_FACTS=$$HEMO_REF/m0. The options are those of ask.
+        refs is asked for every byte of the game in both directions, and dis for all code that hemo knows, so a false reference or false code is found
+        also where Ghidra has nothing. The p-code of an instruction that Ghidra does not have is not compared.
+    replay mcp HEMO [--clients N] [--plant COMMAND] [--all] [--jobs N]
+        Send all recorded questions, and some more, to `HEMO mcp` and to HEMO in the shell. The texts must be the same, byte for byte. N clients do so at
+        once, each with a server of its own, and before the shell, so that they can begin with an empty cache.
+    replay mcp-speed HEMO MILLISECONDS WORDS...
+        Ask one question 50 times over MCP, then the same with 8 clients at once. Fail when the median of the first is not below the limit.
+    replay export HEMO [--plant FILE] [--all]
+        Let hemo write the files for the units and strings.tsv from the tables of $$HEMO_REF/m0, and compare them byte for byte with those that Ghidra
+        wrote, in $$HEMO_REF/m0/build. Of text.obj only the comment counts. The order of the texts of one instruction comes from Ghidra's own log,
+        $$HEMO_REF/c4/when.tsv, because references.tsv is sorted. --plant breaks one byte of FILE, such as relocs.tsv.
+    replay rows HEMO [--jobs N]
+        Put wrong rows into a copy of symbols.txt, first each one alone and then all at once. hemo check has to find each one with its line and what kind of
+        mistake it is, and nothing else. With HEMO_FACTS=$$HEMO_REF/m0 every kind is tested. Without it hemo works with its own facts, which a wrong start
+        changes. Then other findings beside the planted one are only counted.
+    replay speed HEMO MILLISECONDS WORDS...
+        Run `HEMO WORDS...` 10 times and fail when the median time is not below the limit. Then run it 8 times at once: all answers must be the same.
+
+    Run it in the folder of the repo. Exit code: 0 all is equal or listed, 1 something is not, 2 the request or an input is wrong.
+    """
+
+priv const SHOWN: u64 = 4
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let a = std.os.args()
+    try {
+        if a.len() > 2 && a[0] == "ask" { return ask(a)? }
+        if a.len() > 2 && a[0] == "whole" { let r = request(a)?; return compare_whole(r, "${files()?}/m0", list_of(r, true)?)? }
+        if a.len() > 3 && a[0] == "speed" { return speed(a)? }
+        if a.len() > 1 && a[0] == "mcp" { return provide { std.tasks.PoolTasks } { ask_mcp(request(a)?)? } }
+        if a.len() > 1 && a[0] == "export" { return compare_export(request(a)?, files()?)? }
+        if a.len() > 1 && a[0] == "rows" { return plant_rows(request(a)?)? }
+        if a.len() > 3 && a[0] == "mcp-speed" { return provide { std.tasks.PoolTasks } { speed_mcp(a[1], a[2], std.text.join(a.slice(3, a.len()), " "))? } }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    } catch {
+        Unreadable { why } => { std.sys.Stdio.eprintln("replay: $why"); 2 }
+        std.sys.IoError { path, kind, .. } => { std.sys.Stdio.eprintln("replay: $path: ${kind.message()}"); 2 }
+    }
+}
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv struct Request { hemo: str, only: Vec<Known> = [], set: str = "", plant: str = "", planted: Planted = .FirstFact, all: bool = false, jobs: u64 = 8, clients: u64 = 1 }
+
+pub fn request(a: Vec<str>) -> Request fails { Unreadable } {
+    let r = Request { hemo: a[1].clone() }
+    let i: u64 = 2
+    while i < a.len() {
+        let w = a[i].clone()
+        i += 1
+        if w == "--all" { r.all = true; continue }
+        if ["--set", "--plant", "--plant-listed", "--plant-gone", "--jobs", "--clients"].any({ o => o == w }) {
+            if i == a.len() { fail Unreadable { why: "$w needs a value" } }
+            let v = a[i].clone()
+            i += 1
+            match w {
+                "--set" => r.set = v,
+                "--plant" => r.plant = v,
+                "--plant-listed" => { r.plant = v; r.planted = .ListedFact }
+                "--plant-gone" => { r.plant = v; r.planted = .NoLongerDifferent }
+                _ => { let n = std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => fail Unreadable { why: "$w needs a number" } }; if w == "--jobs" { r.jobs = n } else { r.clients = std.num.max(n, 1) } }
+            }
+            continue
+        }
+        let known = commands()
+        let .Some(k) = known.find_index({ k => k.name == w }) else { fail Unreadable { why: "nothing here checks $w, only ${std.text.join([k.name.clone() for k in known], " and ")}" } }
+        if !r.only.any({ o => o.name == w }) { r.only.push(known[k].clone()) }
+    }
+    if a[0] == "mcp" || a[0] == "export" || a[0] == "rows" { return r }
+    if r.only.is_empty() { fail Unreadable { why: "name a command" } }
+    if !r.plant.is_empty() && !r.only.any({ k => k.name == r.plant }) { fail Unreadable { why: "--plant needs one of the commands that are asked" } }
+    if r.planted != .FirstFact && r.set.is_empty() { fail Unreadable { why: "--plant-listed and --plant-gone need --set" } }
+    r
+}
+
+priv const OWN: str = "own"
+priv const FOR_HEMO: [str; 5] = ["HEMO_GAME", "HEMO_SYMBOLS", "HEMO_TABLES", "HEMO_CACHE", "HEMO_PROCESSORS"]
+
+priv fn environment(r: Request) -> Vec<str> needs { std.sys.Env } {
+    ["${v.0}=${v.1}" for v in std.sys.Env.vars() if !v.0.starts_with("HEMO_") || FOR_HEMO[..].any({ x => x == v.0 }) || v.0 == "HEMO_FACTS" && r.set != OWN]
+}
+
+priv fn list_of(r: Request, with_tables: bool) -> Listed needs { std.sys.Env, std.sys.Fs } fails { Unreadable } {
+    let list = Listed {}
+    if !r.set.is_empty() {
+        let path = "docs/differences.tsv"
+        list = Listed.of(check.parse_list(path, read(path)?) catch { check.Stop { why, .. } => fail Unreadable { why }, _ => ? }, r.set)
+        if list.is_empty() { fail Unreadable { why: "$path has no row of the set ${r.set}" } }
+    }
+    if with_tables { list.models = models("${files()?}/m0", std.sys.Env.var("HEMO_GAME") ?? "", list)? }
+    list
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Unreadable } {
+    let d = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Unreadable { why: "$path: ${kind.message()}" } }
+    std.text.from_utf8(d) catch { std.Malformed { .. } => fail Unreadable { why: "$path is not UTF-8" } }
+}
+
+/// The folder of the reference, when hemo gets all its files from the environment.
+priv fn files() -> str needs { std.sys.Env } fails { Unreadable } {
+    for v in ["HEMO_GAME", "HEMO_SYMBOLS", "HEMO_TABLES", "HEMO_REF"] { if std.sys.Env.var_non_empty(v).is_none() { fail Unreadable { why: "$v is not set" } } }
+    std.sys.Env.var("HEMO_REF") ?? ""
+}
+
+priv fn ask(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Unreadable, std.sys.IoError } {
+    let r = request(a)?
+    for k in r.only { if k.answers == 0 { fail Unreadable { why: "no agent asked for ${k.name}. Use replay whole" } } }
+    let all = questions(read("proto/usage/replay.tsv")?, read("${files()?}/usage/replay-answers.jsonl")?, r.only)?
+    let list = list_of(r, !r.set.is_empty() && r.only.any({ k => !(k.command is .Dec | .Mem) }))?
+    let env = environment(r)
+    let runs: Vec<std.sys.Command> = []
+    let place: Map<str, u64> = Map.new()
+    for q in all {
+        if place.contains(q.line) { continue }
+        place.insert(q.line.clone(), runs.len())
+        let c = std.sys.command(r.hemo)
+        c.args = words(q.line)
+        c.env = .Some(env.clone())
+        c.args.push("--json")
+        if r.only.any({ k => k.command == q.command && k.cuts }) { c.args.append_move(["--limit", "0"]) }
+        runs.push(move c)
+    }
+    let outputs = std.sys.run_batch(runs, r.jobs)?
+    let good = true
+    for k in r.only {
+        let t = Tally {}
+        let planted = if r.plant == k.name { r.planted } else { Planted.Nowhere }
+        for q in all {
+            if q.command != k.command { continue }
+            let o = outputs[place.lookup(q.line) ?? 0]
+            t.add(q, Answer { out: o.stdout.clone(), code: if o.status is .Code(n) { .Some(n) } else { .None } }, list, if t.is_planted { .Nowhere } else { planted })
+        }
+        if planted != .Nowhere && !t.is_planted { fail Unreadable { why: "no answer of ${k.name} can have this planted error" } }
+        say("${k.name}: ${t.equal} equal, ${t.listed} listed, ${t.different} different. Exit codes: ${t.exits} equal, ${t.exits_different} different")?
+        for i in 0..std.num.min(t.report.len(), if r.all { t.report.len() } else { SHOWN }) { say("  ${t.report[i]}")? }
+        if t.report.len() > SHOWN && !r.all { say("  ... ${t.report.len() - SHOWN} more, use --all")? }
+        for i in 0..std.num.min(t.named.len(), if r.all { t.named.len() } else { SHOWN }) { say("  listed: ${t.named[i]}")? }
+        if t.named.len() > SHOWN && !r.all { say("  ... ${t.named.len() - SHOWN} more listed facts, use --all")? }
+        if r.set == OWN && r.plant.is_empty() && t.listed != k.own_listed {
+            say("  the program has ${k.own_listed} listed answers for ${k.name}")?
+            good = false
+        }
+        if t.different + t.exits_different > 0 { good = false }
+        if t.equal + t.listed + t.different != k.answers || t.exits + t.exits_different != k.exits {
+            say("  the questions have ${k.answers} answers and ${k.exits} exit codes for ${k.name}, and this run compared other counts")?
+            good = false
+        }
+    }
+    if good { 0 } else { 1 }
+}
+
+priv fn speed(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Unreadable, std.sys.IoError } {
+    let limit = std.num.parse_f64(a[2]) catch { std.Malformed { .. } => fail Unreadable { why: "'${a[2]}' is no number of milliseconds" } }
+    let c = std.sys.command(a[1])
+    c.args = a.slice(3, a.len())
+    let words = std.text.join(c.args, " ")
+    let times: Vec<f64> = []
+    let first = ""
+    for i in 0..10 {
+        let from = std.sys.Clock.now()
+        let o = std.sys.Process.run_status(c)?
+        times.push((std.sys.Clock.now() - from).to_f64() / 1_000_000.0)
+        if !(o.status is .Code(0)) { say("hemo $words fails: ${o.stderr.trim()}")?; return 1 }
+        if i == 0 { first = o.stdout.clone() }
+    }
+    let same: u64 = 0
+    for o in std.sys.run_batch([c.clone() for _ in 0..8], 8)? { if o.stdout == first && o.status is .Code(0) { same += 1 } }
+    times.sort_by { x, y => if x < y { .Less } else { if x > y { .Greater } else { .Equal } } }
+    let median = std.perf.stats.median_sorted(times)
+    say("hemo $words: ${whole(median)} ms, median of 10 (${whole(times[0])} to ${whole(times[9])}), and $same of 8 at once say the same")?
+    if median < limit && same == 8 { 0 } else { 1 }
+}
+priv fn whole(x: f64) -> str { std.text.fmt_f64_fixed(x, 0) }

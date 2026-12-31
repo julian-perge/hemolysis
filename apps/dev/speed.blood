@@ -1,0 +1,61 @@
+/// How long does one call of hemo take? Other work on the computer makes it slower, so this step runs when all others have ended, holds every place of slot,
+/// and says how busy the processors were. The limits stay as they are on a busy computer: the answer is then wrong, and says so.
+namespace dev
+
+/// A call, and the median time that it has to stay below, in milliseconds.
+priv const CALLS: [(str, str); 4] = [("info", "100"), ("mem 0x002E3930 --bytes 112", "100"), ("data", "100"), ("dec 0x00120050", "300")]
+
+/// Above this part of the processors, the work of others is what a wrong answer should be read with.
+priv const BUSY: u64 = 20
+
+priv fn percent(share: Option<u64>) -> str { if share is .Some(n) { "$n%" } else { "an unknown part" } }
+
+/// The work of other programs, over one second in which this step does nothing.
+priv fn others() -> Option<u64> needs { Machine } {
+    let before = memory.work()
+    std.sys.Clock.sleep(std.time.nanos(1_000_000_000))
+    memory.work().percent_since(before)
+}
+
+/// A program with the environment for this call. Only dec needs facts, and with them info says how old they are.
+priv fn asker(at: Place, program: str, call: str) -> Hemo needs { Machine } {
+    let h = Hemo { program: program.clone(), how: Manner { env: hemo_environment(at) } }
+    if call.starts_with("dec ") { h } else { h.with("HEMO_FACTS", "") }
+}
+
+priv fn replay_speed(at: Place, program: str, limit: str, call: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    let words: Vec<str> = ["speed", tool(at, "hemo"), limit.clone()]
+    words.append_move(call.split(" "))
+    asker(at, program, call).asked(words)?
+}
+
+priv fn speed(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    let program = built(at, "replay")?
+    let good = true
+    let most: u64 = 0
+    for (call, limit) in CALLS {
+        // apps/replay would find a call that says nothing fast.
+        if asker(at, tool(at, "hemo"), call).lines(call.split(" "))?.is_empty() {
+            kit.say("hemo $call says nothing")?
+            good = false
+        }
+        let load = others()
+        let start = memory.work()
+        let done = replay_speed(at, program, limit, call)?
+        let during = memory.work().percent_since(start)
+        most = std.num.max(most, load ?? 0)
+        let is_right = done.status is .Code(0) && done.stdout.contains(" ms, median of 10")
+        kit.say("${if is_right { "" } else { "WRONG, the limit is $limit ms: " }}${"${done.stdout}${done.stderr}".trim()}. Busy processors: ${percent(load)} before it by other programs, ${percent(during)} during it")?
+        good = is_right && good
+    }
+    let slow = replay_speed(at, program, "1", "info")?
+    let is_found = slow.status is .Code(1) && slow.stdout.contains(" ms, median of 10")
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: a call that takes longer than its limit")?
+    if good && is_found {
+        kit.say("each call is below its limit, with at most $most% of the processors busy with other programs before a call")?
+        return 0
+    }
+    kit.say("too slow or not equal. ${if most > BUSY { "Other programs kept up to $most% of the processors busy, so the times say little about hemo" } else { "Other programs kept at most $most% of the processors busy, so they are not the reason" }}")?
+    1
+}

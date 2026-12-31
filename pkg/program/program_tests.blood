@@ -1,0 +1,259 @@
+namespace program
+
+// Made-up facts: two functions, one that calls printf, some data and an import.
+priv const SMALL: str = r#"core	-	<coretypes><type name="undefined4" size="4" metatype="unknown" id="0xc0000000000000c0"/><type name="char" size="1" metatype="int" char="true" id="0xc00000000000007b"/></coretypes>
+options	-	<optionslist><readonly>on</readonly><setlanguage>c-language</setlanguage><protoeval>__fastcall/__thiscall/__stdcall</protoeval></optionslist>
+space	3	ram
+block	00001000	00001fff&#x9;r-x-&#x9;.text
+data	00002000	<doc id="Game"><mapsym><symbol id="Game::a&lt;b&gt;" name="a&lt;b&gt;" typelock="true" namelock="true" readonly="true" merge="false" cat="-1"><type name="" metatype="ptr" size="4"><typeref name="Pair" id="0x100000000000001"/></type></symbol><addr space="ram" offset="0x2000" size="4"/><rangelist/></mapsym></doc>
+label	00002004	<doc id="0x0"><mapsym><labelsym id="0x0" name="DAT_00002004" typelock="true" namelock="true" merge="false" cat="-1"/><addr space="ram" offset="0x2004" size="1"/><rangelist/></mapsym></doc>
+exref	00002008	<doc id="0x0"><mapsym><externrefsymbol name="NtClose_exref"><addr space="ram" offset="0x2008"/></externrefsymbol><addr space="ram" offset="0x2008" size="1"/><rangelist/></mapsym></doc>
+extern	00002008	<doc id="0x0"><mapsym><function id="xboxkrnl.exe::NtClose" name="NtClose" size="2"><addr space="ram" offset="0x2008"/><localdb lock="false" main="stack"><scope name="NtClose"><parent id="0x0"/><rangelist/><symbollist/></scope></localdb><prototype extrapop="unknown" model="unknown"><returnsym><addr/><void/></returnsym></prototype></function><addr space="ram" offset="0x2008" size="2"/><rangelist/></mapsym></doc>
+data	00002020	<doc id="0x0"><mapsym><symbol name="s_hi_00002020" typelock="true" namelock="true" merge="false" cat="-1"><typeref name="string" id="0xc0000000000000ba" size="3"/></symbol><addr space="ram" offset="0x2020" size="3"/><rangelist/></mapsym></doc>
+data	00002024	<doc id="0x0"><mapsym><symbol name="u_00002024" typelock="true" namelock="true" merge="false" cat="-1"><typeref name="unicode" id="0xc0000000000000cb" size="4"/></symbol><addr space="ram" offset="0x2024" size="4"/><rangelist/></mapsym></doc>
+undef	00002010	0000201f
+callee	00001000	<doc id="0x0"><mapsym><function id="@00001000" name="start" size="8"><addr space="ram" offset="0x1000"/><localdb lock="false" main="stack"><scope name="start"><parent id="0x0"/><rangelist/><symbollist><mapsym><symbol id="@00001000::local_8" name="local_8" typelock="false" namelock="true" cat="-1"><typeref name="undefined4" id="0xc0000000000000c0"/></symbol><addr space="stack" offset="0xfffffff8" size="4"/><rangelist/></mapsym></symbollist></scope></localdb><prototype extrapop="12" model="unknown"><returnsym><addr/><void/></returnsym></prototype><override><protooverride><addr space="ram" offset="0x1004"/><prototype extrapop="unknown" model="unknown" modellock="true"><returnsym typelock="true"><addr/><type name="int" id="0xc000000000000099" metatype="int" size="4"/></returnsym><internallist first="1"><param name="param0" typelock="true" namelock="true"><addr/><type name="" metatype="ptr" size="4"><type name="char" id="0xc00000000000007b" metatype="int" size="1" char="true"/></type></param></internallist></prototype></protooverride></override></function><addr space="ram" offset="0x1000" size="8"/><rangelist/></mapsym></doc>
+own	00001000	<doc id="0x0"><mapsym><function id="@00001000" name="start" size="8"><addr space="ram" offset="0x1000"/><localdb lock="false" main="stack"><scope name="start"><parent id="0x0"/><rangelist/><symbollist><mapsym><symbol id="@00001000::local_8" name="local_8" typelock="false" namelock="true" cat="-1"><typeref name="undefined4" id="0xc0000000000000c0"/></symbol><addr space="stack" offset="0xfffffff8" size="4"/><rangelist/></mapsym></symbollist></scope></localdb><prototype extrapop="12" model="unknown"><returnsym><addr/><void/></returnsym></prototype><override><protooverride><addr space="ram" offset="0x1004"/><prototype extrapop="unknown" model="unknown" modellock="true"><returnsym typelock="true"><addr/><type name="int" id="0xc000000000000099" metatype="int" size="4"/></returnsym><internallist first="1"><param name="param0" typelock="true" namelock="true"><addr/><type name="" metatype="ptr" size="4"><type name="char" id="0xc00000000000007b" metatype="int" size="1" char="true"/></type></param></internallist></prototype></protooverride></override></function><addr space="ram" offset="0x1000" size="8"/><rangelist/></mapsym></doc>
+body	00001000	00001000-0000100f 00001030-00001034
+comments	00001000	<commentdb><comment type="header"><addr space="ram" offset="0x1000"/><addr space="ram" offset="0x1000"/><text>It&apos;s the first&#xa;of two</text></comment></commentdb>
+tracked	00001000	<tracked_pointset space="ram" offset="0x1000"><set space="register" offset="0x20a" size="1" val="0x0"/></tracked_pointset>
+callee	00001020	<doc id="0x0"><mapsym><function id="@00001020" name="copy" size="3" noreturn="true"><addr space="ram" offset="0x1020"/><localdb lock="false" main="stack"><scope name="copy"><parent id="0x0"/><rangelist/><symbollist><mapsym><symbol id="@00001000::param_2" name="param_2" typelock="true" namelock="false" merge="false" cat="0" index="0x1"><typeref name="double" id="0xc000000000000082"/></symbol><addr space="stack" offset="0x8" size="8"/><rangelist/></mapsym><mapsym><symbol id="@00001000::to" name="to" typelock="true" namelock="true" merge="false" cat="0" index="0x0"><type name="" metatype="ptr" size="4"><void/></type></symbol><addr space="stack" offset="0x4" size="4"/><rangelist/></mapsym></symbollist></scope></localdb><prototype extrapop="unknown" model="__cdecl" modellock="true" dotdotdot="true" noreturn="true"><returnsym typelock="true"><addr space="join" piece1="register:0x1100:10" logicalsize="0x8"/><typeref name="double" id="0xc000000000000082"/></returnsym><inject>copy_it</inject></prototype></function><addr space="ram" offset="0x1020" size="3"/><rangelist/></mapsym></doc>
+own	00001020	<doc id="0x0"><mapsym><function id="@00001020" name="copy" size="3" noreturn="true"><addr space="ram" offset="0x1020"/><localdb lock="false" main="stack"><scope name="copy"><parent id="0x0"/><rangelist/><symbollist><mapsym><symbol id="@00001000::param_2" name="param_2" typelock="true" namelock="true" merge="false" cat="0" index="0x1"><typeref name="double" id="0xc000000000000082"/></symbol><addr space="stack" offset="0x8" size="8"/><rangelist/></mapsym><mapsym><symbol id="@00001000::to" name="to" typelock="true" namelock="true" merge="false" cat="0" index="0x0"><type name="" metatype="ptr" size="4"><void/></type></symbol><addr space="stack" offset="0x4" size="4"/><rangelist/></mapsym></symbollist></scope></localdb><prototype extrapop="unknown" model="__cdecl" modellock="true" dotdotdot="true" noreturn="true"><returnsym typelock="true"><addr space="join" piece1="register:0x1100:10" logicalsize="0x8"/><typeref name="double" id="0xc000000000000082"/></returnsym><inject>copy_it</inject></prototype></function><addr space="ram" offset="0x1020" size="3"/><rangelist/></mapsym></doc>
+body	00001020	00001020-00001022
+name	00001004	again
+flow	00001006	CALL_RETURN
+name	00001008	last
+string	00002020	string	3	6869
+string	00002024	unicode	4	-
+type	Pair|100000000000001	<type name="Pair" id="0x100000000000001" metatype="struct" size="8" alignment="4"><field name="next" offset="0"><type name="" metatype="ptr" size="4"><typeref name="Pair" id="0x100000000000001"/></type></field><field name="tag" offset="4"><type name="" metatype="array" size="4" arraysize="2"><type name="wchar_t" id="0xc0000000000000d7" metatype="int" size="2" utf="true"/></type></field></type>
+type	compare|500000000000008	<def name="compare" id="0x500000000000008"><type name="" metatype="ptr" size="4"><typeref name="compare" id="0x600000000000000" size="1"/></type></def>
+type	compare|600000000000000	<type name="compare" id="0x600000000000000" metatype="code" size="1"><prototype extrapop="unknown" model="unknown" modellock="true"><returnsym typelock="true"><addr/><void/></returnsym><internallist><param typelock="true" namelock="false"><addr/><type name="" metatype="ptr" size="4"><void/></type></param></internallist></prototype></type>
+path	Game	<parent><val/><val id="Game">Game</val></parent>
+"#
+
+priv fn small() -> Program fails { Bad } { read(std.bytes.of_str(SMALL))? }
+/// What is wrong when the text has `new` in place of the first `old`.
+priv fn refusal(old: str, new: str) -> Option<Bad> {
+    let at = SMALL.find(old) ?? 0
+    let text = SMALL[..at].clone()
+    text.push(new)
+    text.push(SMALL[at + old.len()..])
+    match try read(std.bytes.of_str(text)) { .Ok(_) => .None, .Err(e) => .Some(Bad { line: e.line, why: e.why.clone() }) }
+}
+priv fn is_refused(old: str, new: str, line: u64, why: str) -> bool { if refusal(old, new) is .Some(b) { b.line == line && b.why.contains(why) } else { false } }
+
+test "a program that is read and written again is the same text" {
+    assert std.text.from_utf8_lossy(write(small()?)) == SMALL
+}
+
+test "the records say what the program holds" {
+    let p = small()?
+    assert p.data[0].name == "a<b>" && p.data[0].within == "Game" && p.data[0].named_by == .Symbol && p.data[0].constant
+    assert p.labels[0].name == "DAT_00002004" && !p.labels[0].constant
+    assert p.imports[0].library == "xboxkrnl.exe" && p.imports[0].name == "NtClose" && p.imports[0].function
+    assert p.undefined[0] == Span { first: 0x2010, last: 0x201f }
+    let f = p.functions[0]
+    assert f.name == "start" && f.body.len() == 2 && f.purge == .Some(8) && f.convention is .None && f.returns is .None
+    assert f.locals[0].name == "local_8" && f.locals[0].at is .Stack { offset: -8, size: 4 }
+    assert f.calls[0].0 == 0x1004 && f.calls[0].1.fixed == .Some(1)
+    assert f.comments[0].text == "It's the first\nof two" && f.comments[0].place == .Header
+    let g = p.functions[1]
+    assert g.params[0].name == "to" && g.params[1].name == "param_2" && g.thunk == .Some(0x1000)
+    assert g.no_return && g.varargs && g.purge == .None && g.fixup == .Some("copy_it") && g.convention == .Some("__cdecl")
+    assert p.flows[0].1 == .CallReturn && p.places[1].1 == "last"
+    assert p.strings[0].text == .Some(std.bytes.of_str("hi")) && p.strings[1].text is .None
+    assert f.registers.is_some() && g.registers is .None
+    assert p.types[0].key().1 == 0x100_0000_0000_0001
+}
+
+test "a function is found by its entry" {
+    let p = small()?
+    assert p.function_at(0x1020) == .Some(1)
+    assert p.function_at(0x1021) is .None
+}
+
+test "behind a thunk stands the function or the import that the last thunk jumps to" {
+    let p = Program { imports: [Import { at: 0x30, library: "kernel", name: "Halt", function: true }] }
+    for (entry, to) in [(0u64, 2u64), (1, 0x30), (2, 3), (3, 0), (4, 5), (5, 4)] { p.functions.push(Function { entry, name: "", body: [], thunk: if to == 0 { .None } else { .Some(to) } }) }
+    assert p.behind(0) == .Some(3) && p.behind(1) == .Some(0x30) && p.behind(3) == .Some(3)
+    // These two jump to each other.
+    assert p.behind(4) is .None
+    assert p.import_at(0x30) == .Some(0) && p.import_at(3) is .None
+}
+
+test "the core types are what Ghidra writes for them" {
+    let o = std.bytes.Bytes.new()
+    put_core_types(mut o, core_types())
+    let text = o.to_str()?
+    assert text.contains("<type name=\"wchar_t\" size=\"2\" metatype=\"int\" utf=\"true\" id=\"0xc0000000000000d7\"/>")
+    assert text.contains("<type name=\"code\" size=\"1\" metatype=\"code\" id=\"0xe000000000000001\"/>")
+}
+
+test "facts in any order are written in order of address after a sort" {
+    let p = small()?
+    p.functions.reverse()
+    p.places.reverse()
+    p.strings.reverse()
+    p.sort()
+    assert std.text.from_utf8_lossy(write(p)) == SMALL
+}
+
+test "a list that is not in order of address is noticed, whichever it is" {
+    assert small()?.is_sorted()
+    let strings = small()?
+    strings.strings.reverse()
+    assert !strings.is_sorted()
+    let functions = small()?
+    functions.functions.reverse()
+    assert !functions.is_sorted()
+    let ranges = small()?
+    ranges.functions[0].body.reverse()
+    assert !ranges.is_sorted()
+    let places = small()?
+    places.places.reverse()
+    assert !places.is_sorted()
+    let blocks = small()?
+    blocks.blocks.push(blocks.blocks[0].clone())
+    assert !blocks.is_sorted()
+    let symbols = small()?
+    symbols.labels[0].at = 0x2000
+    assert !symbols.is_sorted()
+}
+
+test "a broken record is refused with its line" {
+    assert is_refused("size=\"4\"/><rangelist/></mapsym></doc>\nlabel", "size=\"4\"/></mapsym></doc>\nlabel", 5, "found")
+    assert is_refused("label\t00002004", "labels\t00002004", 6, "no such kind")
+    assert is_refused("label\t00002004", "label\t2004", 6, "expected `00002004")
+    assert is_refused("undef\t00002010\t0000201f", "undef\t00002010", 11, "three fields")
+    assert is_refused("undef\t00002010\t0000201f", "undef\t00002010\t0000200f", 11, "ends before it begins")
+    assert is_refused("CALL_RETURN", "CALLS", 21, "no such flow")
+    assert is_refused("extrapop=\"12\"", "extrapop=\"many\"", 12, "found")
+}
+
+test "a broken record in a group is refused with its own line" {
+    assert is_refused("mapsym><function id=\"xboxkrnl", "mapsym><funktion id=\"xboxkrnl", 8, "no `<function")
+    assert is_refused("\nown\t00001000\t<doc", "\nown\t00001000\t<dok", 13, "no `<doc")
+    assert is_refused("00001000-0000100f", "00001000", 14, "a range has no end")
+    assert is_refused("00001000-0000100f", "00001000-00001001", 14, "2 bytes at the entry, but 8 in line 13")
+    assert is_refused("type=\"header\"", "type=\"footer\"", 15, "no such comment")
+    assert is_refused("<comment type=\"header\"><addr space=\"ram\" offset=\"0x1000\"/><addr space=\"ram\" offset=\"0x1000\"/><text>It&apos;s the first&#xa;of two</text></comment>", "", 15, "without a comment")
+}
+
+/// Whether a text is refused with this line, in front or in the reason, or else comes out as it went in.
+priv fn is_safe(text: Vec<u8>, line: u64) -> bool {
+    match try read(text.clone()) {
+        .Ok(p) => write(p).view_of().eq(text),
+        .Err(e) => e.line == line || "${e.why} ".contains(" line $line "),
+    }
+}
+
+test "whatever byte of a record is changed or lost, the error names the line" {
+    let d = std.bytes.of_str(SMALL)
+    let (line, tabs) = (1u64, 0u64)
+    let bad: Vec<str> = []
+    for i in 0..d.len() {
+        if d[i] == '\n' { line += 1; tabs = 0; continue }
+        if d[i] == '\t' { tabs += 1; if tabs <= 2 { continue } }
+        if tabs < 2 { continue }
+        let changed = d.clone()
+        changed[i] = d[i] ^ 1
+        let lost = d[..i].to_vec()
+        for b in d[i + 1..] { lost.push(b) }
+        if !is_safe(changed, line) || !is_safe(lost, line) { bad.push("byte $i in line $line") }
+    }
+    assert std.text.join(bad, ", ") == ""
+}
+
+test "what others see of a function must agree with what it says itself" {
+    // The first "start" is in the callee record on line 12.
+    assert is_refused("name=\"start\"", "name=\"begin\"", 12, "expected `start")
+    // What a function says twice in its own record is broken there. What it says once may be wrong in either record, so both lines are named.
+    assert is_refused("start\"><parent id=\"0x0\"/><rangelist/><symbollist><mapsym><symbol id=\"@00001000::local_8\" name=\"local_8\"", "start\"><parent id=\"0x0\"/><rangelist/><symbollist><mapsym><symbol id=\"@00001000::local_9\" name=\"local_9\"", 12, "as in line 13")
+}
+
+test "records of one function that are apart, in the wrong order or doubled are refused" {
+    assert is_refused("body\t00001000\t00001000-0000100f 00001030-00001034\n", "", 14, "the body record")
+    assert is_refused("undef\t00002010\t0000201f\n", "undef\t00002010\t0000201f\nundef\t00002010\t0000201f\n", 12, "not in order")
+    assert is_refused("name\t00001008", "name\t00001003", 22, "not in order")
+}
+
+test "a text that is cut off is refused" {
+    assert is_refused("\npath\tGame\t<parent><val/><val id=\"Game\">Game</val></parent>\n", "", 27, "ends within a line")
+    assert is_refused("path\tGame\t<parent><val/><val id=\"Game\">Game</val></parent>\n", "", 5, "the namespace Game has no path record")
+}
+
+test "the namespaces in use and the path records must be the same" {
+    assert is_refused("label\t00002004\t<doc id=\"0x0\"", "label\t00002004\t<doc id=\"Gone\"", 6, "the namespace Gone has no path record")
+    assert is_refused("path\tGame\t", "path\tGone\t<parent><val/><val id=\"Gone\">Gone</val></parent>\npath\tGame\t", 29, "not in order")
+    assert is_refused("path\tGame\t", "path\tFree\t<parent><val/><val id=\"Free\">Free</val></parent>\npath\tGame\t", 28, "nothing is in the namespace Free")
+}
+
+/// The small program with the lines from `first` to `last` replaced.
+priv fn edited(first: u64, last: u64, new: str) -> str {
+    let lines = SMALL.lines()
+    let out = ""
+    for i in 0..lines.len() {
+        if i + 1 == first { out.push(new) }
+        if i + 1 < first || i + 1 > last { out.push(lines[i]); out.push("\n") }
+    }
+    move out
+}
+priv fn reason(text: str) -> str { match try read(std.bytes.of_str(text)) { .Ok(p) => if write(p).view_of().eq(text) { "same" } else { "changed" }, .Err(e) => "${e.line}: ${e.why}" } }
+
+test "a wrong key is refused in its own line, not where the order breaks" {
+    assert is_refused("data\t00002000", "data\t0000200f", 5, "the key is not the address in the record, 0x2000")
+    assert is_refused("label\t00002004", "label\t00002007", 6, "the key is not")
+    assert is_refused("exref\t00002008", "exref\t00002009", 7, "the key is not")
+    assert is_refused("callee\t00001000", "callee\t00001010", 12, "the key is not")
+    assert is_refused("undef\t00002010", "undef\t00002090", 11, "ends before it begins")
+    assert is_refused("string\t00002020", "string\t00002028", 23, "no data at the address")
+    // The name behind it says nothing about its address, so either may be wrong.
+    assert is_refused("name\t00001004", "name\t00001007", 21, "or line 20 is not")
+}
+
+test "a line that is lost, doubled or moved is refused" {
+    let lines = SMALL.lines()
+    let bad: Vec<str> = []
+    for i in 1..=lines.len() {
+        // A space or a type may be there twice, and most records may be missing. But nothing that is read may be lost.
+        if reason(edited(i, i, "")) == "changed" { bad.push("line $i lost") }
+        if reason(edited(i, i, "${lines[i - 1]}\n${lines[i - 1]}\n")) == "changed" { bad.push("line $i doubled") }
+        for k in 1..=lines.len() {
+            if k == i { continue }
+            let without = edited(i, i, "").lines()
+            without.insert(k - 1, lines[i - 1].clone())?
+            if reason("${std.text.join(without, "\n")}\n") == "changed" { bad.push("line $i moved to $k") }
+        }
+    }
+    assert std.text.join(bad, ", ") == ""
+}
+
+test "one core record, one options record, and registers only of a function" {
+    assert reason("").starts_with("1: the core and options records are missing")
+    assert reason(edited(1, 1, "")).starts_with("1: line 1 is the core record")
+    assert reason(edited(2, 2, "")).starts_with("2: line 1 is the core record")
+    assert reason(edited(2, 2, "${SMALL.lines()[1]}\n${SMALL.lines()[1]}\n")).starts_with("3: line 1 is the core record")
+    assert reason(edited(12, 15, "")).starts_with("12: the body or comments record")
+}
+
+priv fn packed<T: bind.Pack>(all: Vec<T>) -> Vec<T> fails { std.Malformed, bind.TooLarge } {
+    let out: Vec<u8> = []
+    all.pack(mut out.items)
+    let r = bind.reader(out)?
+    let back: Vec<T> = bind.Pack.unpack(out, mut r)?
+    bind.finished(out, r)?
+    back
+}
+
+test "all facts can be kept as bytes" {
+    let p = small()?
+    p.types.push(.Typedef { name: "row", id: 5, of: Box.new(.Array { size: 8, count: 2, of: Box.new(.Named { name: "int", id: 6, size: .Some(4) }) }) })
+    let text = std.text.from_utf8_lossy(write(p))
+    assert text.contains("row|5") && text.contains("metatype=\"array\"")
+    let options: Vec<Options> = [p.options.clone()]
+    p = Program {
+        options: packed(options)?[0].clone(), spaces: packed(p.spaces)?, blocks: packed(p.blocks)?, core: packed(p.core)?, types: packed(p.types)?, data: packed(p.data)?, labels: packed(p.labels)?
+        undefined: packed(p.undefined)?, imports: packed(p.imports)?, functions: packed(p.functions)?, flows: packed(p.flows)?, places: packed(p.places)?, strings: packed(p.strings)?
+    }
+    assert std.text.from_utf8_lossy(write(p)) == text
+}

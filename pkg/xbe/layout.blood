@@ -1,0 +1,100 @@
+namespace xbe
+
+@derive(Copy, Eq)
+pub enum Unit { Char, Byte, Word, Dword, Pointer, Utf16 }
+
+pub fn Unit.size(u: Unit) -> u32 {
+    match u { .Char | .Byte => 1, .Word | .Utf16 => 2, .Dword | .Pointer => 4 }
+}
+
+pub struct Field {
+    pub name: str
+    pub offset: u32
+    pub unit: Unit
+    /// Nothing for a single value. `[16, 20]` is 16 arrays of 20.
+    pub counts: Vec<u32>
+    pub size: u32
+}
+
+pub struct Layout { pub name: str, pub size: u32 = 0, pub fields: Vec<Field> = [] }
+
+pub fn Layout.field(l: Layout, name: str) -> Option<view Field> {
+    for i in 0..l.fields.len() { if l.fields[i].name == name { return l.fields.get_view(i) } }
+    .None
+}
+
+priv fn Layout.array(mut l: Layout, unit: Unit, counts: Vec<u32>, name: str) {
+    let size = unit.size()
+    for n in counts { size *= n }
+    l.fields.push(Field { name: name.clone(), offset: l.size, unit, counts: counts.clone(), size })
+    l.size += size
+}
+
+/// Single values of one type, one after the other.
+priv fn Layout.add(mut l: Layout, unit: Unit, names: str) {
+    for name in names.split(" ") { l.array(unit, [], name) }
+}
+
+/// The structures of an XBE. The names of the structures and fields are those of ghidra-xbe.
+@derive(Copy, Eq, bind.Pack)
+pub enum Kind { File, Certificate, Section, Tls, Library }
+
+/// `size` is what the structure says about its own size. Later versions have more fields at the end.
+priv fn layout_of(kind: Kind, size: u32) -> Layout {
+    let l = Layout {
+        name: match kind {
+            .File => "XBE_FILE_HEADER",
+            .Certificate => "XBE_CERTIFICATE_HEADER",
+            .Section => "XBE_SECTION_HEADER",
+            .Tls => "IMAGE_TLS_DIRECTORY_32",
+            .Library => "XBE_LIBRARY_HEADER",
+        }
+    }
+    match kind {
+        .File => {
+            l.array(.Char, [4], "magic")
+            l.array(.Byte, [256], "Signature")
+            l.add(.Dword, "ImageBase SizeOfHeaders SizeOfImage SizeOfImageHeader TimeDateStamp")
+            l.add(.Pointer, "CertificateHeader")
+            l.add(.Dword, "NumberOfSections")
+            l.add(.Pointer, "PointerToSectionTable")
+            l.add(.Dword, "InitFlags AddressOfEntryPoint")
+            l.add(.Pointer, "PointerToTlsDirectory")
+            l.add(.Dword, "SizeOfStack SizeOfHeapReserve SizeOfHeapCommit PeImageBase PeSizeOfImage PeImageCheckSum PeTimeDateStamp")
+            l.add(.Dword, "PeDebugPath PeDebugFilename PeDebugFilenameUnicode PointerToKernelThunkTable PointerToDebugImportTable NumberOfLibraries")
+            l.add(.Pointer, "PointerToLibraries PointerToKernelLibrary PointerToXapiLibrary PointerToLogoBitmap")
+            l.add(.Dword, "SizeOfLogoBitmap")
+            if size >= 0x180 {
+                l.add(.Pointer, "PointerToFeatureLibraries")
+                l.add(.Dword, "NumberOfFeatureLibraries")
+            }
+            if size >= 0x184 { l.add(.Dword, "DebugInfo") }
+        }
+        .Certificate => {
+            l.add(.Dword, "SizeOfHeader TimeDateStamp TitleID")
+            l.array(.Utf16, [40], "TitleName")
+            l.array(.Dword, [16], "AlternateTitleIDs")
+            l.add(.Dword, "AllowedMedia GameRegion GameRatings DiscNumber Version")
+            l.array(.Byte, [16], "LANKey")
+            l.array(.Byte, [16], "SignatureKey")
+            l.array(.Byte, [16, 16], "AlternateSignatureKeys")
+            if size >= 0x1D4 { l.add(.Dword, "OriginalCertificateSize") }
+            if size >= 0x1D8 { l.add(.Dword, "OnlineServiceID") }
+            if size >= 0x1DC { l.add(.Dword, "SecurityFlags") }
+            if size >= 0x1EC { l.array(.Byte, [16], "CodeEncryptionKey") }
+        }
+        .Section => {
+            l.add(.Dword, "Flags VirtualAddress VirtualSize FileAddress FileSize")
+            l.add(.Pointer, "SectionName")
+            l.add(.Dword, "SectionReferenceCount")
+            l.add(.Pointer, "HeadReferenceCount TailReferenceCount")
+            l.array(.Byte, [20], "CheckSum")
+        }
+        .Tls => l.add(.Dword, "StartAddressOfRawData EndAddressOfRawData AddressOfIndex AddressOfCallBacks SizeOfZeroFill Characteristics"),
+        .Library => {
+            l.array(.Char, [8], "LibraryName")
+            l.add(.Word, "MajorVersion MinorVersion BuildVersion LibraryFlags")
+        }
+    }
+    l
+}

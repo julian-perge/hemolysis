@@ -1,0 +1,172 @@
+namespace stack_tables
+
+pub struct Check { root: str, reference: str, check: str, list: str, out: str, planted: u64 = 0, passes: bool = true }
+
+pub fn Check.wrong(mut c: Check, text: str) needs { std.sys.Stdio } fails { kit.Problem } { c.passes = false; kit.say("NOT EQUAL: $text")? }
+pub fn Check.planted(mut c: Check, is_found: bool, what: str) needs { std.sys.Stdio } fails { kit.Problem } {
+    if is_found { c.planted += 1; kit.say("planted, found: $what")? } else { c.passes = false; kit.say("planted, NOT FOUND: $what")? }
+}
+pub fn Check.rows(c: Check, path: str) -> Vec<check.Listed> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    check.parse_list(path, kit.files.read_text(path)?) catch { check.Stop { why, .. } => fail kit.problem(why), _ => ? }
+}
+
+priv fn text_lines(lines: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for l in lines { out.push_str(l); out.push_byte('\n') }
+    out
+}
+priv fn is_stack_row(line: str) -> bool { line.split("\t")[1].starts_with("Stack") }
+
+pub fn Check.compared(c: Check, folder: str, set: str, list: str, update: bool) -> Vec<std.sys.Output> needs { std.sys.Process } fails { kit.Problem } {
+    let m0 = "${c.reference}/m0"
+    let locals: Vec<str> = if set == OWN { [] } else { ["--where", "kind=local"] }
+    let tables: Vec<(str, str, Vec<str>)> = [("references", "${c.out}/m0", []), ("variables", m0.clone(), locals), ("functions", m0.clone(), ["--columns", "frame", "--rows", "inside"])]
+    let out: Vec<std.sys.Output> = []
+    for (table, reference, more) in tables {
+        let words: Vec<str> = [c.check.clone(), "table", table.clone(), "$folder/$table.tsv", "--reference", reference.clone(), "--set", set.clone(), "--differences", list.clone()]
+        for w in more { words.push(w.clone()) }
+        if update { words.push("--update") }
+        out.push(kit.run.output_in(words, c.root)?)
+    }
+    out
+}
+
+pub fn Check.same_frames_of_imports(mut c: Check, folder: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kit.Problem } {
+    let frames: Map<str, str> = Map.new()
+    for l in kit.files.read_text("${c.reference}/m0/functions.tsv")?.lines() { let w = l.split("\t"); if w[0].starts_with("EXTERNAL") { frames.insert(w[0].clone(), w[14].clone()) } }
+    let count: u64 = 0
+    for l in kit.files.read_text("$folder/functions.tsv")?.lines() {
+        let w = l.split("\t")
+        let Option.Some(frame) = frames.lookup(w[0]) else { continue }
+        count += 1
+        if frame != w[14] { c.wrong("the frame of ${w[0]}")? }
+    }
+    kit.say("frames of imports: $count compared")?
+    if count == 0 { c.wrong("no frame of an import is there to compare")? }
+}
+
+pub fn Check.reasons_hold(mut c: Check, e: Evidence) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kit.Problem } {
+    let listed = c.rows(c.list)?
+    let (wrong, count): (Vec<check.Listed>, u64) = (listed.clone(), 0)
+    for d in mut wrong {
+        let is_tested = d.set == INPUT || d.set == OWN && (d.table == "variables" || d.what == "frame" || d.key.contains("|Stack["))
+        if is_tested { d.reason = "wrong"; d.evidence = "a wrong reason"; count += 1 }
+    }
+    let again = with_reasons(e, wrong)
+    let bad = [i for i in 0..listed.len() if again[i].reason != listed[i].reason || again[i].evidence != listed[i].evidence]
+    for i in bad.slice(0, std.num.min(bad.len(), 8)) { c.wrong("the reason of ${listed[i].name()}, set ${listed[i].set}, is '${listed[i].reason}: ${listed[i].evidence}' in the list, and the runs say '${again[i].reason}: ${again[i].evidence}'")? }
+    if bad.len() > 8 { c.wrong("${bad.len() - 8} more reasons are not what the runs say")? }
+    c.planted(bad.is_empty() && count > 0, "a wrong reason in each of $count rows")?
+}
+
+pub fn Check.equal_rows_get_no_reason(mut c: Check, e: Evidence) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let (few, list) = ("${c.out}/few", "${c.out}/few.list")
+    for table in ["references", "variables", "functions"] {
+        let lines = [l.clone() for l in kit.files.read_text("${c.out}/own/$table.tsv")?.lines() if table != "references" || is_stack_row(l)]
+        if lines.is_empty() { fail kit.problem("our $table are empty") }
+        kit.files.write("$few/$table.tsv", text_lines([lines[0].clone()]))?
+    }
+    kit.files.write(list, kit.files.read(c.list)?)?
+    let _ = c.compared(few, OWN, list, true)?
+    let known: Set<str> = Set.new()
+    for d in c.rows(c.list)? { let _ = known.insert("${d.set} ${d.table}/${d.key}") }
+    let (count, bad): (u64, u64) = (0, 0)
+    for d in with_reasons(e, c.rows(list)?) {
+        if d.what != "lost" || known.contains("${d.set} ${d.table}/${d.key}") { continue }
+        count += 1
+        if d.reason == "" { continue }
+        bad += 1
+        if bad <= 8 { kit.say("a reason for a row that was only taken away: ${d.name()} ${d.reason}: ${d.evidence}")? }
+    }
+    c.planted(count > 0 && bad == 0, "without $count rows that are equal, and $bad of them get a reason")?
+}
+
+pub fn Check.changes(mut c: Check, what: str, folder: str, expected: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let list = "${c.out}/planted.list"
+    kit.files.write(list, kit.files.read(c.list)?)?
+    let _ = c.compared(folder, INPUT, list, true)?
+    if kit.path.is_there("$folder/c") { let _ = kit.run.output_in([c.check.clone(), "c", "$folder/c", "--reference", "${c.reference}/m0", "--set", INPUT.clone(), "--differences", list.clone(), "--update"], c.root)? }
+    let found = ["${d.table}/${d.key} ${d.what}" for d in c.rows(list)? if d.reason == ""]
+    let missing = [row.clone() for row in expected if !found.contains(row)]
+    if !missing.is_empty() { kit.say("it should change ${std.text.join(missing, ", ")}, but changes ${std.text.join(found.slice(0, std.num.min(found.len(), 8)), ", ")}")? }
+    c.planted(missing.is_empty(), "$what, ${found.len()} rows differ, among them ${std.text.join(expected, ", ")}")?
+}
+
+priv fn with_changes(text: str, starts: Vec<str>, change: str -> str) -> std.bytes.Bytes fails { kit.Problem } {
+    let (lines, count): (Vec<str>, u64) = (text.lines(), 0)
+    for l in mut lines { for start in starts { if l.starts_with(start) { let new = change(l); if new != l { l = new; count += 1; break } } } }
+    if count == 0 { fail kit.problem("no line starts with ${std.text.join(starts, " or ")} and can be changed") }
+    text_lines([l.clone() for l in lines if l != ""])
+}
+
+priv fn without_variable(line: str, variable: str) -> str {
+    let (begin, end) = (line.find("<mapsym><symbol id=\"@$variable\"") ?? line.len(), line.rfind("</symbollist>") ?? 0)
+    if begin < end { "${line[..begin]}${line[end..]}" } else { line.clone() }
+}
+
+priv fn c_of(file: str, facts: str) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Wrong } {
+    let env = builtin.env() catch { ir.BadEnv { why } => fail Wrong { why } }
+    let (p, out) = (records(facts)?, std.bytes.Bytes.new())
+    let sections = [program.engine.Section { at: s.start, size: s.size, bytes: s.data.clone() } for s in xbe.listing.image(image(file)?).sections]
+    for x in program.engine.c_of(env, sections, p, [f.entry for f in p.functions]) catch { program.engine.Failed { why } => fail Wrong { why } } { program.engine.put_answer(mut out, hex8(x.0), x.1) }
+    out
+}
+
+pub fn Check.wrong_facts_are_seen(mut c: Check) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem, std.sys.IoError, Wrong } {
+    let (m0, game, wrong) = ("${c.reference}/m0", "${c.reference}/default.xbe", "${c.out}/wrong")
+    let jumps = "${c.reference}/c4/jumps.tsv"
+    let records = kit.files.read_text("$m0/program.txt")?
+    for table in ["functions", "instructions"] { kit.files.write("$wrong/$table.tsv", kit.files.read("$m0/$table.tsv")?)? }
+
+    let purge = "${c.out}/purge"
+    kit.files.write("$wrong/program.txt", with_changes(records, ["callee\t00124240\t", "own\t00124240\t"], { l => l.replace("extrapop=\"8\"", "extrapop=\"4\"") })?)?
+    run(["ghidra", game.clone(), wrong.clone(), jumps.clone(), purge.clone(), "$m0/program.txt"])?
+    c.changes("00124240 takes 4 bytes less off the stack", purge, ["references/000115b5|Stack[-0xc]|1 lost", "references/000115b5|Stack[-0x10]|1 extra"])?
+
+    let (size, other_game) = ("${c.out}/size", "${c.out}/wrong.xbe")
+    let bytes = kit.files.read(game)?.into_vec()
+    bytes[0x2783] = 0x8a
+    kit.files.write(other_game, bytes)?
+    kit.files.write("$wrong/program.txt", std.bytes.of_str(records))?
+    run(["ghidra", other_game.clone(), wrong.clone(), jumps, size.clone(), "$m0/program.txt"])?
+    kit.files.write("$size/variables.tsv", with_changes(kit.files.read_text("$size/variables.tsv")?, ["00011440\tlocal\tlocal_8\t"], { _ => "" })?)?
+    kit.files.write("$size/program.txt", with_changes(kit.files.read_text("$size/program.txt")?, ["callee\t00011440\t", "own\t00011440\t"], { l => without_variable(l, "00011440::local_8") })?)?
+    kit.files.write("$size/c", c_of(game, "$size/program.txt")?)?
+    c.changes("the load at 00012783 takes 1 byte and not 4, and local_8 of 00011440 is gone", size, ["variables/00012730|local|local_c type", "variables/00012730|local|local_c storage", "variables/00011440|local|local_8 lost", "c/00011440 text"])?
+}
+
+pub fn Check.all(mut c: Check, fact_tables: str, update: bool) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem, std.sys.IoError, Wrong } {
+    let (m0, game, given, own) = ("${c.reference}/m0", "${c.reference}/default.xbe", "${c.out}/ghidra", "${c.out}/own")
+    let (jumps, tables) = ("${c.reference}/c4/jumps.tsv", "games/bustinout")
+    kit.files.write("${c.out}/m0/references.tsv", text_lines([l.clone() for l in kit.files.read_text("$m0/references.tsv")?.lines() if is_stack_row(l)]))?
+    run(["ghidra", game.clone(), m0.clone(), jumps.clone(), given.clone(), "$m0/program.txt"])?
+    let made = kit.run.output_in([fact_tables.clone(), "tables", game.clone(), "$m0/symbols.txt", tables.clone(), own.clone()], c.root)?
+    if !(made.status is .Code(0)) { fail kit.problem("fact_tables ended with ${made.status}: ${made.stderr.trim()}") }
+    run(["causes", game, "$m0/symbols.txt", tables, "${c.out}/causes.tsv", m0.clone(), jumps])?
+    let e = evidence("${c.out}/causes.tsv", "${c.reference}/c5", own)?
+    if update {
+        let _ = c.compared(given, INPUT, c.list, true)?
+        kit.files.write(c.list, std.bytes.of_str(check.list_text(with_reasons(e, c.rows(c.list)?))))?
+    }
+    for said in c.compared(given, INPUT, c.list, false)? {
+        kit.say("${said.stdout}${said.stderr}".trim())?
+        if !(said.status is .Code(0)) || !said.stdout.contains(", set $INPUT") { c.wrong("a table of set $INPUT, check ended with ${said.status}")? }
+    }
+    if kit.files.read("$given/program.txt")?.view_of() == kit.files.read("$m0/program.txt")?.view_of() { kit.say("program.txt: the same bytes")? } else { c.wrong("program.txt has other bytes than Ghidra's")? }
+    c.same_frames_of_imports(given)?
+    c.same_frames_of_imports(own)?
+    c.reasons_hold(e)?
+    c.equal_rows_get_no_reason(e)?
+    c.wrong_facts_are_seen()?
+}
+
+priv fn check_all(out: str, fact_tables: str, update: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let set = settings.here()
+    if set.problem != "" { fail kit.problem(set.problem) }
+    if kit.path.is_there(out) { fail kit.problem("$out is there already") }
+    let c = Check { root: set.root.clone(), reference: set.reference.value.clone(), check: "${set.root}/tools/bin/check", list: "${set.root}/docs/differences.tsv", out: out.replace("\\", "/") }
+    c.all(fact_tables, update) catch { Wrong { why } => fail kit.problem(why), std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}"), _ => ? }
+    if !c.passes { kit.say("NOT EQUAL, see above")?; return 1 }
+    kit.say("the references to the stack, the variables and the frames are Ghidra's or listed with a reason that holds, and ${c.planted} planted errors are found")?
+    0
+}

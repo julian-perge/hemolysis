@@ -1,0 +1,200 @@
+namespace commands
+
+// Where the files of a game are. An option wins over the environment, and that wins over config/hemo.json of the folder or the nearest folder above it.
+
+pub const CONFIG: str = "config/hemo.json"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub game: Option<str> = .None
+    pub symbols: Option<str> = .None
+    /// The folder with xbsymdb.tsv, library.tsv and types.tsv of the game.
+    pub tables: Option<str> = .None
+    /// A folder like Ghidra/Processors, in place of the language files that are built in.
+    pub processors: Option<str> = .None
+}
+
+pub struct Place { pub path: str, pub from: str }
+
+pub struct Files {
+    /// "" when there is none.
+    pub config: str
+    pub game: Place
+    pub symbols: Place
+    pub tables: Option<Place>
+    /// None is what is built in.
+    pub processors: Option<Place>
+    /// For tests only: a file like ref/m0/program.txt, whose facts take the place of those that hemo finds out.
+    pub facts: Option<Place>
+}
+
+/// The options that all commands have.
+pub struct Given { pub game: Option<str> = .None, pub symbols: Option<str> = .None }
+
+pub fn Config.read(path: str, text: str) -> Config fails { Refused } {
+    std.json.decode<Config>(text) catch { bad => fail Refused { why: "$path: ${bad.format()}. Its keys are game, symbols, tables and processors, each with a path" } }
+}
+
+/// The places to look for config/hemo.json, the nearest first.
+pub fn config_places(folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // Windows takes "/" too, and then one kind of path is enough here.
+    let at = std.path.normalize(if std.os.target() is .Windows { folder.replace("\\", "/") } else { folder.clone() })
+    loop {
+        out.push(std.path.join(at, CONFIG))
+        let above = std.path.parent(at) catch { std.NotFound {} => return out }
+        if above == at || above.is_empty() { return out }
+        at = above
+    }
+}
+
+/// `path` of a config file: whole, or relative to the folder that holds config/. "~/" is the home folder.
+priv fn in_project(config: str, home: str, path: str) -> str {
+    if path.starts_with("~/") { return std.path.join(home, path[2..].clone()) }
+    if std.path.is_abs_in(std.path.host_flavor(), path) { return path.clone() }
+    std.path.normalize(std.path.join(config[..config.len() - CONFIG.len()], path))
+}
+
+priv fn pick(option: Option<str>, name: str, variable: str, config: str, named: Option<str>) -> Option<Place> needs { std.sys.Env } {
+    if option is .Some(path) { return .Some(Place { path: path.clone(), from: "--$name" }) }
+    if std.sys.Env.var_non_empty(variable) is .Some(path) { return .Some(Place { path: path.clone(), from: variable.clone() }) }
+    if named is .Some(path) { return .Some(Place { path: in_project(config, project.home() ?? "/", path), from: config.clone() }) }
+    .None
+}
+
+priv fn no_place(what: str, name: str, variable: str, config: str, folder: str) -> Refused {
+    let named = if config.is_empty() { "there is no $CONFIG in $folder or a folder above it" } else { "$config has no \"$name\"" }
+    Refused { why: "no $what: $named, $variable is not set, and there is no --$name. See hemo --help" }
+}
+
+pub fn Files.find(folder: str, given: Given) -> Files needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let (path, config) = ("", Config {})
+    for p in config_places(folder) {
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        path = p.clone()
+        config = Config.read(p, read_text(p, "the config file", folder)?)?
+        break
+    }
+    let .Some(game) = pick(given.game, "game", "HEMO_GAME", path, config.game) else { fail no_place("game file", "game", "HEMO_GAME", path, folder) }
+    let .Some(symbols) = pick(given.symbols, "symbols", "HEMO_SYMBOLS", path, config.symbols) else { fail no_place("symbols.txt", "symbols", "HEMO_SYMBOLS", path, folder) }
+    Files {
+        config: path
+        game
+        symbols
+        tables: pick(.None, "tables", "HEMO_TABLES", path, config.tables)
+        processors: pick(.None, "processors", "HEMO_PROCESSORS", path, config.processors)
+        facts: pick(.None, "facts", "HEMO_FACTS", path, .None)
+    }
+}
+
+priv fn read_file(path: str, what: str, from: str) -> Vec<u8> needs { std.sys.Fs } fails { Refused } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot read $what $path, which comes from $from: ${if kind is .NotFound { "it is not there" } else { "$kind" }}" } }
+}
+
+priv fn read_text(path: str, what: str, from: str) -> str needs { std.sys.Fs } fails { Refused } {
+    std.text.from_utf8(read_file(path, what, from)?) catch { std.Malformed { .. } => fail Refused { why: "$path is not UTF-8" }, _ => ? }
+}
+
+/// A language file by its name, and where it is.
+priv fn language_file(processors: Option<Place>, name: str, what: str) -> (str, Vec<u8>) needs { std.sys.Fs } fails { Refused } {
+    let .Some(folder) = processors else { return ("$name (built in)", builtin.file(name) catch { NotFound { .. } => fail Refused { why: "$what $name is not built in" } }) }
+    let path = "${folder.path}/x86/data/languages/$name"
+    let bytes = read_file(path, what, folder.from)?
+    (path, bytes)
+}
+
+priv fn Language.read(processors: Option<Place>) -> Language needs { std.sys.Fs } fails { Refused } {
+    let id = builtin.LANGUAGE
+    let (from, text) = language_file(processors, "x86.ldefs", "the list of languages")?
+    let list = proto.read_languages(text) catch { proto.Bad { why } => fail Refused { why: "$from: $why" } }
+    let .Some(i) = list.find_index({ l => l.id == id }) else { fail Refused { why: "$from has no $id" } }
+    let (path, sla) = language_file(processors, list[i].sla, "the language file")?
+    Language { id, version: list[i].version.clone(), path, sla }
+}
+
+pub fn Game.load(files: Files, inputs: Vec<Input>) -> Game needs { std.sys.Fs } fails { Refused } {
+    let file = read_file(files.game.path, "the game file", files.game.from)?
+    let texts = project.Texts { symbols: project.Text { path: files.symbols.path.clone(), text: read_text(files.symbols.path, "symbols.txt", files.symbols.from)? } }
+    let rows: Option<Rows> = .None
+    if files.tables is .Some(f) {
+        texts.database = table_file(f, "xbsymdb.tsv")?
+        texts.library = table_file(f, "library.tsv")?
+        texts.types = table_file(f, "types.tsv")?
+    }
+    if inputs.contains(.Mistakes) {
+        let r = Rows.read(texts)?
+        texts.symbols.text = r.file.mended(r.wrong, [m.0 for m in r.missing])
+        rows = .Some(move r)
+    }
+    let sources = project.Sources.read(move file, files.game.path, move texts) catch { project.Failed { why } => fail Refused { why } }
+    let language: Result<Language, str> = .Err("not asked for")
+    if inputs.contains(.Language) {
+        language = match try Language.read(files.processors) { .Ok(l) => .Ok(l.clone()), .Err(e) => .Err(e.why.clone()) }
+    }
+    Game { files: files.clone(), sources: move sources, language, facts: .Err(NO_FACTS), cache: .None, rows }
+}
+
+priv fn Rows.read(t: project.Texts) -> Rows fails { Refused } {
+    let (file, wrong) = names.SymbolsFile.sift(t.symbols.path, t.symbols.text)
+    let library = names.Library.read(t.library.path, t.library.text) catch { bad => fail Refused { why: bad.text() } }
+    let missing: Vec<(u32, u64)> = []
+    for f in library.facts {
+        // What a single call takes stands at the call.
+        if f.fact is .Call(_) || missing.any({ m => m.0 == f.at }) || file.at(f.at) is .Some(e) && e.kind == .Function { continue }
+        missing.push((f.at, f.line))
+    }
+    Rows { text: t.symbols.text.clone(), file: move file, wrong: move wrong, missing }
+}
+
+priv fn table_file(folder: Place, name: str) -> project.Text needs { std.sys.Fs } fails { Refused } {
+    let path = "${folder.path}/$name"
+    let text = read_text(path, "a table of the game", folder.from)?
+    project.Text { path, text }
+}
+
+/// Get the facts about the code, if the inputs name them. Without them the command still runs, and says why they are missing.
+pub fn Game.find_facts(mut g: Game, inputs: Vec<Input>, cache: project.Cache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !inputs.contains(.Facts) && !inputs.contains(.KeptFacts) { return }
+    let own = match g.files.processors { .Some(f) => project.processors(f.path) catch { std.sys.IoError { path, .. } => { g.facts = .Err("cannot read the language file $path"); return } }, .None => [] }
+    g.facts = try {
+        .Ok(if g.files.facts is .Some(f) {
+            if (try std.sys.Fs.stat(f.path)) is .Ok(s) && s.kind is .Dir {
+                let p = project.read_tables(f.path, cache)?
+                if inputs.contains(.Labels) { p.names.symbols = project.read_labels(f.path)? }
+                p
+            } else {
+                let text = std.sys.Fs.read(f.path) catch { std.sys.IoError { kind, .. } => fail project.Failed { why: "cannot read ${f.path}, which comes from ${f.from}: ${kind.message()}" } }
+                project.read_records(f.path, move text, cache)?
+            }
+        } else if inputs.contains(.Facts) { g.sources.project(own, cache)? } else {
+            match move g.sources.kept(own, cache) { .Some(p) => move p, .None => fail project.Failed { why: NO_FACTS } }
+        })
+    } catch { project.Failed { why } => .Err(why.clone()) }
+    if inputs.contains(.Processor) { g.processor = try { .Ok(project.processor(own, cache)?) } catch { project.Failed { why } => .Err(why.clone()) } }
+    if inputs.contains(.Listing) { g.listing = listing_of(g) }
+    let (files, bytes) = cache.size()
+    g.cache = .Some(CacheState { cache: cache.clone(), files, bytes, at: std.sys.Clock.wall() })
+}
+
+/// The text of all instructions. One that cannot be decoded has none.
+priv fn listing_of(g: Game) -> Vec<str> needs { std.tasks.Tasks } {
+    let .Ok(p) = g.facts else { return [] }
+    let .Ok(env) = g.processor else { return [] }
+    let (n, m) = (p.code.instructions.len(), xbe.listing.image(g.sources.image))
+    let out: Vec<str> = []
+    let parts = std.tasks.par_map_dynamic([(k * SHARE, std.num.min((k + 1) * SHARE, n)) for k in 0..(n + SHARE - 1) / SHARE], 1, { x => texts_of(p, env, m, x.0, x.1) })
+    for part in move parts { out.append_move(move part) }
+    out
+}
+/// How many instructions one thread takes at once.
+priv const SHARE: u64 = 5_000
+priv fn texts_of(p: project.Project, env: ir.Env, m: listing.Image, first: u64, end: u64) -> Vec<str> {
+    let d = listing.Decoder.of(env)
+    let out: Vec<str> = []
+    for i in first..end { out.push(match try d.at(env.code[0], m, p.code.instructions.address(i)) { .Ok(x) => x.text.clone(), .Err(_) => "" }) }
+    out
+}
+
+/// Nobody has made them, which is no error.
+pub const NO_FACTS: str = "there are none yet"

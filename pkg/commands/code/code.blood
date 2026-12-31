@@ -1,0 +1,24 @@
+namespace commands.code
+
+// The commands that look at the code of the game: instructions, functions, references and texts.
+
+pub fn all() -> Vec<commands.Command> { [dis_command(), func_command(), funcs_command(), find_command(), refs_command(), strings_command(), pcode_command()] }
+
+priv const NO_CODE: str = "the facts about the code"
+
+/// The body of the function that begins at an address. `project.Project.function` also reads its types.
+priv fn body_of(p: project.Project, entry: u64) -> Vec<program.Span> { if p.code.functions.at(entry) is .Some(f) { f.body.clone() } else { [] } }
+priv fn size_of(body: Vec<program.Span>) -> u64 {
+    let n: u64 = 0
+    for s in body { n += s.last - s.first + 1 }
+    n
+}
+
+/// The tier of the name in symbols.txt.
+priv fn tier_of(g: commands.Game, entry: u64) -> Option<str> { if g.sources.tables.symbols.at(entry.to_u32()) is .Some(e) { .Some(commands.tier_name(e.tier)) } else { .None } }
+
+/// The name of the function that has an address in its body.
+priv fn holder_name(p: project.Project, at: u64) -> Option<str> { if p.code.holder(at) is .Some(entry) { .Some(p.function_name(entry)) } else { .None } }
+
+priv fn address(at: u64) -> str { commands.address(at.to_u32()) }
+priv fn hex8(at: u64) -> str { commands.hex8(at.to_u32()) }

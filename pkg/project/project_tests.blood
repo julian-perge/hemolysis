@@ -1,0 +1,401 @@
+namespace project
+
+priv fn hex(at: u64) -> str { std.text.fmt_hex_u64_upper(at, 8) }
+
+/// A game with .text at 0x11000 and .data at 0x12000. Its functions: 0x11000 calls 0x11010 and returns, 0x11010 only jumps to 0x11020, 0x11020 takes 4 bytes
+/// off the stack, 0x11030 calls the kernel and ends in a jump to 0x11000, 0x11040 only jumps to 0x11050, which only
+/// jumps to the kernel, 0x11060 calls the kernel through a register, 0x110A0 has a variable on the stack and jumps to 0x11140 through a register, and 0x110B0 is a switch of the real game with its
+/// table at 0x110E8. At 0x12020 are the addresses of 0x11040, 0x11050, 0x11100 and 0x12030, and there is a text. The code at 0x11100 and at 0x11140 is in no function. The
+/// first calls the kernel, has a switch with its table at 0x11124 and jumps to 0x11030.
+priv fn game_file() -> Vec<u8> fails { std.Malformed } {
+    let d = Vec.filled<u8>(0x740, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    for (at, v) in [(0x104u64, 0x10000u32), (0x108, 0x500), (0x10C, 0x4000), (0x110, 0x178), (0x118, 0x10178), (0x11C, 2), (0x120, 0x10380), (0x128, 0x11000 ^ 0xA8FC_57AB), (0x158, 0x11080 ^ 0x5B6D_40B6), (0x178, 0x1D0)] { d.put_u32_le(at, v) }
+    let sections = [[0x6u32, 0x11000, 0x200, 0x500, 0x200, 0x10480], [0x1u32, 0x12000, 0x40, 0x700, 0x40, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { d.put_u32_le(0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.data\0", 0, 12)
+    d.put_u32_le(0x580, 0x8000_00BD)
+    d.put_u32_le(0x584, 0x8000_00BB)
+    d.put_u32_le(0x588, 0x8000_00C4)
+    let code = [
+        (0x500u64, "e80b000000c3"), (0x510, "eb0e"), (0x520, "c20400"), (0x530, "ff1580100100e9c5ffffff"), (0x540, "eb0e"), (0x550, "ff2580100100")
+        // MOV ESI,0x11080. CALL [ESI + 4]. MOV EAX,[0x12000]. CMP EAX,0x12010. RET
+        (0x560, "be80100100ff5604a1002001003d10200100c3")
+        // SUB ESP,4. MOV [ESP],EAX. ADD ESP,4. MOV EAX,0x11140. JMP EAX. And there: NOP. RET
+        (0x5a0, "83ec0489042483c404b840110100ffe0"), (0x640, "90c3")
+        (0x5b0, "8b44240483c00383f8037723ff2485e8100100d905b8212e00c3d905b4212e00c3d905b0212e00c3d905ac212e00c3d905a8212e00c3")
+        (0x5e8, "d8100100d1100100ca100100c3100100"), (0x720, "40100100501001000011010030200100"), (0x730, "48656c6c6f20746865726500")
+        // CALL [0x11088]. MOV EAX,[ESP + 4]. ADD EAX,3. CMP EAX,3. JA 0x1111F. JMP [EAX*4 + 0x11124]. INC EAX. RET. DEC EAX. RET. NOP. RET. JMP 0x11030
+        (0x600, "ff15881001008b44240483c00383f803770dff24852411010040c348c390c3e90cffffff"), (0x624, "191101001b1101001d11010019110100")
+    ]
+    for x in code { let bytes = std.enc.hex_decode_vec(x.1)?; for i in 0..bytes.len() { d[x.0 + i] = bytes[i] } }
+    d
+}
+priv const HEADER: str = "address\tkind\tsize\tname\ttier\tevidence\n"
+priv const STARTS: str = "0x00011000\tfunction\t6\tstart\tsdk\tx\n0x00011010\tfunction\t2\tFUN_00011010\tauto\t\n0x00011020\tfunction\t3\tFUN_00011020\tauto\t\n0x00011030\tfunction\t11\tAlert\tsdk\tx\n0x00011040\tfunction\t2\tFUN_00011040\tauto\t\n0x00011050\tfunction\t6\tFUN_00011050\tauto\t\n0x00011060\tfunction\t19\tFUN_00011060\tauto\t\n0x000110A0\tfunction\t16\tFUN_000110a0\tauto\t\n0x000110B0\tfunction\t54\tFUN_000110b0\tauto\t\n"
+/// 0x11065 reads the first one, and nothing stands at the other.
+priv const LABEL: str = "0x00012000\tdata\t0\tg_Hud\tsdk\tx\n0x00012018\tdata\t0\tg_Spare\tsdk\tx\n"
+priv const LIBRARY: str = "address\tkind\tvalue\tsource\n0x00011020\tsignature\tint __stdcall(int n)\tx\n"
+priv const TYPES: str = "name\tid\tdefinition\tsource\nint\t0x2\tint 4\tx\n"
+
+priv fn texts(symbols: str) -> Texts {
+    Texts { symbols: Text { path: "symbols.txt", text: "$HEADER$symbols" }, library: Text { path: "library.tsv", text: LIBRARY.clone() }, types: Text { path: "types.tsv", text: TYPES.clone() } }
+}
+priv fn sources(symbols: str) -> Sources fails { std.Malformed, Failed } { Sources.read(game_file()?, "game", texts(symbols))? }
+priv fn all_text(p: Project) -> str { std.text.from_utf8_lossy(program.write(p.program())) }
+priv fn function_text(f: program.Function) -> str { std.text.from_utf8_lossy(program.write(program.Program { functions: [f.clone()] })) }
+
+test "the key holds everything that a fact about the code depends on, and no name" {
+    let g = sources("$STARTS$LABEL")?.given([])
+    let key = g.key("a")
+    // What a user changes in symbols.txt and xbsymdb.tsv
+    let same = sources("${STARTS.replace("start\tsdk", "main\tmatched").replace("FUN_00011020\tauto\t", "Hide\tstring\ty")}${LABEL.replace("g_Hud", "g_HudScale")}0x00012008\tdata\t4\tg_New\tsdk\tx\n")?
+    assert same.given([]).key("a") == key
+    let named = texts("$STARTS$LABEL")
+    named.database.text.push("0x00012008\tD3D8\tg_Scale\tx\n")
+    assert Sources.read(game_file()?, "game", move named)?.given([]).key("a") == key
+    // What changes the facts
+    let others: Vec<str> = [key.clone(), g.key("b")]
+    let less = "0x00011010\tfunction\t2\tFUN_00011010\tauto\t\n"
+    others.push(sources(STARTS.replace(less, ""))?.given([]).key("a"))
+    others.push(sources(STARTS.replace(less, less.replace("function", "data").replace("FUN_00011010", "x").replace("auto\t", "sdk\tx")))?.given([]).key("b"))
+    others.push(sources("${STARTS}0x00011026\tfunction\t1\tFUN_00011026\tauto\t\n")?.given([]).key("a"))
+    for change in 0u64..5 {
+        let x = g.clone()
+        match change {
+            0 => x.file[0x520] = 0xc3,
+            1 => x.library.push("0x00011020\tnoreturn\t-\tx\n"),
+            2 => x.types.push("uint\t0x3\tuint 4\tx\n"),
+            3 => x.processors.push(("x86.sla", [1])),
+            _ => x.processors.push(("x86.sla", [2])),
+        }
+        others.push(x.key("a"))
+    }
+    let seen: Set<str> = Set.new()
+    for k in others { assert k.len() == 64 && seen.insert(k.clone()) }
+}
+
+/// The bytes of each part, as they are kept.
+priv fn parts(w: Work) -> Vec<(Part, Vec<u8>)> {
+    let f = facts_of(w)
+    [
+        (.Functions, f.functions.data.clone()), (.Data, f.data.data.clone()), (.Labels, f.labels.data.clone()), (.Undefined, f.undefined.data.clone()), (.Imports, f.imports.data.clone()), (.Flows, f.flows.data.clone())
+        (.Places, f.places.data.clone()), (.Strings, f.strings.data.clone()), (.Items, f.items.data.clone()), (.Instructions, f.instructions.data.clone()), (.Switches, f.switches.data.clone()), (.References, f.references.data.clone())
+    ]
+}
+
+test "the steps stand in an order in which each reads what one before it wrote, and each changes the parts that it names" {
+    let w = begin(sources(STARTS)?.given([]))?
+    let written: Vec<Part> = []
+    let wrong: Vec<str> = []
+    let before = parts(w)
+    for s in steps() {
+        for p in s.reads { if !written.contains(p) { wrong.push("${s.name} reads $p before a step writes it") } }
+        provide { std.tasks.PoolTasks } { assert run(s.job, mut w).is_ok() }
+        let after = parts(w)
+        for i in 0..after.len() {
+            let (part, changed) = (after[i].0, after[i].1 != before[i].1)
+            if changed && !s.writes.contains(part) { wrong.push("${s.name} changes $part and does not say so") }
+            // This game has something for each part that is there.
+            if !changed && s.writes.contains(part) { wrong.push("${s.name} says that it changes $part") }
+        }
+        written.append_copy(s.writes)
+        before = move after
+    }
+    assert wrong == []
+    assert w.problems.is_empty()
+}
+
+test "the steps find the same again when they know which thunks end in a call and a return" {
+    let (once, again) = (begin(sources(STARTS)?.given([]))?, begin(sources(STARTS)?.given([]))?)
+    provide { std.tasks.PoolTasks } {
+        for s in steps() { assert run(s.job, mut once).is_ok() }
+        assert run(.Bodies, mut again).is_ok()
+        assert again.program.flows.len() == 1
+        again.program.flows = [x for x in once.program.flows if once.code.owner(x.0) is .Some(_)]
+        assert again.program.flows.len() == 2
+        assert run(.References, mut again).is_ok() && run(.Outside, mut again).is_ok()
+    }
+    let (a, b) = (parts(once), parts(again))
+    assert [x.0 for x in a if x.1.is_empty()] == [Part.Labels, Part.Places]
+    for i in 0..a.len() { assert a[i].1 == b[i].1 }
+}
+
+test "the facts of a small game" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let p = sources(STARTS)?.project([], Cache.off("a test"))?
+        assert p.origin.is_new && p.origin.path == "" && p.origin.why == "a test"
+        assert p.code.functions.len() == 9 && p.code.switches.len() == 2 && p.code.whole.problems.is_empty()
+        assert p.code.owner(0x110D1) == .Some(0x110B0) && p.code.owner(0x110D2) is .None
+        assert [r.from for r in p.code.references_to(0x110D1)] == [0x110BC, 0x110EC] && p.code.references_to(0x110D2).is_empty()
+        assert [i.at for i in p.code.instructions.between(0x11000, 0x1101F)] == [0x11000, 0x11005, 0x11010]
+        let .Some(thunk) = p.function(0x11010) else { fail Failed { why: "no function" } }
+        assert thunk.thunk == .Some(0x11020) && thunk.purge == .Some(4) && thunk.convention == .Some("__stdcall") && thunk.params.len() == 1
+        assert p.function(0x11011) is .None
+        let q = p.program()
+        assert q.is_sorted() && q.imports[0].function && q.places.any({ x => x == (0x110D1, "switchD_000110bc_caseD_fffffffe") })
+        for i in 0..q.functions.len() {
+            let f = q.functions[i]
+            let .Some(alone) = p.function(f.entry) else { fail Failed { why: hex(f.entry) } }
+            assert function_text(alone) == function_text(f)
+            // What a function leads to can be told from its part alone.
+            let part = p.part(f.entry)
+            let .Some(k) = part.function_at(f.entry) else { fail Failed { why: hex(f.entry) } }
+            assert part.behind(k) == q.behind(i) && part.imports.len() == q.imports.len()
+        }
+        let part = p.part(0x11040)
+        assert part.functions.len() == 2 && part.behind(0) == .Some(0x11080) && part.import_at(0x11080) == .Some(0) && p.part(0x11041).functions.is_empty()
+    }
+}
+
+/// The columns are those of ref/m0/references.tsv without the last one.
+priv const REFERENCES: str = """
+    00010118 00010178 0 DATA DEFAULT primary
+    00010120 00010380 0 DATA DEFAULT primary
+    00010394 00010480 0 DATA DEFAULT primary
+    000103cc 00010486 0 DATA DEFAULT primary
+    00011000 00011010 0 UNCONDITIONAL_CALL DEFAULT primary
+    00011010 00011020 0 UNCONDITIONAL_JUMP DEFAULT primary
+    00011030 00011080 0 READ DEFAULT primary
+    00011030 EXTERNAL:00000001 -1 COMPUTED_CALL ANALYSIS primary
+    00011036 00011000 0 UNCONDITIONAL_CALL DEFAULT primary
+    00011040 00011050 0 UNCONDITIONAL_CALL DEFAULT primary
+    00011050 00011080 0 INDIRECTION DEFAULT primary
+    00011050 EXTERNAL:00000001 -1 COMPUTED_JUMP ANALYSIS primary
+    00011060 00011080 1 DATA ANALYSIS primary
+    00011065 EXTERNAL:00000002 0 COMPUTED_CALL ANALYSIS primary
+    00011068 00012000 1 READ DEFAULT primary
+    0001106d 00012010 1 DATA ANALYSIS primary
+    00011080 EXTERNAL:00000001 0 DATA IMPORTED primary
+    00011084 EXTERNAL:00000002 0 DATA IMPORTED primary
+    00011088 EXTERNAL:00000003 0 DATA IMPORTED primary
+    000110a3 Stack[-0x4] 0 DATA ANALYSIS primary
+    000110a9 00011140 1 DATA ANALYSIS primary
+    000110ae 00011140 0 COMPUTED_JUMP ANALYSIS primary
+    000110b0 Stack[0x4] 1 READ ANALYSIS primary
+    000110ba 000110df 0 CONDITIONAL_JUMP DEFAULT primary
+    000110bc 000110d8 -1 COMPUTED_JUMP ANALYSIS primary
+    000110bc 000110d1 -1 COMPUTED_JUMP ANALYSIS -
+    000110bc 000110ca -1 COMPUTED_JUMP ANALYSIS -
+    000110bc 000110c3 -1 COMPUTED_JUMP ANALYSIS -
+    000110bc 000110e8 0 DATA ANALYSIS primary
+    000110c3 002e21b8 0 READ DEFAULT primary
+    000110ca 002e21b4 0 READ DEFAULT primary
+    000110d1 002e21b0 0 READ DEFAULT primary
+    000110d8 002e21ac 0 READ DEFAULT primary
+    000110df 002e21a8 0 READ DEFAULT primary
+    000110e8 000110d8 0 DATA DEFAULT primary
+    000110ec 000110d1 0 DATA DEFAULT primary
+    000110f0 000110ca 0 DATA DEFAULT primary
+    000110f4 000110c3 0 DATA DEFAULT primary
+    00011100 00011088 0 READ DEFAULT primary
+    00011100 EXTERNAL:00000003 -1 COMPUTED_CALL ANALYSIS primary
+    00011110 0001111f 0 CONDITIONAL_JUMP DEFAULT primary
+    00011112 00011119 -1 COMPUTED_JUMP ANALYSIS primary
+    00011112 0001111b -1 COMPUTED_JUMP ANALYSIS -
+    00011112 0001111d -1 COMPUTED_JUMP ANALYSIS -
+    00011112 00011124 0 DATA ANALYSIS primary
+    0001111f 00011030 0 UNCONDITIONAL_CALL DEFAULT primary
+    00011124 00011119 0 DATA DEFAULT primary
+    00011128 0001111b 0 DATA DEFAULT primary
+    0001112c 0001111d 0 DATA DEFAULT primary
+    00011130 00011119 0 DATA DEFAULT primary
+    00012020 00011040 0 DATA DEFAULT primary
+    00012024 00011050 0 DATA DEFAULT primary
+    00012028 00011100 0 DATA DEFAULT primary
+    0001202c 00012030 0 DATA DEFAULT primary
+    """
+
+test "the references of a small game: from instructions, switches, values, plain numbers, the stack and data" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let p = sources(STARTS)?.project([], Cache.off("a test"))?
+        let rows = std.bytes.Bytes.new()
+        for r in p.code.references.all() { r.push_row(mut rows) }
+        assert rows.to_str()?.replace("\t-\n", "\n").replace("\t", " ").trim() == REFERENCES.trim()
+        // Nothing uses the number in MOV ESI,0x11080, in CMP EAX,0x12010 and in MOV EAX,0x11140 as an address there.
+        assert [r.from for r in p.code.references.all() if r.source is .Number] == [0x11060, 0x1106D, 0x110A9]
+        assert [r.from for r in p.code.references_to(0x11080)] == [0x11030, 0x11050, 0x11060]
+        // Only the call through ESI goes to the second import, and only code that is in no function calls the third one.
+        assert [x.function for x in p.code.imports.all()] == [true, true, true]
+    }
+}
+
+test "what is outside the functions of a small game: code with a switch, data, texts and names" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let p = sources("$STARTS$LABEL")?.project([], Cache.off(""))?
+        let code = [i for i in p.code.instructions.all() if i.owner is .None]
+        assert code.len() == 15 && code[0].at == 0x11100 && code[12].at == 0x1111F && code[13].at == 0x11140 && !(code.any { i => p.code.owner(i.at.to_u64()) is .Some(_) })
+        assert [t.at for t in p.code.switches.all()] == [0x110BC, 0x11112] && [hex(w.0) for w in p.code.flows.all()] == ["00011036", "00011040", "0001111F"]
+        assert ["${hex(t.at)} ${t.ty} ${t.size} ${std.text.from_utf8_lossy(t.text ?? [])}" for t in p.code.strings.all()] == ["00010480 string 6 .text", "00010486 string 6 .data", "00012030 string 12 Hello there"]
+        assert ["${hex(i.at)} ${i.size}" for i in p.items() if i.at >= 0x12000] == ["00012000 4", "00012018 1", "00012020 4", "00012024 4", "00012028 4", "0001202C 4", "00012030 12"]
+        let q = p.program()
+        assert !(q.undefined.any { s => s.first <= 0x11100 && s.last >= 0x11100 })
+        // Something refers to 0x12010, and nothing stands there. Nobody but symbols.txt knows 0x12018.
+        assert ["${hex(d.at)} ${d.size} ${d.name} ${names.type_text(d.ty)}" for d in q.data if d.at >= 0x12000 && d.at < 0x12020] == ["00012000 4 g_Hud undefined4", "00012010 1 DAT_00012010 undefined", "00012018 1 g_Spare undefined1"]
+        assert q.places.any { x => x == (0x11119, "switchD_00011112_caseD_0") }
+        let .Some(own) = p.function(0x110A0) else { fail Failed { why: "no function" } }
+        assert ["${x.name} ${names.type_text(x.ty)}" for x in own.locals] == ["local_4 undefined4"]
+    }
+}
+
+test "each place of a small game has a name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let q = sources("$STARTS$LABEL")?.project([], Cache.off(""))?.program()
+        // Data, also a byte that only a reference or symbols.txt knows.
+        assert std.text.join(["${hex(d.at)} ${d.name}" for d in q.data if d.at >= 0x11000], ", ") ==
+            "000110E8 switchdataD_000110e8, 000110EC PTR_caseD_fffffffe_000110ec, 000110F0 PTR_caseD_ffffffff_000110f0, 000110F4 PTR_caseD_0_000110f4, 00011124 switchdataD_00011124, 00011128 PTR_caseD_1_00011128, 0001112C PTR_caseD_2_0001112c, 00011130 PTR_caseD_0_00011130, 00012000 g_Hud, 00012010 DAT_00012010, 00012018 g_Spare, 00012020 PTR_FUN_00012020, 00012024 PTR_FUN_00012024, 00012028 PTR_LAB_00012028, 0001202C PTR_s_Hello_there_0001202c, 00012030 s_Hello_there_00012030"
+        // Code that is in no function, and places without memory.
+        assert std.text.join(["${hex(x.at)} ${x.name}${if x.constant { " constant" } else { "" }}" for x in q.labels], ", ") ==
+            "00011100 LAB_00011100 constant, 00011140 LAB_00011140 constant, 002E21A8 DAT_002e21a8, 002E21AC DAT_002e21ac, 002E21B0 DAT_002e21b0, 002E21B4 DAT_002e21b4, 002E21B8 DAT_002e21b8"
+        // For a goto.
+        assert std.text.join(["${hex(x.0)} ${x.1}" for x in q.places], ", ") ==
+            "000110BC switchD_000110bc_switchD, 000110C3 switchD_000110bc_caseD_0, 000110CA switchD_000110bc_caseD_ffffffff, 000110D1 switchD_000110bc_caseD_fffffffe, 000110D8 switchD_000110bc_caseD_fffffffd, 000110DF switchD_000110bc_default, 00011100 LAB_00011100, 00011112 switchD_00011112_switchD, 00011119 switchD_00011112_caseD_0, 0001111B switchD_00011112_caseD_1, 0001111D switchD_00011112_caseD_2, 0001111F switchD_00011112_default, 00011140 LAB_00011140"
+        assert std.text.join(["${t.key().0}" for t in q.types], " ") ==
+            "XBE_FILE_HEADER XBE_CERTIFICATE_HEADER XBE_SECTION_HEADER char undefined undefined4 undefined1 wchar_t"
+    }
+}
+
+/// Bytes at which nothing stands. 0x1108C to 0x1109F are zeros in .text, which nothing changes, 0x11065 compares with 0x12010, and .data can be written.
+priv const BYTES: str = "0x0001108C\tdata\t0\tg_First\tsdk\tx\n0x00011094\tdata\t0\tg_Odd\tsdk\tx\n0x00011096\tdata\t0\tDAT_00011096\tauto\t\n0x0001109F\tdata\t0\tg_Last\tsdk\tx\n0x00012010\tdata\t0\tg_Limit\tsdk\tx\n0x00012018\tdata\t0\tg_Spare\tsdk\tx\n"
+priv fn bytes_of(q: program.Program) -> Vec<str> {
+    ["${hex(d.at)} ${d.name} ${names.type_text(d.ty)}${if d.constant { " constant" } else { "" }}${match d.named_by { .Symbol => "", .Reference => " used", .Nobody => " unused" }}" for d in q.data if d.at >= 0x1108C && d.at < 0x110A0 || d.at >= 0x12010 && d.at < 0x12020]
+}
+
+test "a byte that only symbols.txt names is no undefined one, and has a name for the engine too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let p = sources("$STARTS$BYTES")?.project([], Cache.off(""))?
+        assert p.bytes == [0x1108C, 0x11094, 0x11096, 0x1109F, 0x12010, 0x12018] && p.code.undefined.between(0x1108C, 0x1109F) == [program.Span { first: 0x1108C, last: 0x1109F }]
+        let q = p.program()
+        assert ["${hex(s.first)}-${hex(s.last)}" for s in q.undefined if s.first >= 0x1108C && s.last < 0x110A0] == ["0001108D-00011093", "00011095-00011095", "00011097-0001109E"]
+        assert bytes_of(q) == ["0001108C g_First undefined1 constant", "00011094 g_Odd undefined1 constant", "00011096 UNK_00011096 undefined1 constant unused", "0001109F g_Last undefined1 constant", "00012010 g_Limit undefined1", "00012018 g_Spare undefined1"]
+        assert !(q.labels.any { l => p.bytes.contains(l.at) })
+        // FSTP of 10 bytes to 0x11094 and to 0x11096. RET. An access of so many bytes makes no data.
+        let d = game_file()?
+        for (i, b) in [(0u64, 0xdbu8), (1, 0x3d), (2, 0x94), (3, 0x10), (4, 1), (5, 0), (6, 0xdb), (7, 0x3d), (8, 0x96), (9, 0x10), (10, 1), (11, 0), (12, 0xc3)] { d[0x560 + i] = b }
+        let written = Sources.read(d, "game", texts("$STARTS$BYTES"))?.project([], Cache.off(""))?
+        assert bytes_of(written.program())[1..3].to_vec() == ["00011094 g_Odd undefined1", "00011096 DAT_00011096 undefined1 used"]
+        // The start of a piece of data is no byte of its own, and neither is its middle, a place in code or one without memory.
+        assert sources("${STARTS}0x00012020\tdata\t0\ta\tsdk\tx\n0x00012031\tdata\t0\tb\tsdk\tx\n0x00011101\tdata\t0\tc\tsdk\tx\n0x00020000\tdata\t0\td\tsdk\tx\n")?.project([], Cache.off(""))?.bytes == []
+    }
+}
+
+test "the engine can use all facts of a small game" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let s = sources("$STARTS$LABEL")?
+        let p = s.project([], Cache.off(""))?
+        let image = [program.engine.Section { at: x.start, size: x.size, bytes: x.data.clone() } for x in xbe.listing.image(s.image).sections]
+        let e = program.engine.Engine.with_all(processor([], Cache.off(""))?, image, p.program())?
+        let o = program.engine.OnDemand.new(processor([], Cache.off(""))?, image, p)?
+        for f in p.code.functions.all() { let r = try e.c(f.entry); if move r is .Ok(c) { assert o.c(p, f.entry)? == c } else { assert false } }
+        assert e.c(0x11060)?.contains("g_Hud")
+    }
+}
+
+/// The jumps in functions of the small game that are a call and a return, with these words at 0x12020 and other code in some places.
+priv fn returning(words: str, code: Vec<(u64, str)>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed, Failed } {
+    let d = game_file()?
+    let changes = code.clone()
+    changes.push((0x720, words.clone()))
+    for x in changes { let bytes = std.enc.hex_decode_vec(x.1)?; for i in 0..bytes.len() { d[x.0 + i] = bytes[i] } }
+    let p = Sources.read(d, "game", texts(STARTS))?.project([], Cache.off("a test"))?
+    [hex(w.0) for w in p.code.flows.all() if p.code.owner(w.0) is .Some(_)]
+}
+priv const NO_POINTER: str = "0000000000000000"
+
+test "the jump of a thunk is a call and a return when Ghidra came there before it knew the function" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // 0x11036 jumps from one function to another, which is always one. 0x11040 stands in a row of pointers.
+        assert returning("4010010050100100", [])? == ["00011036", "00011040"]
+        assert returning(NO_POINTER, [])? == ["00011036"]
+        // One pointer between numbers is a part of something else.
+        assert returning("40100100ffffffff", [])? == ["00011036"]
+        // PUSH 0x11040. POP EAX. RET
+        assert returning(NO_POINTER, [(0x560, "684010010058c3")])? == ["00011036", "00011040"]
+        // MOV [ESI + 0x11040],EDX. RET
+        assert returning(NO_POINTER, [(0x560, "899640100100c3")])? == ["00011036"]
+        // CMP EAX,0x11040. RET
+        assert returning(NO_POINTER, [(0x560, "3d40100100c3")])? == ["00011036"]
+        // 0x11060 only jumps to 0x11040. That counts when something leads to 0x11060.
+        assert returning(NO_POINTER, [(0x560, "ebde")])? == ["00011036"]
+        assert returning("6010010050100100", [(0x560, "ebde")])? == ["00011036", "00011040", "00011060"]
+        // A call makes 0x11010 a function at once, but only from code to which something leads. That is so for 0x11000, and not if 0x11030 returns.
+        assert returning("1010010020100100", [])? == ["00011036"]
+        assert returning("1010010020100100", [(0x536, "c3")])? == ["00011010"]
+        // A jump of 0x11000 to itself does not count.
+        assert returning("1010010020100100", [(0x536, "c3"), (0x505, "ebf9")])? == ["00011010"]
+    }
+}
+
+test "a new name shows at once and costs no analysis, and the kept facts are the new ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let c = Cache { folder: "/cache", build: "a" }
+        let first = sources("$STARTS$LABEL")?.project([], c)?
+        assert first.origin.is_new && first.origin.path == c.path(first.origin.key) && std.sys.Fs.exists(first.origin.path)?
+        let symbols = "${STARTS.replace("FUN_00011020\tauto\t", "Hide\tstring\ty")}${LABEL.replace("g_Hud", "g_Scale")}"
+        let renamed = sources(symbols)?
+        let second = renamed.project([], c)?
+        assert !second.origin.is_new && second.origin.key == first.origin.key
+        let .Some(f) = second.function(0x11020) else { fail Failed { why: "no function" } }
+        assert f.name == "Hide" && f.purge == .Some(4)
+        assert all_text(second) == all_text(renamed.project([], Cache.off(""))?) && all_text(second) != all_text(first)
+        // Another build makes its own, and does not see those.
+        let other = Cache { folder: "/cache", build: "b" }
+        assert renamed.kept([], other) is .None && renamed.project([], other)?.origin.is_new && renamed.kept([], c) is .Some(_)
+        assert c.size().0 == 2
+    }
+}
+
+test "the facts of a file are what it says, kept or new" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let own = sources("$STARTS$LABEL")?.project([], Cache.off(""))?
+        let records = program.write(own.program()).into_vec()
+        let c = Cache { folder: "/cache", build: "a" }
+        for is_new in [true, false] {
+            let p = read_records("p", records.clone(), c)?
+            assert p.origin.is_new == is_new && all_text(p) == all_text(own) && p.code.holder(0x11022) == .Some(0x11020) && p.code.holder(0x11023) is .None
+            let .Some(f) = p.function(0x11020) else { fail Failed { why: "no function" } }
+            assert function_text(f) == function_text(own.program().functions[2])
+        }
+        let bad = records.clone()
+        bad.truncate(bad.len() - 1)
+        assert (try read_records("p", move bad, c)) is .Err(_)
+    }
+}
+
+test "the engine is told the same, whether it gets all facts or asks for them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let own = sources("$STARTS$BYTES")?.project([], Cache.off(""))?
+        for p in [own.clone(), read_records("p", program.write(own.program()).into_vec(), Cache.off(""))?] {
+            let q = p.shared()?
+            let read = program.engine.Read.new()
+            // Some bytes at a time, and every place twice.
+            for at in 0xFFF0u64..0x12040 {
+                let _ = p.take(at, at + 5, mut read, mut q)?
+                if program.engine.Records.place(p, at)? is .Some(name) { q.places.push((at, name.clone())) }
+            }
+            let _ = p.take(0x2e2100, 0x2e2200, mut read, mut q)?
+            q.spaces = p.program().spaces.clone()
+            // All types are there, also those that nothing refers to.
+            q.types = p.program().types.clone()
+            q.sort()
+            // The engine needs no texts, and gets undefined bytes one by one.
+            q.strings = own.code.strings.all()
+            let spans: Vec<program.Span> = []
+            for x in q.undefined { let n = spans.len(); if n > 0 && spans[n - 1].last + 1 == x.first && own.code.undefined.at(x.first) is .None { spans[n - 1].last = x.last } else { spans.push(x) } }
+            q.undefined = move spans
+            assert std.text.from_utf8_lossy(program.write(q)) == all_text(own)
+        }
+        // What covers an address tells where it ends.
+        let (read, q) = (program.engine.Read.new(), program.Program {})
+        assert own.take(0x11081, 0x11081, mut read, mut q)? == 0x11083 && q.imports.len() == 1 && own.take(0x11081, 0x11081, mut read, mut q)? == 0x11083 && q.imports.len() == 1
+    }
+}
+
+test "the processor from the cache is the one from the language files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = Cache { folder: "/cache", build: "a" }
+        let first = processor([], c)?
+        assert c.size().0 == 1 && image.same(first, processor([], c)?) && image.same(first, processor([], Cache.off(""))?)
+        assert (try processor([("x86.ldefs", [])], c)) is .Err(_) && c.size().0 == 1
+    }
+}

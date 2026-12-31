@@ -1,0 +1,22 @@
+--- a/pkg/share/store.blood
++++ b/pkg/share/store.blood
+@@ -9,7 +9,7 @@
+ // only in such bytes, like the text of a message, find theirs at once.
+ 
+ pub struct Store {
+-    // Pairs: the first half of a key, then where its record is. A reader that sees the first without the second has missed it.
++    // Pairs: the first half of a key, then where its record is. A reader that sees the first without the second waits for it.
+     slots: Vec<Atomic<u64>>
+     words: Vec<Atomic<u64>>
+     next: Atomic<u64>
+@@ -53,7 +53,9 @@
+         if tag == 0 { return 0 }
+         if tag == k.a {
+             let at = slots[i * 2 + 1].load(.Acquire)
+-            if at != 0 && st.word(at + 1) == k.b { return at + HEAD }
++            // Another thread is between its two writes in `publish`.
++            if at == 0 { continue }
++            if st.word(at + 1) == k.b { return at + HEAD }
+         }
+         i = (i + 1) & mask
+     }

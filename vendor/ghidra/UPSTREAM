@@ -1,0 +1,14 @@
+https://github.com/NationalSecurityAgency/ghidra
+version 12.2
+tag Ghidra_12.2_build
+
+Copied from the installed program by `dev vendor ghidra`, unchanged. x86.sla is compiled from x86.slaspec.
+Do not edit. pkg/builtin/files.blood holds the same bytes, and its tests compare the two.
+
+SHA-256:
+c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4  LICENSE
+ad4b2bb6e75e908251226180081b5afa01c7161d7710e08b603d0c340a08a23f  NOTICE
+22f5bddc82c8f007ececf605d61842e2b0f3a8489c42a1d240c3ec7414cd91ec  x86/data/languages/x86.ldefs
+ac545a8c854eeb7a3089641669c989b583441d014f577b3c04e9d413157c2bdf  x86/data/languages/x86.sla
+b83be4039dd2e89ceaca7e6200d3c2cbd4152f7bdee8555065a4b9de1ce76b91  x86/data/languages/x86.pspec
+5145482b1c9aa6a9c6ad4d5554f98a35fb11b82a13e226df96018a171ea94988  x86/data/languages/x86win.cspec

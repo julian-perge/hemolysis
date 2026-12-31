@@ -1,0 +1,361 @@
+namespace check
+
+priv const FUNCTIONS: str = """
+    00000010	alpha	Global	DEFAULT	00000010-00000017,	-	noreturn=false	inline=false	fixup=null	cc=unknown	sigsrc=DEFAULT	varargs=false	custom=false	purge=0	frame=4/4/4/0	void alpha(void)	
+    00000020	beta	Global	DEFAULT	00000020-00000027,00000040-00000043,	-	noreturn=false	inline=false	fixup=null	cc=unknown	sigsrc=DEFAULT	varargs=false	custom=false	purge=4	frame=4/4/4/0	void beta(int)	
+
+    """
+
+priv const REFERENCES: str = """
+    00000004	00000010	0	DATA	DEFAULT	primary	-
+    00000010	00000020	0	UNCONDITIONAL_CALL	DEFAULT	primary	-
+    00000020	00000010	0	READ	ANALYSIS	primary	-
+    00000042	00000010	1	READ	ANALYSIS	-	-
+
+    """
+
+priv const PROGRAM: str = """
+    core	-	<coretypes/>
+    space	0	const
+    space	0	stack
+    type	A|1	<type/>
+    own	00000010	<doc one/>
+    callee	00000010	<doc two/>
+    string	00000004	string	2	6869
+
+    """
+
+priv const HEADER_LINE: str = "table\tkey\tset\twhat\treference\tours\treason\tevidence\n"
+
+/// A reference of three tables and three texts, and an empty list.
+priv fn set_up() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/m0/c")?
+    std.sys.write_text("/m0/functions.tsv", FUNCTIONS)?
+    std.sys.write_text("/m0/references.tsv", REFERENCES)?
+    std.sys.write_text("/m0/program.txt", PROGRAM)?
+    std.sys.write_text("/m0/c/00000010.c", "\nvoid alpha(void)\n\n{\n  return;\n}\n\n")?
+    std.sys.write_text("/m0/c/00000020.c", "\nvoid beta(int a)\n\n{\n  g = a;\n}\n\n")?
+    std.sys.write_text("/list.tsv", HEADER_LINE)?
+}
+
+priv fn check_with(command: str) -> Outcome needs { std.sys.Fs } {
+    let args = command.split(" ")
+    for a in ["--differences", "/list.tsv"] { args.push(a.clone()) }
+    run(args, "/m0")
+}
+
+priv fn check_file(table: str, text: str, options: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/ours", text)?
+    check_with("table $table /ours$options")
+}
+
+priv fn answer(address: str, text: str) -> str { "=== $address ${text.len()}\n$text\n" }
+
+priv fn all_answers() -> str {
+    "${answer("00000020", "\nvoid beta(int a)\n\n{\n  g = a;\n}\n\n")}${answer("00000010", "\nvoid alpha(void)\n\n{\n  return;\n}\n\n")}"
+}
+
+test "a copy of each kind of table is equal, in any order of its rows" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        for t in [("functions", FUNCTIONS), ("references", REFERENCES), ("program", PROGRAM)] {
+            let same = check_file(t.0, t.1, "")?
+            assert same.code == 0
+            let lines = t.1.lines()
+            lines.reverse()
+            let turned = check_file(t.0, "${std.text.join(lines, "\n")}\n", "")?
+            assert turned.code == 0
+        }
+    }
+}
+
+test "a lost, an extra and a changed row are named with both values" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        let lost = check_file("references", REFERENCES.replace("00000010\t00000020\t0\tUNCONDITIONAL_CALL\tDEFAULT\tprimary\t-\n", ""), "")?
+        assert lost.code == 1
+        assert lost.text.contains("4 rows, 3 equal, 1 lost, 0 extra, 0 changed")
+        assert lost.text.contains("not listed: references/00000010|00000020|0 lost")
+        let extra = check_file("references", "${REFERENCES}00000050\t00000010\t0\tREAD\tANALYSIS\tprimary\t-\n", "")?
+        assert extra.code == 1
+        assert extra.text.contains("not listed: references/00000050|00000010|0 extra")
+        let changed = check_file("functions", FUNCTIONS.replace("purge=4", "purge=8"), "")?
+        assert changed.code == 1
+        assert changed.text.contains("not listed: functions/00000020 purge\n  reference: purge=4\n  ours:      purge=8\n")
+    }
+}
+
+test "every column of a table counts" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        let row = FUNCTIONS.lines()[1]
+        for i in 1..17 {
+            let cells = row.split("\t")
+            cells[i] = "${cells[i]}~"
+            let done = check_file("functions", FUNCTIONS.replace(row, std.text.join(cells, "\t")), "")?
+            assert done.code == 1
+            assert done.text.contains("not listed: functions/00000020 ${layout_of("functions")?.columns[i]}\n")
+        }
+    }
+}
+
+test "a broken file is no difference but an error with its line" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        let cases: Vec<(str, str)> = [
+            ("", "is empty"),
+            (REFERENCES[0..REFERENCES.len() - 9], "/ours:4: the file is cut"),
+            (REFERENCES[0..REFERENCES.len() - 1], "/ours:4: the file is cut"),
+            (REFERENCES.replace("\tREAD\tANALYSIS\tprimary", "\tREAD\tANALYSIS"), "/ours:3: 6 columns, but a row of references has 7"),
+            (REFERENCES.replace("\tANALYSIS\tprimary\t-", "\tANALYSIS\tprimary\t-\tmore"), "/ours:3: 8 columns, but a row of references has 7"),
+            ("$REFERENCES${REFERENCES.lines()[1]}\n", "/ours:5: the key 00000010|00000020|0 is already in line 2"),
+            ("$REFERENCES\n", "/ours:5: 1 columns"),
+        ]
+        for c in cases {
+            let done = check_file("references", c.0, "")?
+            assert done.code == 3
+            assert done.text.contains(c.1)
+        }
+        let kind = check_file("program", PROGRAM.replace("own\t", "owm\t"), "")?
+        assert kind.code == 3
+        assert kind.text.contains("/ours:5: program has no kind of record 'owm'")
+    }
+}
+
+test "a part of a table is compared alone" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        // The second range of beta holds 00000042.
+        let ours = REFERENCES.replace("00000042\t00000010\t1\tREAD", "00000042\t00000010\t1\tWRITE")
+        assert check_file("references", ours, " --rows outside")?.text.contains("rows outside functions: 1 rows, 1 equal")
+        assert check_file("references", ours, " --rows inside")?.text.contains("3 rows, 2 equal, 0 lost, 0 extra, 1 changed")
+        assert check_file("references", ours, " --where source=DEFAULT")?.code == 0
+        assert check_file("references", ours, " --where source=ANALYSIS")?.code == 1
+        assert check_file("references", ours, " --columns source,primary")?.code == 0
+        assert check_file("references", ours, " --columns source,type")?.code == 1
+        // A row whose value left the part still counts.
+        assert check_file("references", REFERENCES.replace("READ\tANALYSIS\tprimary", "READ\tDEFAULT\tprimary"), " --where source=ANALYSIS")?.code == 1
+        // So does one whose value came into it.
+        assert check_file("references", REFERENCES.replace("DATA\tDEFAULT", "DATA\tANALYSIS"), " --where source=ANALYSIS")?.code == 1
+        assert check_file("program", "own\t00000010\t<doc one/>\n", " --where kind=own")?.code == 0
+        assert check_file("program", "own\t00000010\t<doc/>\n", " --where kind=own")?.code == 1
+    }
+}
+
+test "a request that cannot be met is refused" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        for options in [" --where source=X", " --where sorce=DEFAULT", " --columns from", " --columns typ", " --rows here", " --rows", " --colums type"] {
+            assert check_file("references", REFERENCES, options)?.code == 2
+        }
+        assert check_file("reference", REFERENCES, "")?.code == 2
+        assert check_with("table references /nowhere").code == 2
+        assert check_with("tables").code == 2
+        assert check_with("c /m0/c --rows inside").code == 2
+    }
+}
+
+test "the C is equal as a folder and as one file, and every fault in it is found" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        assert check_with("c /m0/c").code == 0
+        let all = all_answers()
+        std.sys.write_text("/ours", all)?
+        assert check_with("c /ours").code == 0
+        let cases: Vec<(str, u8, str)> = [
+            (all.replace("g = a;", "g = b;"), 1, "not listed: c/00000020 text\n  reference: (from byte 21)   g = a;\\n}"),
+            (answer("00000010", "\nvoid alpha(void)\n\n{\n  return;\n}\n\n"), 1, "not listed: c/00000020 lost"),
+            ("$all${answer("00000010", "\nvoid alpha(void)\n\n{\n  return;\n}\n\n")}", 1, "not listed: c/00000010 doubled"),
+            ("$all${answer("00000030", "x")}", 1, "not listed: c/00000030 extra"),
+            ("=== 00000010 failed no luck\n${answer("00000020", "\nvoid beta(int a)\n\n{\n  g = a;\n}\n\n")}", 1, "ours:      failed no luck"),
+            (all[0..all.len() - 3].clone(), 3, "/ours:10: the file is cut"),
+            (all.replace("=== 00000010 34", "=== 00000010 31"), 3, "/ours:10: the C of 00000010 does not end after 31 bytes"),
+            (all.replace("=== 00000010", "=== 10"), 3, "/ours:10: an answer starts with"),
+            (all.replace("=== 00000010 34", "=== 00000010 34 more"), 3, "/ours:10: behind the address stands more than a plain length"),
+            (all.replace("=== 00000010 34", "=== 00000010 034"), 3, "/ours:10: behind the address stands more than a plain length"),
+            ("$all${answer("00000030", "x")}${answer("00000030", "y")}", 1, "not listed: c/00000030 extra\n  reference: nothing\n  ours:      2 answers: x|y\n"),
+        ]
+        for c in cases {
+            std.sys.write_text("/ours", c.0)?
+            let done = check_with("c /ours")
+            assert done.code == c.1
+            assert done.text.contains(c.2)
+        }
+        std.sys.Fs.make_dir_all("/part")?
+        std.sys.write_text("/part/00000010.c", "\nvoid alpha(void)\n\n{\n  return;\n}\n\n")?
+        assert check_with("c /part").text.contains("2 rows, 1 equal, 1 lost")
+        std.sys.write_text("/part/20.c", "x")?
+        assert check_with("c /part").code == 3
+        std.sys.Fs.make_dir_all("/odd")?
+        std.sys.write_text("/odd/00.c000010.c", "x")?
+        assert check_with("c /odd").code == 3
+    }
+}
+
+priv fn listed(rows: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/list.tsv", "$HEADER_LINE${std.text.join(rows, "\n")}\n")?
+}
+
+priv fn check_answers(more: Vec<(str, str)>) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/ours", "${all_answers()}${std.text.join([answer(m.0, m.1) for m in more], "")}")?
+    check_with("c /ours")
+}
+
+test "a listed function with several answers fails when any answer changes" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        listed(["c\t00000030\town\textra\t\tA\torder\tlog line 7"])?
+        assert check_answers([("00000030", "A")])?.code == 0
+        assert check_answers([("00000030", "A"), ("00000030", "B")])?.text.contains("listed, but differs in another way now: c/00000030 extra (line 2)")
+        listed(["c\t00000030\town\textra\t\t2 answers: A|B\torder\tlog line 7"])?
+        assert check_answers([("00000030", "B"), ("00000030", "A")])?.code == 0
+        assert check_answers([("00000030", "A"), ("00000030", "C")])?.code == 1
+        assert check_answers([("00000030", "A")])?.code == 1
+
+        // The second answer of a function that the reference has.
+        std.sys.write_text("/list.tsv", HEADER_LINE)?
+        std.sys.write_text("/ours", "${all_answers()}${answer("00000010", "A")}")?
+        assert check_with("c /ours --update").code == 1
+        let list = std.sys.Fs.read_text("/list.tsv")?
+        std.sys.write_text("/list.tsv", "${list[0..list.len() - 3]}\torder\tlog line 7\n")?
+        assert check_with("c /ours").code == 0
+        let other = check_answers([("00000010", "B")])?
+        assert other.code == 1
+        assert other.text.contains("listed, but differs in another way now: c/00000010 doubled (line 2)")
+        assert check_answers([("00000010", "A"), ("00000010", "A")])?.code == 1
+    }
+}
+
+test "a difference passes only with its reason and evidence" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        let ours = FUNCTIONS.replace("purge=4", "purge=8")
+        let row = "functions\t00000020\town\tpurge\tpurge=4\tpurge=8"
+        listed(["$row\torder\tlog line 7"])?
+        let done = check_file("functions", ours, "")?
+        assert done.code == 0
+        assert done.text.contains("1 differences, 1 listed")
+        let faults: Vec<(str, str)> = [
+            ("\t", "it has no reason"),
+            ("order\t", "it has no evidence"),
+            ("order\t ", "it has no evidence"),
+            ("ordr\tlog line 7", "'ordr' is no reason"),
+            ("follows:functions/00000010\tx", "which is not listed"),
+            ("follows:functions/00000020\tx", "no row there leads to a reason of its own"),
+        ]
+        for f in faults {
+            listed(["$row\t${f.0}"])?
+            let bad = check_file("functions", ours, "")?
+            assert bad.code == 1
+            assert bad.text.contains(f.1)
+            assert check_with("list").code == 1
+        }
+        listed(["$row\torder\tlog line 7", "references\t00000020|00000010|0\town\tlost\tREAD|ANALYSIS|primary|-\t\tfollows:functions/00000020\tthe purge"])?
+        assert check_file("references", REFERENCES.replace("00000020\t00000010\t0\tREAD\tANALYSIS\tprimary\t-\n", ""), "")?.code == 0
+        assert check_with("list").code == 0
+    }
+}
+
+test "a listed row that is equal now or differs in another way fails" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        listed(["functions\t00000020\town\tpurge\tpurge=4\tpurge=8\torder\tlog line 7"])?
+        let equal = check_file("functions", FUNCTIONS, "")?
+        assert equal.code == 1
+        assert equal.text.contains("listed, but equal now: functions/00000020 purge (line 2)")
+        let other = check_file("functions", FUNCTIONS.replace("purge=4", "purge=12"), "")?
+        assert other.code == 1
+        assert other.text.contains("listed, but differs in another way now: functions/00000020 purge (line 2)")
+        let gone = check_file("functions", "${FUNCTIONS.lines()[0]}\n", "")?
+        assert gone.code == 1
+        assert gone.text.contains("listed, but differs in another way now")
+        // Another set, another part and another column know nothing of it.
+        assert check_file("functions", FUNCTIONS, " --set ghidra")?.code == 0
+        assert check_file("functions", FUNCTIONS, " --where name=alpha")?.code == 0
+        assert check_file("functions", FUNCTIONS, " --columns name,body")?.code == 0
+        assert check_file("functions", FUNCTIONS, " --rows inside")?.code == 1
+        // With fewer columns the changed value still counts.
+        assert check_file("functions", FUNCTIONS.replace("purge=4", "purge=12"), " --columns purge")?.code == 1
+    }
+}
+
+test "a listed extra row that is gone fails only in the part that it belongs to" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        listed(["references\t00000020|00000050|0\town\textra\t\tREAD|ANALYSIS|primary|-\torder\tlog line 7"])?
+        assert check_file("references", REFERENCES, "")?.text.contains("listed, but equal now: references/00000020|00000050|0 extra")
+        assert check_file("references", REFERENCES, " --where source=ANALYSIS")?.code == 1
+        assert check_file("references", REFERENCES, " --where source=DEFAULT")?.code == 0
+        assert check_file("references", REFERENCES, " --rows inside")?.code == 1
+        assert check_file("references", REFERENCES, " --rows outside")?.code == 0
+        let ours = "${REFERENCES}00000020\t00000050\t0\tREAD\tANALYSIS\t-\t-\n"
+        assert check_file("references", ours, "")?.code == 1
+        assert check_file("references", ours, " --columns type,source")?.code == 0
+    }
+}
+
+test "an update writes sorted rows without a reason, and they fail until they have one" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        listed([
+            "functions\t00000010\town\tpurge\tpurge=0\tpurge=8\torder\tlog line 7",
+            "functions\t00000010\town\tname\talpha\tgamma\torder\tlog line 8",
+            "references\t00000004|00000010|0\town\tlost\tDATA|DEFAULT|primary|-\t\torder\tlog line 9",
+        ])?
+        let long = std.text.join(["x" for _ in 0..200], "")
+        let ours = FUNCTIONS.replace("alpha\tGlobal", "gamma\tGlobal").replace("void beta(int)", long)
+        assert check_file("functions", ours, " --update")?.code == 1
+        let text = std.sys.Fs.read_text("/list.tsv")?
+        let lines = text.lines()
+        assert lines.len() == 4
+        assert lines[1] == "functions\t00000010\town\tname\talpha\tgamma\torder\tlog line 8"
+        assert lines[2].starts_with("functions\t00000020\town\tprototype\tvoid beta(int)\tsha256:")
+        assert lines[2].ends_with(" 200 bytes\t\t")
+        assert lines[3].starts_with("references\t")
+        assert check_file("functions", ours, "")?.text.contains("listed, but it has no reason")
+        std.sys.write_text("/list.tsv", text.replace(" 200 bytes\t\t", " 200 bytes\torder\tlog line 10"))?
+        assert check_file("functions", ours, "")?.code == 0
+        assert check_file("functions", ours.replace(long, "${long[0..199]}y"), "")?.code == 1
+    }
+}
+
+test "a broken list stops every run" {
+    provide { std.sys.MemFs } {
+        set_up()?
+        let row = "functions\t00000020\town\tpurge\tpurge=4\tpurge=8\torder\tx"
+        let cases: Vec<(Vec<str>, str)> = [
+            ([row.clone(), row.clone()], "/list.tsv:3: functions/00000020 purge of set own is already in line 2"),
+            (["${row}\tmore"], "/list.tsv:2: 9 columns"),
+            ([row.replace("functions", "function")], "/list.tsv:2: there is no table function"),
+            ([row.replace("\tpurge\t", "\tpurges\t")], "/list.tsv:2: 'purges' is no kind of difference"),
+        ]
+        for c in cases {
+            listed(c.0)?
+            let done = check_with("list")
+            assert done.code == 3
+            assert done.text.contains(c.1)
+        }
+        std.sys.write_text("/list.tsv", "$HEADER_LINE$row")?
+        assert check_with("c /m0/c").code == 3
+        std.sys.write_text("/list.tsv", "")?
+        assert check_with("c /m0/c").text == "broken input: /list.tsv is empty\n"
+        std.sys.Fs.write("/list.tsv", [255, 10])?
+        assert check_with("list").text == "broken input: /list.tsv is not UTF-8\n"
+        std.sys.Fs.remove("/list.tsv")?
+        for command in ["list", "c /m0/c", "table references /m0/references.tsv"] {
+            let done = check_with(command)
+            assert done.code == 2
+            assert done.text.starts_with("wrong request: /list.tsv: ")
+        }
+    }
+}
+
+test "cells with a bar or a backslash survive in one cell" (seed: u64, mut t: std.Tape) {
+    let cells: Vec<str> = []
+    for _ in 0..1 + t.pick(4) {
+        let c: str = ""
+        for _ in 0..t.pick(6) { c.push(["|", "\\", "a", " "][t.pick(4)]) }
+        cells.push(c)
+    }
+    assert split_cells(join_cells(cells)) == cells
+}

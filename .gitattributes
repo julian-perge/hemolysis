@@ -1,0 +1,2 @@
+# Rows are sorted and stand alone, so a merge keeps those of both sides. A row that should be gone makes tools/bin/check fail.
+docs/differences.tsv merge=union

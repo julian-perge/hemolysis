@@ -1,0 +1,102 @@
+/// Ghidra's own C++, built from ghidra-src of the reference, to compare with:
+///   bin/decomp_dbg        the console of the decompiler, with OPACTION_DEBUG tracing (CPUI_DEBUG)
+///   bin/decomp_opt        the console, optimized and without tracing
+///   bin/decomp_test_dbg   the unit tests and datatests
+///   consoles/walk         proto/consoles/walk.cc, which lists the instructions of a sample of a console, on the objects of decomp_opt
+/// BFD is left out, so the console loads XML images and raw images only.
+namespace dev
+
+/// A script of the prototypes reads this list too.
+priv const COMMON: str = """
+    action address architecture bitfield block blockaction callgraph capability cast
+    comment compression condexe constseq context coreaction cover cpool crc32 database double dynamic
+    emulate emulateutil expression filemanage flow float fspec funcdata funcdata_block funcdata_op
+    funcdata_varnode globalcontext grammar graph heritage ifacedecomp ifaceterm inject_sleigh interface
+    jumptable libdecomp loadimage loadimage_xml marshal memstate merge modelrules multiprecision op
+    opbehavior opcodes options override paramid pcodecompile pcodeinject pcodeparse pcoderaw prefersplit
+    prettyprint printc printjava printlanguage rangeutil raw_arch ruleaction rulecompile semantics
+    signature slaformat sleigh sleigh_arch sleighbase slghpatexpress slghpattern slghsymbol space
+    stringmanage subflow testfunction transform translate type typeop unify unionresolve userop
+    variable varmap varnode xml xml_arch
+    """
+
+/// How many compilers run at the same time.
+priv const COMPILERS: u64 = 8
+
+/// The words for one source. Windows has no zlib, so there Ghidra's copy goes in, and some files need more.
+priv fn flags_for(source: str, flags: str) -> Vec<str> {
+    if source.ends_with(".c") { return "-x c -O2 -w -DNO_GZIP".split(" ") }
+    // The headers of Visual C++ need C++14.
+    let all: Vec<str> = [if std.os.target() is .Windows { "-std=c++14" } else { "-std=c++11" }, "-w"]
+    // Windows has no termios.h.
+    all.append_move([flag.clone() for flag in flags.split(" ") if !(std.os.target() is .Windows && flag == "-D__TERMINAL__")])
+    if std.os.target() is .Windows {
+        all.append_move(["-DLOCAL_ZLIB", "-DNOMINMAX"])
+        match kit.path.name(source) {
+            "address.cc" => all.push("-Wno-c++11-narrowing"),
+            "filemanage.cc" => all.push("-D_WINDOWS"),
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Compiles what is older than its source, and links all of it.
+priv fn build_cpp(set: settings.Settings, name: str, flags: str, sources: Vec<str>) needs { Machine } fails { kit.Problem } {
+    let reference = set.reference.value.clone()
+    let (folder, out) = ("$reference/build-cpp/$name", "$reference/bin/$name${ending()}")
+    for made in [folder.clone(), "$reference/bin"] { std.sys.Fs.make_dir_all(made) catch { e => fail broken(e) } }
+    let runs: Vec<std.sys.Command> = []
+    let link: Vec<str> = [set.clang.value.clone()]
+    for source in sources {
+        let file = kit.path.name(source)
+        let object = "$folder/${file[..file.rfind(".") ?? file.len()]}.o"
+        link.push(object.clone())
+        if kit.path.is_there(object) && modified(object)? > modified(source)? { continue }
+        let words: Vec<str> = [set.clang.value.clone()]
+        words.append_move(flags_for(source, flags))
+        words.append_move(["-c", source.clone(), "-o", object])
+        runs.push(kit.run.command(words, ""))
+    }
+    for done in std.sys.run_batch(runs, COMPILERS) catch { e => fail broken(e) } {
+        if !(done.status is .Code(0)) { fail kit.problem("a file of $name does not compile:\n${std.text.join([cut(line) for line in done.stderr.lines() if line.contains("error")], "\n")}") }
+    }
+    link_cpp(link, out)?
+}
+
+priv fn link_cpp(move words: Vec<str>, out: str) needs { Machine } fails { kit.Problem } {
+    if !(std.os.target() is .Windows) { words.push("-lz") }
+    words.append_move(["-o", out.clone()])
+    let done = kit.run.output(words)?
+    if !(done.status is .Code(0)) { fail kit.problem("$out does not link:\n${done.stderr}") }
+    kit.say(out)?
+}
+
+/// `dev reference cpp`
+priv fn make_cpp(set: settings.Settings) -> u8 needs { Machine } fails { kit.Problem } {
+    let folder = "${set.reference.value}/ghidra-src/Ghidra/Features/Decompiler/src/decompile"
+    let common = ["$folder/cpp/$name.cc" for name in COMMON.split_whitespace()]
+    if std.os.target() is .Windows { common.append_move(["$folder/zlib/$name" for name in kit.files.names("$folder/zlib")? if name.ends_with(".c")]) }
+    let (console, tests) = (common.clone(), common.clone())
+    console.push("$folder/cpp/consolemain.cc")
+    tests.push("$folder/cpp/test.cc")
+    tests.append_move(["$folder/unittests/$name" for name in kit.files.names("$folder/unittests")? if name.ends_with(".cc")])
+    build_cpp(set, "decomp_dbg", "-g -O1 -DCPUI_DEBUG -D__TERMINAL__", console)?
+    build_cpp(set, "decomp_opt", "-O2 -D__TERMINAL__", console)?
+    build_cpp(set, "decomp_test_dbg", "-g -O1 -D__TERMINAL__ -I$folder/cpp", tests)?
+    0
+}
+
+/// `dev reference walk`
+priv fn make_walk(set: settings.Settings) -> u8 needs { Machine } fails { kit.Problem } {
+    let reference = set.reference.value.clone()
+    let objects = "$reference/build-cpp/decomp_opt"
+    if !kit.path.is_folder(objects) { fail kit.problem("$objects is missing, run dev reference cpp first") }
+    let words: Vec<str> = [set.clang.value.clone()]
+    words.append_move("-std=c++14 -O2 -w".split(" "))
+    if std.os.target() is .Windows { words.append_move(["-DLOCAL_ZLIB", "-DNOMINMAX"]) }
+    words.append_move(["-I$reference/ghidra-src/Ghidra/Features/Decompiler/src/decompile/cpp", "${set.root}/proto/consoles/walk.cc"])
+    for name in kit.files.names(objects)? { if name.ends_with(".o") && name != "consolemain.o" { words.push("$objects/$name") } }
+    link_cpp(words, "$reference/consoles/walk${ending()}")?
+    0
+}

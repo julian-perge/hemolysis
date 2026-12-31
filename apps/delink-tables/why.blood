@@ -1,0 +1,333 @@
+namespace delink_tables.why
+
+priv const USAGE: str = """
+    why OURS THEIRS XBE EXPORTED LIST [--update]
+
+    Finds the reason of each row in set export of LIST again, a file like docs/differences.tsv. These rows are the differences between Ghidra's files for the
+    decomp and those that hemo export makes with nothing from Ghidra, which are in EXPORTED.
+
+    OURS has the tables of `fact_tables tables` and types.tsv, THEIRS is ref/m0 with Ghidra's log in ../c4/when.tsv. The delinker has to give the bytes of
+    EXPORTED from OURS. Then each row is made again from the few facts that it can depend on, with the listed rows about them put back to what Ghidra has. As many
+    of these as possible go away again. What is left makes the row Ghidra's, and the row follows from it. A row for which this does not work gets no reason.
+
+    Exit status 0 says that LIST has these reasons. With --update it gets them.
+    """
+
+priv const SET: str = "export"
+priv const FACTS: [str; 5] = ["references", "data", "instructions", "functions", "symbols"]
+priv const NUMBER: str = "a plain number"
+priv const NUMBERS_ANALYZER: str = "Scalar Operand References"
+priv const ROUNDS: u64 = 3
+priv const SHOWN: u64 = 8
+priv const SHARES: u64 = 64
+
+priv struct Unreadable { why: str }
+
+priv struct Fact { row: str, cells: Vec<str>, at: u64, to: Option<u64>, is_number: bool }
+
+priv struct Side { p: delink.Input, bodies: Vec<(program.Span, u64)>, to: Map<u64, Vec<u64>>, files: Map<str, str> }
+
+priv struct Case { ours: Side, theirs: Side, facts: Vec<Fact>, by_place: Map<u64, Vec<u64>> }
+
+@derive(Eq)
+priv struct Reason { reason: str, evidence: str }
+
+priv fn hex(text: str) -> u64 fails { Unreadable } { std.num.parse_u64_radix(text, 16) catch { std.Malformed { .. } | std.Overflow { .. } => fail Unreadable { why: "$text is no address" } } }
+priv fn upper(at: u64) -> str { std.text.fmt_hex_u64_upper(at, 8) }
+priv fn operand(r: analysis.Reference) -> str { if r.operand is .Some(n) { "$n" } else { "-1" } }
+priv fn reference_key(r: analysis.Reference) -> str { if r.to is .Memory(to) { "${std.text.fmt_hex_u64(r.from, 8)}|${std.text.fmt_hex_u64(to, 8)}|${operand(r)}" } else { "" } }
+
+priv fn relocation_lines(p: delink.Input) -> Vec<(str, str)> fails { delink.reloc.Clash } {
+    let .Some(i) = p.memory.sections.find_index({ s => s.name == ".text" }) else { return [] }
+    let s: view listing.Section = p.memory.sections[i]
+    let out: Vec<(str, str)> = []
+    for r in delink.reloc.relocations(p, program.Span { first: s.start, last: s.start + s.size - 1 })? {
+        let line = std.bytes.Bytes.new()
+        r.push_row(mut line)
+        out.push((upper(r.at), std.text.from_utf8_lossy(line)))
+    }
+    out
+}
+priv fn symbol_lines(p: delink.Input) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in delink.symbol.symbols(p) {
+        let line = std.bytes.Bytes.new()
+        s.push_row(mut line)
+        out.push((upper(s.at), std.text.from_utf8_lossy(line)))
+    }
+    out
+}
+priv fn holds(f: delink.Function, at: u64) -> bool { f.body.any { s => s.first <= at && at <= s.last } }
+priv fn uses_text(p: delink.Input, function: u64, text: u64) -> bool {
+    let .Some(i) = p.function_at(function) else { return false }
+    !(p.functions.any { f => holds(f, text) }) && p.references.any({ r => r.to == .Memory(text) && !r.kind.is_flow() && holds(p.functions[i], r.from) })
+}
+
+priv fn Side.of(move p: delink.Input, exported: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let s = Side { p: move p, bodies: [], to: Map.new(), files: Map.new() }
+    for i in 0..s.p.functions.len() { for b in s.p.functions[i].body { s.bodies.push((b, i)) } }
+    s.bodies.sort_by { a, b => a.0.first.cmp(b.0.first) }
+    for i in 0..s.p.references.len() { if s.p.references[i].to is .Memory(to) { s.to.push_entry(to, i) } }
+    for (table, file, cells) in [("relocs", "target/relocs.tsv", 1u64), ("delink-symbols", "target/symbols.tsv", 1), ("string-refs", "strings.tsv", 2)] {
+        let text = std.sys.Fs.read_text("$exported/$file") catch { std.Malformed { .. } => fail Unreadable { why: "$exported/$file is not UTF-8" }, _ => ? }
+        for line in text.lines() { s.files.insert("$table/${std.text.join(line.split("\t").slice(0, cells), "|")}", "$line\n") }
+    }
+    s
+}
+
+priv fn Side.has(s: Side, table: str, lines: Vec<(str, str)>) -> bool {
+    let count: u64 = 0
+    s.files.for_each { key, _ => if key.starts_with("$table/") { count += 1 } }
+    for x in lines { if (s.files.lookup("$table/${x.0}") ?? "") != x.1 { return false } }
+    count == lines.len()
+}
+
+priv fn Side.holder(s: Side, at: u64) -> Option<u64> {
+    let i = program.position(s.bodies.len(), at + 1) { k => s.bodies[k].0.first }
+    if i > 0 && at <= s.bodies[i - 1].0.last { .Some(s.bodies[i - 1].1) } else { .None }
+}
+
+priv fn Side.first_and_end_of_unit(s: Side, at: u64) -> (u64, u64) {
+    let i = program.position(s.p.instructions.len(), at + 1) { k => s.p.instructions[k].at }
+    if i > 0 { let x = s.p.instructions[i - 1]; if at < x.at + x.length.to_u64() { return (x.at, x.at + x.length.to_u64()) } }
+    if s.p.data_at(at) is .Some(k) { return (s.p.data[k].at, s.p.data[k].at + s.p.data[k].size.to_u64()) }
+    (at, at + 1)
+}
+
+priv fn Side.references_between(s: Side, first: u64, end: u64) -> (u64, u64) {
+    let n = s.p.references.len()
+    (program.position(n, first) { k => s.p.references[k].from }, program.position(n, end) { k => s.p.references[k].from })
+}
+
+priv fn Side.facts_about(s: Side, places: Vec<u64>) -> delink.Input {
+    let out = delink.Input { memory: listing.Image {} }
+    let (functions, instructions, data, references): (Set<u64>, Set<u64>, Set<u64>, Set<u64>) = (Set.new(), Set.new(), Set.new(), Set.new())
+    for at in places {
+        for i in [s.p.function_at(at), s.holder(at)] { if i is .Some(k) && functions.insert(k) { out.functions.push(s.p.functions[k].clone()) } }
+        let (first, end) = s.first_and_end_of_unit(at)
+        let i =program.position(s.p.instructions.len(), first) { k => s.p.instructions[k].at }
+        if i < s.p.instructions.len() && s.p.instructions[i].at == first && instructions.insert(i) { out.instructions.push(s.p.instructions[i]) }
+        if s.p.data_at(first) is .Some(k) && data.insert(k) { out.data.push(s.p.data[k].clone()) }
+        let (a, b) = s.references_between(first, end)
+        for k in a..b { let _ = references.insert(k) }
+        if s.to.get_view(at) is .Some(all) { for k in all { let _ = references.insert(k) } }
+        let (a, b) = s.p.labels_at(at)
+        for k in a..b { out.labels.push(s.p.labels[k].clone()) }
+    }
+    let all = references.items()
+    all.sort()
+    out.references = [s.p.references[k] for k in all]
+    out.sort()
+    out
+}
+
+priv fn Case.side(c: Case, is_ours: bool) -> view Side from { c } { if is_ours { c.ours } else { c.theirs } }
+
+priv fn Case.nearest_places_first(c: Case, starts: Vec<u64>) -> Vec<u64> {
+    let (out, seen): (Vec<u64>, Set<u64>) = (starts.clone(), Set.new())
+    for at in starts { let _ = seen.insert(at) }
+    for at in starts { for is_ours in [true, false] {
+        let s: view Side = c.side(is_ours)
+        if s.holder(at) is .Some(k) && seen.insert(s.p.functions[k].entry) { out.push(s.p.functions[k].entry) }
+    } }
+    let done: u64 = 0
+    for _ in 0..ROUNDS {
+        let end = out.len()
+        for i in done..end { for is_ours in [true, false] {
+            let s: view Side = c.side(is_ours)
+            let (first, behind) = s.first_and_end_of_unit(out[i])
+            if seen.insert(first) { out.push(first) }
+            let (a, b) = s.references_between(first, behind)
+            for k in a..b {
+                let r = s.p.references[k]
+                let .Memory(to) = r.to else { continue }
+                for at in [to, to.wrapping_sub((r.offset ?? 0).to_u64())] { if seen.insert(at) { out.push(at) } }
+            }
+        } }
+        done = end
+    }
+    out
+}
+
+priv fn put_back(mut p: delink.Input, f: Fact, theirs: Side) {
+    let at = f.at
+    match f.row[..f.row.find("/") ?? 0].clone() {
+        "functions" => { p.functions.retain { x => x.entry != at }; if theirs.p.function_at(at) is .Some(k) { p.functions.push(theirs.p.functions[k].clone()) } }
+        "instructions" => {
+            p.instructions.retain { x => x.at != at }
+            let i = program.position(theirs.p.instructions.len(), at) { k => theirs.p.instructions[k].at }
+            if i < theirs.p.instructions.len() && theirs.p.instructions[i].at == at { p.instructions.push(theirs.p.instructions[i]) }
+        }
+        "data" => { p.data.retain { x => x.at != at }; if theirs.p.data_at(at) is .Some(k) && theirs.p.data[k].at == at { p.data.push(theirs.p.data[k].clone()) } }
+        "symbols" => {
+            let within = if f.cells[2] == "Global" { "" } else { f.cells[2].clone() }
+            p.labels.retain { x => x.at != at || x.name != f.cells[1] || x.within != within }
+            let (a, b) = theirs.p.labels_at(at)
+            for k in a..b { if theirs.p.labels[k].name == f.cells[1] && theirs.p.labels[k].within == within { p.labels.push(theirs.p.labels[k].clone()) } }
+        }
+        _ => {
+            let key = std.text.join(f.cells, "|")
+            p.references.retain { r => r.from != at || reference_key(r) != key }
+            let (a, b) = theirs.p.references_from(at)
+            for k in a..b { if reference_key(theirs.p.references[k]) == key { p.references.push(theirs.p.references[k]) } }
+        }
+    }
+}
+
+priv fn Case.line(c: Case, table: str, cells: Vec<str>, mut memory: listing.Image, mut p: delink.Input) -> str fails { Unreadable } {
+    if table == "string-refs" {
+        let key = "$table/${std.text.join(cells, "|")}"
+        return if uses_text(p, hex(cells[0])?, hex(cells[1])?) { c.theirs.files.lookup(key) ?? c.ours.files.lookup(key) ?? "" } else { "" }
+    }
+    std.mem.swap(mut memory, mut p.memory)
+    let made: Result<Vec<(str, str)>, delink.reloc.Clash> = if table == "relocs" { try relocation_lines(p) } else { .Ok(symbol_lines(p)) }
+    std.mem.swap(mut memory, mut p.memory)
+    let .Ok(lines) = made else { return "two relocations" }
+    for x in lines { if x.0 == cells[0] { return x.1.clone() } }
+    ""
+}
+
+priv fn Case.reason(c: Case, table: str, key: str, mut memory: listing.Image) -> Option<Reason> fails { Unreadable } {
+    let cells = check.split_cells(key)
+    let places = c.nearest_places_first([hex(cell)? for cell in cells])
+    let (ours, theirs) = (c.ours.facts_about(places), c.theirs.facts_about(places))
+    let wanted = c.theirs.files.lookup("$table/$key") ?? ""
+    let before = c.line(table, cells, mut memory, mut ours)?
+    if before == wanted || before != (c.ours.files.lookup("$table/$key") ?? "") || c.line(table, cells, mut memory, mut theirs)? != wanted { return .None }
+    let kept: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for at in places { if c.by_place.get_view(at) is .Some(all) { for k in all { if seen.insert(k) { kept.push(k) } } } }
+    if !c.is_wanted(table, cells, mut memory, ours, kept, wanted)? { return .None }
+    let size = kept.len()
+    while size > 0 {
+        let end = kept.len()
+        while end > 0 {
+            let from = end - std.num.min(size, end)
+            let less = kept.slice(0, from)
+            less.append_move(kept.slice(end, kept.len()))
+            if c.is_wanted(table, cells, mut memory, ours, less, wanted)? { kept = less }
+            end = from
+        }
+        size = size / 2
+    }
+    c.words(kept)
+}
+priv fn Case.is_wanted(c: Case, table: str, cells: Vec<str>, mut memory: listing.Image, ours: delink.Input, back: Vec<u64>, wanted: str) -> bool fails { Unreadable } {
+    let p = ours.clone()
+    for k in back { put_back(mut p, c.facts[k], c.theirs) }
+    p.sort()
+    c.line(table, cells, mut memory, mut p)? == wanted
+}
+
+priv fn Case.words(c: Case, back: Vec<u64>) -> Option<Reason> {
+    if back.is_empty() { return .None }
+    let rows = ["${c.facts[k].row}${if c.facts[k].is_number { " ($NUMBER)" } else { "" }}" for k in back]
+    let more = if rows.len() > SHOWN { " and ${rows.len() - SHOWN} more" } else { "" }
+    let evidence = "with Ghidra's ${std.text.join(rows.slice(0, std.num.min(rows.len(), SHOWN)), ", ")}$more the row is Ghidra's"
+    for k in back { if !c.facts[k].is_number { return .Some(Reason { reason: "follows:${c.facts[k].row}", evidence }) } }
+    .Some(Reason { reason: "order", evidence: "ref/c4/when.tsv: $evidence. $NUMBERS_ANALYZER made it, which Ghidra ran only on code of its second process. hemo export leaves all plain numbers out" })
+}
+
+priv fn read_side(folder: str, exported: str, game: Vec<u8>, less: Set<str>) -> Side needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let image = xbe.Image.parse(game.clone()) catch { xbe.Error { field, why } => fail Unreadable { why: "$field: $why" } }
+    let p = delink.tables.read(folder, xbe.listing.image(image)) catch { delink.tables.Bad { file, line } => fail Unreadable { why: "$folder/$file:$line is malformed" }, _ => ? }
+    p.references.retain { r => !less.contains(reference_key(r)) }
+    Side.of(move p, exported)?
+}
+
+priv fn cells_in(path: str, count: u64) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Unreadable { why: "$path is not UTF-8" }, _ => ? }
+    let out: Vec<Vec<str>> = []
+    for line in text.lines() {
+        let c = line.split("\t")
+        if c.len() < count { fail Unreadable { why: "$path has a row with ${c.len()} cells: $line" } }
+        out.push(move c)
+    }
+    out
+}
+
+priv struct Paths { ours: str, theirs: str, game: str, exported: str }
+
+priv fn read_case(from: Paths, rows: Vec<check.Listed>) -> Case needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let (ours, theirs, exported) = (from.ours.clone(), from.theirs.clone(), from.exported.clone())
+    let bytes = std.sys.Fs.read(from.game)?
+    let (numbers, made): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for c in cells_in("$ours/numbers.tsv", 3)? { let _ = numbers.insert(std.text.join(c.slice(0, 3), "|")) }
+    for c in cells_in("$theirs/../c4/when.tsv", 5)? { if c[4] == NUMBERS_ANALYZER { let _ = made.insert(std.text.join(c.slice(0, 3), "|")) } }
+    let c = Case { ours: read_side(ours, exported, bytes, numbers)?, theirs: read_side(theirs, "$theirs/build", bytes, Set.new())?, facts: [], by_place: Map.new() }
+    let seen: Set<str> = Set.new()
+    for d in rows {
+        if d.set != "own" || !FACTS.any({ t => t == d.table }) || !seen.insert("${d.table}/${d.key}") { continue }
+        let cells = check.split_cells(d.key)
+        if cells[0].len() != 8 || d.table == "references" && cells[1].len() != 8 { continue }
+        c.facts.push(Fact { row: "${d.table}/${d.key}", at: hex(cells[0])?, to: if d.table == "references" { .Some(hex(cells[1])?) } else { .None }, cells, is_number: false })
+    }
+    for r in c.theirs.p.references {
+        let key = reference_key(r)
+        let .Memory(to) = r.to else { continue }
+        if numbers.contains(key) && made.contains(key) { c.facts.push(Fact { row: "references/$key", cells: key.split("|"), at: r.from, to: .Some(to), is_number: true }) }
+    }
+    for k in 0..c.facts.len() {
+        c.by_place.push_entry(c.facts[k].at, k)
+        if c.facts[k].to is .Some(to) && to != c.facts[k].at { c.by_place.push_entry(to, k) }
+    }
+    c
+}
+
+priv fn Case.reasons(c: Case, rows: Vec<check.Listed>) -> Vec<Option<Reason>> needs { std.tasks.Tasks } fails { Unreadable } {
+    let found = std.tasks.par_map([k for k in 0..SHARES], { share =>
+        let memory = c.ours.p.memory.clone()
+        let out: Vec<Result<Option<Reason>, Unreadable>> = []
+        for i in 0..rows.len() { if i % SHARES == share { out.push(try c.reason(rows[i].table, rows[i].key, mut memory)) } }
+        out
+    })
+    let out: Vec<Option<Reason>> = []
+    for i in 0..rows.len() { match found[i % SHARES][i / SHARES] { .Ok(r) => out.push(r.clone()), .Err(e) => fail Unreadable { why: e.why.clone() } } }
+    out
+}
+
+priv fn work(a: Vec<str>) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let path = a[4].clone()
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Unreadable { why: "$path is not UTF-8" }, _ => ? }
+    let list = check.parse_list(path, text) catch { check.Stop { why, .. } => fail Unreadable { why } }
+    let c = read_case(Paths { ours: a[0].clone(), theirs: a[1].clone(), game: a[2].clone(), exported: a[3].clone() }, list)?
+    for is_ours in [true, false] {
+        let s: view Side = c.side(is_ours)
+        let relocations = relocation_lines(s.p) catch { delink.reloc.Clash { at } => fail Unreadable { why: "two different relocations at ${upper(at)}" } }
+        if !s.has("relocs", relocations) || !s.has("delink-symbols", symbol_lines(s.p)) { std.sys.Stdio.write_out("NOT EQUAL: the delinker does not give the exported files from their facts\n")?; return false }
+    }
+    let mine = [i for i in 0..list.len() if list[i].set == SET]
+    let found = c.reasons([list[i].clone() for i in mine])?
+    let (wrong, missing) = (0u64, 0u64)
+    let kinds: Map<str, u64> = Map.new()
+    for k in 0..mine.len() {
+        let d = list[mine[k]].clone()
+        let r = found[k].clone() ?? Reason { reason: "", evidence: "" }
+        if r.reason.is_empty() { missing += 1 }
+        let kind = "${d.table}, ${if r.reason.is_empty() { "no reason" } else if r.reason.starts_with("follows:") { r.reason[..r.reason.find("/") ?? 0].clone() } else { r.reason.clone() }}"
+        let count = kinds.lookup(kind) ?? 0
+        kinds.insert(kind, count + 1)
+        if r.reason == d.reason && r.evidence == d.evidence && !r.reason.is_empty() { continue }
+        wrong += 1
+        if wrong <= SHOWN && !a.contains("--update") { std.sys.Stdio.write_out("NOT EQUAL: the reason of ${d.name()} is '${r.reason}: ${r.evidence}'\n")? }
+        list[mine[k]].reason = r.reason.clone()
+        list[mine[k]].evidence = r.evidence.clone()
+    }
+    let names = kinds.keys()
+    names.sort()
+    for name in names { std.sys.Stdio.write_out("$name: ${kinds.lookup(name) ?? 0}\n")? }
+    if a.contains("--update") { std.sys.write_text(path, check.list_text(list))?; wrong = missing }
+    std.sys.Stdio.write_out(if wrong == 0 { "the reasons of ${mine.len()} rows hold\n" } else { "NOT EQUAL: $wrong of ${mine.len()} rows do not have the reason that is found, and for $missing none is found\n" })?
+    wrong == 0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() < 5 || a.len() > 6 || a.len() == 6 && a[5] != "--update" { std.sys.Stdio.eprintln(USAGE); return 2 }
+    provide { std.tasks.PoolTasks } {
+        try { if work(a)? { 0 } else { 1 } } catch {
+            Unreadable { why } => { std.sys.Stdio.eprintln(why); 2 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+        }
+    }
+}

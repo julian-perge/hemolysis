@@ -1,0 +1,46 @@
+namespace hemo
+
+priv fn why(line: str) -> str { match try parse(table(), line.split(" ")) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "a wrong command or option names the nearest right one" {
+    assert why("memm 0x1").contains("'mem'") && why("mem 0x1 --byte 4").contains("'--bytes'")
+    assert why("nothing").contains("info, mem, data") && why("mem --bytes 4").contains("AT is missing")
+    assert why("mem 0x1 --bytes").contains("[--bytes N]") && why("mem 0x1 --bytes x").contains("0x40")
+}
+
+test "the options of every command stand before or behind it" {
+    for line in ["--json --game g mem 0x1 A --bytes 8", "mem 0x1 A --bytes 8 --json --game g", "mem --game=g --json --bytes=8 0x1 A"] {
+        let .Run(r) = parse(table(), line.split(" "))? else { fail commands.Refused { why: line.clone() } }
+        assert table()[r.command].name == "mem" && r.args.json && r.given.game == .Some("g") && r.given.symbols.is_none()
+        assert r.args.texts("at") == ["0x1", "A"] && r.args.number("bytes") == .Some(8)
+    }
+}
+
+test "the help fits on one screen and names every command" {
+    for line in ["--help", "help", "-h"] {
+        let .Print(page) = parse(table(), [line.clone()])? else { fail commands.Refused { why: line.clone() } }
+        let lines = page.lines()
+        assert lines.len() <= 40
+        for l in lines { assert l.len() <= 140 }
+        for c in table() { assert page.contains("\n  ${usage(c)} ") }
+    }
+}
+
+test "each command has its own help, and an address is always called at" {
+    for c in table() {
+        let .Print(page) = parse(table(), [c.name.clone(), "--help"])? else { fail commands.Refused { why: c.name.clone() } }
+        assert page.starts_with("hemo ${usage(c)}\n")
+        for l in page.lines() { assert l.len() <= 140 }
+        for p in c.params { assert page.contains("\n  ${spelled(p)} ") && (p.kind is .At) == (p.name == "at") }
+    }
+}
+
+test "every command but mcp is a tool, and says when to use it" {
+    let tools = commands.mcp.served(table())
+    assert tools.len() + 1 == table().len() && !tools.any({ c => c.name == commands.mcp.NAME })
+    for c in tools {
+        assert !c.when.is_empty() && c.when.len() <= 140
+        let .Ok(s) = try std.json.Value.parse(commands.mcp.schema(c)) else { fail commands.Refused { why: c.name.clone() } }
+        for p in c.params { assert s.encode().contains("${std.json.encode(p.name)}:{\"type\":") }
+    }
+}

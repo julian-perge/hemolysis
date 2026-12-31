@@ -1,0 +1,64 @@
+namespace delink.symbol
+
+// The symbol that the delinker writes for each address. Ported from ExportDelinkTables.java and ExportTextObject.java of bustin-out-decomp, and from
+// SymbolPreference and the predicates in app/util/predicates/visibility of ghidra-delinker-extension v0.9.3.
+
+pub struct Symbol {
+    pub at: u64
+    /// A function begins here.
+    pub function: bool
+    /// Other units do not see it, as in C: nobody named it, it lies inside a function, or it is the data of a switch.
+    pub static: bool
+    /// With its namespace.
+    pub name: str
+}
+
+/// One symbol for each address that has any, in order of address.
+pub fn symbols(p: delink.Input) -> Vec<Symbol> {
+    let tables = labels.Tables.of(p)
+    let bodies: Vec<(program.Span, u64)> = []
+    for f in p.functions { for s in f.body { bodies.push((s, f.entry)) } }
+    bodies.sort_by { a, b => a.0.first.cmp(b.0.first) }
+    let out: Vec<Symbol> = []
+    for at in p.symbols() {
+        let function = p.function_at(at)
+        let (first, end) = p.labels_at(at)
+        let primary: Option<str> = .None
+        let others: Vec<str> = []
+        if function is .Some(i) { primary = .Some(labels.path(p.functions[i].within, p.functions[i].name)) }
+        for k in first..end {
+            let n = labels.path(p.labels[k].within, p.labels[k].name)
+            if p.labels[k].primary && function is .None { primary = .Some(move n) } else { others.push(move n) }
+        }
+        let i = program.position(bodies.len(), at + 1) { k => bodies[k].0.first }
+        let inside = i > 0 && at <= bodies[i - 1].0.last && bodies[i - 1].1 != at
+        let static = primary is .None || inside || is_switch_data(primary ?? "")
+        let name = exported(primary ?? labels.default_name(tables, at), others)
+        out.push(Symbol { at, function: function is .Some(_), static, name })
+    }
+    move out
+}
+
+/// A name of the C++ compiler comes first, but ExportTextObject.java removes all of them but the primary one from an address that has several.
+/// Then comes the primary name with "_" in front, if that is there too.
+priv fn exported(move primary: str, others: Vec<str>) -> str {
+    let mangled: Vec<str> = [n.clone() for n in others if n.starts_with("?")]
+    if mangled.len() == 1 && !primary.starts_with("?") { return mangled[0].clone() }
+    if !primary.starts_with("?") && others.contains("_$primary") { return "_$primary" }
+    move primary
+}
+
+/// ^switchD_.+::switchdataD_.+$
+priv fn is_switch_data(name: str) -> bool {
+    let i = name.find("::switchdataD_") ?? return false
+    name.starts_with("switchD_") && i > "switchD_".len() && name.len() > i + "::switchdataD_".len()
+}
+
+/// Append its line of symbols.tsv: address, function, static, name.
+pub fn Symbol.push_row(s: Symbol, mut out: std.bytes.Bytes) {
+    out.push_hex(s.at, 8, .Upper)
+    out.push_str(if s.function { "\t1" } else { "\t0" })
+    out.push_str(if s.static { "\t1\t" } else { "\t0\t" })
+    out.push_str(s.name)
+    out.push_byte('\n')
+}

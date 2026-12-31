@@ -1,0 +1,78 @@
+namespace names
+
+pub fn Names.primary_at(n: Names, at: u64) -> Option<view Symbol> {
+    let i = program.position(n.symbols.len(), at) { k => n.symbols[k].at.to_u64() }
+    if i < n.symbols.len() && n.symbols[i].at.to_u64() == at { n.symbols.get_view(i) } else { .None }
+}
+
+pub fn Names.put_into(n: Names, types: Types, mut p: program.Program) {
+    for d in mut p.data {
+        if n.primary_at(d.at) is .Some(s) { d.name = s.name.clone(); d.within = s.within.clone(); d.named_by = .Symbol }
+    }
+    for l in mut p.labels {
+        if n.primary_at(l.at) is .Some(s) { l.name = s.name.clone(); l.within = s.within.clone() }
+    }
+    let i: u64 = 0
+    for f in mut p.functions {
+        while i < n.functions.len() && n.functions[i].entry < f.entry { i += 1 }
+        if i == n.functions.len() || n.functions[i].entry != f.entry { continue }
+        let given = n.functions[i]
+        f.name = given.name.clone()
+        f.within = given.within.clone()
+        f.convention = given.convention.clone()
+        f.returns = given.returns.clone()
+        f.params = given.params.clone()
+        f.takes_nothing = given.takes_nothing
+        f.varargs = given.varargs
+        f.no_return = given.no_return
+        f.fixup = given.fixup.clone()
+        f.comments = given.comments.clone()
+        f.calls = []
+        for s in f.body {
+            let k = program.position(n.calls.len(), s.first) { k => n.calls[k].at.to_u64() }
+            while k < n.calls.len() && n.calls[k].at.to_u64() <= s.last {
+                f.calls.push((n.calls[k].at.to_u64(), n.calls[k].signature.clone()))
+                k += 1
+            }
+        }
+    }
+    for i in 0..p.functions.len() { n.follow_thunk(mut p, i) }
+    for old in mut p.types {
+        for t in types.all { if identity(t) == identity(old) { old = t.clone() } }
+    }
+}
+
+/// A thunk has the signature of the function behind it, and its namespace unless more than symbols.txt names the thunk. An import has neither for the
+/// decompiler: HighFunction.encodeNamespace takes a library for the global namespace.
+priv fn Names.follow_thunk(n: Names, mut p: program.Program, i: u64) {
+    if p.functions[i].thunk is .None { return }
+    let .Some(last) = p.behind(i) else { return }
+    let named = if n.primary_at(p.functions[i].entry) is .Some(s) { !s.within.is_empty() || s.source == .Analysis || s.source == .Imported } else { false }
+    let .Some(k) = p.function_at(last) else { return }
+    let to = p.functions[k].clone()
+    if !named { p.functions[i].within = to.within.clone() }
+    p.functions[i].convention = to.convention.clone()
+    p.functions[i].returns = to.returns.clone()
+    p.functions[i].params = to.params.clone()
+    p.functions[i].takes_nothing = to.takes_nothing
+    p.functions[i].varargs = to.varargs
+    p.functions[i].no_return = to.no_return
+    p.functions[i].fixup = to.fixup.clone()
+}
+
+/// The program with what the file and the names say, and a function without a body at each start.
+pub fn Names.program(n: Names, x: xbe.Image, types: Types) -> program.Program {
+    let p = program.Program { spaces: program.spaces(), core: program.core_types(), types: types.all.clone(), functions: n.functions.clone() }
+    p.blocks = [program.Block { name: b.name.clone(), span: program.Span { first: b.start.to_u64(), last: b.start.to_u64() + b.size.to_u64() - 1 }, write: b.write, execute: b.execute } for b in x.blocks]
+    p.imports = [program.Import { at: i.address.to_u64(), library: KERNEL, name: i.name.clone(), function: false } for i in x.imports]
+    p.sort()
+    move p
+}
+pub const KERNEL: str = "xboxkrnl.exe"
+
+priv fn identity(t: program.Type) -> (str, u64) {
+    match t {
+        .Named { name, id, .. } | .Base { name, id, .. } | .Struct { name, id, .. } | .Typedef { name, id, .. } | .Function { name, id, .. } => (name.clone(), id),
+        .Void | .Pointer { .. } | .Array { .. } => ("", 0),
+    }
+}

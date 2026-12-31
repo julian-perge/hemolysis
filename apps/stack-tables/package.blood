@@ -1,0 +1,10 @@
+Package {
+    name: "stack_tables"
+    entry: "stack_tables.main"
+    deps: [
+        Dep { name: "ir" }, Dep { name: "builtin", caps: [.Fs] }, Dep { name: "listing" }, Dep { name: "xbe" }, Dep { name: "xbe.listing" }, Dep { name: "program" }, Dep { name: "names", caps: [] }
+        Dep { name: "analysis" }, Dep { name: "analysis.values" }, Dep { name: "analysis.constant" }, Dep { name: "analysis.stack" }, Dep { name: "analysis.switches", caps: [.Process] }
+        Dep { name: "project", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "program.engine", caps: [.Process] }
+        Dep { name: "differences", caps: [.Fs] }, Dep { name: "settings", caps: [.Env, .Fs] }, Dep { name: "kit", caps: [.Env, .Fs, .Process, .Stdio] }, Dep { name: "regex", source: .Blood }
+    ]
+}

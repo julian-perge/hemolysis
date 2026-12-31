@@ -1,0 +1,43 @@
+namespace dev
+
+priv const KEPT: u64 = 5
+
+// A Mac also leaves files such as ._hemolysis-DATE-TIME.bundle on a share.
+const OURS: Option<regex.Matcher> = kit.re.compiled(r"^hemolysis-\d{8}-\d{6}\.bundle$")
+
+/// Gives a verified bundle its name, and deletes all but the last ones.
+priv fn accept(root: str, folder: str, name: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem, std.sys.IoError } {
+    let partial = "$folder/$name.partial"
+    let checked = kit.run.output_in(["git", "bundle", "verify", partial.clone()], root)?
+    if !(checked.status is .Code(0)) {
+        std.sys.Fs.remove(partial) ?? ()
+        fail kit.problem("the new bundle does not verify, so the old ones stay: ${checked.stderr.trim()}")
+    }
+    std.sys.Fs.rename(partial, "$folder/$name")?
+    let ours = [each.clone() for each in kit.files.names(folder)? if kit.re.matches(OURS, each)]
+    let extra = ours.len() - std.num.min(ours.len(), KEPT)
+    for old in ours.view_of()[..extra] { std.sys.Fs.remove("$folder/$old")? }
+    ours.slice(extra, ours.len())
+}
+
+priv fn backup(set: settings.Settings) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let folder = set.backup.value.clone()
+    if folder == "" { fail kit.problem("no folder for the backup: set \"backup\" in settings.json, or HEMO_BACKUP") }
+    let share = kit.path.parent(folder)
+    if !kit.path.is_folder(share) {
+        std.sys.Stdio.eprintln("dev: $share is not there, so there is no backup")
+        return 0
+    }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let name = std.time.format_civil(std.time.local(std.sys.Clock.wall())?, "hemolysis-%Y%m%d-%H%M%S.bundle")
+        let made = kit.run.output_in(["git", "bundle", "create", "$folder/$name.partial", "--all"], set.root)?
+        if !(made.status is .Code(0)) { fail kit.problem("git bundle create: ${made.stderr.trim()}") }
+        for kept in accept(set.root, folder, name)? { kit.say("$folder/$kept")? }
+    } catch {
+        kit.Problem { why } => fail kit.problem(why),
+        std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}"),
+    }
+    0
+}

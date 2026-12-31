@@ -1,0 +1,183 @@
+namespace commands
+
+priv const MEM_BYTES: u64 = 64
+/// More than the memory of the console holds.
+priv const MEM_LIMIT: u64 = 0x1000_0000
+
+priv fn mem_command() -> Command {
+    Command {
+        name: "mem"
+        help: "memory as words, and the name that each word points at"
+        when: "Use it for vtables, tables, constants, floats and texts at an address you know. For instructions, use dis."
+        params: [
+            at()
+            Param { name: "bytes", kind: .Number, help: "read N bytes for each AT (default: 64, and with --as text up to the first zero)" }
+            Param { name: "as", kind: .Words(["words", "hex", "float", "text"]), help: "how to print it, one or several (default: words)" }
+            limit()
+        ]
+        more: """
+            A word is 4 bytes, little endian. A name stands behind it when the word is an address in the game that has a name.
+            Float reads each word as a 32-bit float. Text gives one line for each text that ends with a zero.
+
+              hemo mem 0x002E3930 --bytes 12
+              002E3930  0003B2D0  FUN_0003b2d0
+              002E3934  0003B2E0  FUN_0003b2e0
+              002E3938  0003B2F0  FUN_0003b2f0
+
+            The part of a section that the game file does not store reads as zeros. When the memory ends early, the bytes before the end are
+            printed and the exit code is 1.
+            """
+        answer: mem
+    }
+}
+
+@derive(std.Json)
+priv struct Word { address: str, value: str, name: Option<str> }
+@derive(std.Json)
+priv struct Float { address: str, value: Option<f64> }
+@derive(std.Json)
+priv struct Text { address: str, text: str }
+@derive(std.Json)
+priv struct Memory { at: str, address: str, bytes: u64, hex: str, @std.Json(omit_empty) words: Option<Vec<Word>>, @std.Json(omit_empty) floats: Option<Vec<Float>>, @std.Json(omit_empty) texts: Option<Vec<Text>>, @std.Json(omit_empty) error: Option<str> }
+
+pub fn mem(g: Game, a: Args) -> Answer {
+    let out = Answer.of(a)
+    let views = a.texts("as")
+    if views.is_empty() { views.push("words") }
+    for at in a.texts("at") {
+        let start: u32 = match g.find(at) { .Ok(v) => v, .Err(why) => { out.nothing(at, why); continue } }
+        let wanted = std.num.min(a.number("bytes") ?? (if views.len() == 1 && views[0] == "text" { text_size(g.sources.image, start) } else { MEM_BYTES }), MEM_LIMIT)
+        let size = std.num.min(wanted, memory_from(g.sources.image, start))
+        if wanted == 0 { out.nothing(at, "0 bytes are no memory. Give --bytes 1 or more"); continue }
+        if size == 0 { out.nothing(at, no_memory(g.sources.image, start)); continue }
+        let d = g.sources.image.read(start, size) ?? []
+        let error: Option<str> = .None
+        if size < wanted {
+            error = .Some("the memory ends after $size of $wanted bytes, at ${address(start + (size - 1).to_u32())}")
+            out.partly(at, error ?? "")
+        }
+        if a.json {
+            let m = Memory { at: at.clone(), address: address(start), bytes: size, hex: std.text.to_hex(d), words: .None, floats: .None, texts: .None, error }
+            for v in views {
+                match v {
+                    "words" => m.words = .Some(words(g, start, d)),
+                    "float" => m.floats = .Some([Float { address: address(f.0), value: if f.2.is_finite() { .Some(shortest(f.2)) } else { .None } } for f in floats(start, d)]),
+                    "text" => m.texts = .Some(texts(start, d)),
+                    _ => {}
+                }
+            }
+            out.line(std.json.encode(m))
+            continue
+        }
+        for v in views {
+            match v {
+                "words" => for w in words(g, start, d) { out.line("${w.address[2..]}  ${w.value}${if w.name is .Some(n) { "  $n" } else { "" }}") },
+                "hex" => {
+                    let i: u64 = 0
+                    while i < size {
+                        let end = std.num.min(i + 16, size)
+                        out.line("${hex8(start + i.to_u32())}  ${std.text.join([std.text.fmt_hex_u64_upper(d[k].to_u64(), 2) for k in i..end], " ")}")
+                        i = end
+                    }
+                }
+                "float" => for f in floats(start, d) { out.line("${hex8(f.0)}  ${hex8(f.1)}  ${float_text(f.2)}") },
+                _ => for t in texts(start, d) { out.line("${t.address[2..]}  ${one_line(t.text)}") },
+            }
+        }
+    }
+    out
+}
+
+/// How many bytes of memory there are from an address on.
+priv fn memory_from(x: xbe.Image, start: u32) -> u64 {
+    let at = start.to_u64()
+    while at <= std.u32.MAX && x.block_at(at.to_u32()) is .Some(b) { at = b.start.to_u64() + b.size.to_u64() }
+    at - start.to_u64()
+}
+
+priv fn text_size(x: xbe.Image, start: u32) -> u64 {
+    let (size, all) = (0u64, memory_from(x, start))
+    while size < all {
+        let d = x.read(start + size.to_u32(), 1) ?? [0]
+        size += 1
+        if d[0] == 0 { break }
+    }
+    std.num.max(size, 1)
+}
+
+priv fn no_memory(x: xbe.Image, at: u32) -> str {
+    let (before, after) = ("", "")
+    for b in x.blocks {
+        let text = "${b.name} ${address(b.start)}..${address(b.start + (b.size - 1))}"
+        if b.start < at { before = text } else if after.is_empty() { after = text }
+    }
+    let near = [t.clone() for t in [before, after] if !t.is_empty()]
+    "no memory at ${address(at)}. The nearest is ${std.text.join(near, " and ")}"
+}
+
+/// The words, and what is left at the end with 2 digits for each byte.
+priv fn words(g: Game, start: u32, d: [u8]) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let n = std.num.min(4, d.len() - i)
+        let v: u64 = 0
+        for k in 0..n { v = v | (d[i + k].to_u64() << (k * 8)) }
+        let name = if n == 4 { g.name_at(v.to_u32()) } else { "" }
+        out.push(Word { address: address(start + i.to_u32()), value: std.text.fmt_hex_u64_upper(v, n * 2), name: if name.is_empty() { .None } else { .Some(name) } })
+        i += n
+    }
+    out
+}
+
+priv fn floats(start: u32, d: [u8]) -> Vec<(u32, u32, f32)> {
+    let out: Vec<(u32, u32, f32)> = []
+    for i in 0..d.len() / 4 {
+        let bits = std.bytes.load_u32_le(d, i * 4)
+        out.push((start + (i * 4).to_u32(), bits, std.f32.from_bits(bits)))
+    }
+    out
+}
+
+/// The number with the fewest digits that is this float.
+priv fn shortest(x: f32) -> f64 {
+    for digits in 0..9 {
+        let v = std.num.parse_f64(std.text.fmt_f64_sci(x.to_f64(), digits)) catch { std.Malformed { .. } => break }
+        if v.to_f32() == x { return v }
+    }
+    x.to_f64()
+}
+
+priv fn float_text(x: f32) -> str {
+    if !x.is_finite() { return if x.is_nan() { "nan" } else if x > 0.0 { "inf" } else { "-inf" } }
+    let s = ""
+    std.text.push_f64_shortest(mut s, shortest(x))
+    s
+}
+
+priv fn texts(start: u32, d: [u8]) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i, d.len(), 0)
+        if end > i { out.push(Text { address: address(start + i.to_u32()), text: latin1(d[i..end]) }) }
+        i = end + 1
+    }
+    out
+}
+
+/// Every byte is one character, so nothing is lost.
+priv fn latin1(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in d { let _ = out.push_scalar(c.to_u32()) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A text in one line, with line ends, tabs and what cannot be printed spelled out.
+pub fn one_line(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() {
+        if c == '\\' { out.push_str("\\\\") } else if c == '\n' { out.push_str("\\n") } else if c == '\t' { out.push_str("\\t") } else if c == '\r' { out.push_str("\\r") } else if c < 32 || c >= 127 && c < 160 { out.push_str("\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}") } else { let _ = out.push_scalar(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,87 @@
+namespace dev
+
+priv const SHOWN: u64 = 6
+
+priv fn cut(line: str) -> str {
+    if line.len() <= 200 { return line.clone() }
+    line[..line.floor_char_boundary(200)].clone()
+}
+
+priv fn line_count(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes { if b == '\n' { n += 1 } }
+    n
+}
+
+/// The lines that only one of the two has, `<` for `wanted` and `>` for `found`. Lines in another order give one entry that says so.
+priv fn differences(wanted: [u8], found: [u8]) -> Vec<str> {
+    if wanted == found { return [] }
+    let (left, right) = (std.text.from_utf8_lossy(wanted).lines(), std.text.from_utf8_lossy(found).lines())
+    let count: Map<str, i64> = Map.new()
+    for line in left { count.insert(line.clone(), (count.lookup(line) ?? 0) + 1) }
+    let extra: Vec<str> = []
+    for line in right {
+        let n = count.lookup(line) ?? 0
+        if n > 0 { count.insert(line.clone(), n - 1) } else { extra.push("> $line") }
+    }
+    let all: Vec<str> = []
+    for line in left {
+        let n = count.lookup(line) ?? 0
+        if n > 0 {
+            count.insert(line.clone(), n - 1)
+            all.push("< $line")
+        }
+    }
+    all.append_move(move extra)
+    if all.is_empty() { all.push("the same lines, in another order or with other line ends") }
+    all
+}
+
+/// Says whether `found` has the bytes of `wanted`. With nothing in `wanted` the comparison means nothing, so that is not equal.
+priv fn same(what: str, wanted: [u8], found: [u8]) -> bool needs { std.sys.Stdio } fails { kit.Problem } {
+    if wanted.len() == 0 {
+        kit.say("NOT EQUAL: $what: there is nothing to compare with")?
+        return false
+    }
+    if wanted == found {
+        kit.say("$what: ${line_count(wanted)} equal")?
+        return true
+    }
+    let all = differences(wanted, found)
+    kit.say("NOT EQUAL: $what: ${all.len()} lines")?
+    for line in all.view_of()[..std.num.min(all.len(), SHOWN)] { kit.say(cut(line))? }
+    false
+}
+
+/// Every file below a folder, as a path from there with `/`, in the order of its bytes.
+priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let all = [path[folder.len() + 1..].clone().replace("\\", "/") for path in kit.files.below(folder, "")?]
+    all.sort()
+    all
+}
+
+/// Says whether two folders have the same files with the same bytes.
+priv fn same_files(what: str, wanted: str, found: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kit.Problem } {
+    let (left, right) = (files_in(wanted)?, files_in(found)?)
+    let wrong: Vec<str> = []
+    for name in left { if !right.contains(name) { wrong.push("$name: only in $wanted") } }
+    let there: Set<str> = Set.new()
+    for name in left { let _ = there.insert(name.clone()) }
+    for name in right {
+        if !there.contains(name) { wrong.push("$name: only in $found"); continue }
+        let (a, b) = (kit.files.read("$wanted/$name")?, kit.files.read("$found/$name")?)
+        if a.view_of() != b.view_of() { wrong.push("$name: ${cut(differences(a, b)[0])}") }
+    }
+    if left.is_empty() { wrong.push("$wanted has no file") }
+    if wrong.is_empty() {
+        kit.say("$what: ${left.len()} files are equal")?
+        return true
+    }
+    kit.say("NOT EQUAL: $what: ${wrong.len()} files")?
+    for line in wrong.view_of()[..std.num.min(wrong.len(), SHOWN)] { kit.say(line)? }
+    false
+}
+
+priv fn copy_folder(from: str, to: str) needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    for name in files_in(from)? { kit.files.write("$to/$name", kit.files.read("$from/$name")?)? }
+}

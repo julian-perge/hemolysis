@@ -1,0 +1,7 @@
+Package {
+    name: "memory"
+    caps: []
+    deps: []
+    // Without libvcruntime, a program needs VCRUNTIME140.dll, which Windows does not come with (https://github.com/anomalyco/blood/issues/1470).
+    ffi: Ffi { symbols: ["GlobalMemoryStatusEx", "sysctlbyname", "GetSystemTimes", "mach_host_self", "host_statistics"], windows: Link { libs: ["libvcruntime"] } }
+}

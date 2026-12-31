@@ -1,0 +1,98 @@
+namespace analysis.operand
+
+// With the languages of the installed Ghidra. What Ghidra 12.2 itself says about these bytes was asked with a script that puts them into a program.
+
+priv fn language(file: str) -> sleigh.Sla needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, sleigh.Bad } {
+    let path = "${settings.processors()}/$file.sla"
+    if !std.sys.Fs.exists(path)? { std.test.fail_msg("$file.sla needs an installed Ghidra 12.2: set HEMO_GHIDRA to its folder") }
+    sleigh.Sla.load(std.sys.Fs.read(path)?)?
+}
+/// "text | target operand kind", with ", " between references. The instruction is at 0x1000.
+priv fn say(s: sleigh.Sla, hex: str, over: Option<program.Flow>) -> str fails { std.Malformed, listing.Bad } {
+    let data = std.enc.hex_decode_vec(hex)?
+    let m = listing.Image { sections: [listing.Section { start: 0x1000, size: data.len(), data: move data }] }
+    let d = listing.Decoder.new(s)
+    // 32-bit code of x86. The others have no such names.
+    for name in ["addrsize", "opsize"] { let _ = d.set(s, name, 1) }
+    let i = d.at(s, m, 0x1000)?
+    let all: Vec<str> = []
+    for r in references(s, i, over) {
+        assert r.from == 0x1000 && r.source is .Default && r.primary && r.offset is .None
+        let row = std.bytes.Bytes.new()
+        r.push_row(mut row)
+        let w = std.text.from_utf8_lossy(row).split("\t")
+        all.push("${w[1]} ${w[2]} ${w[3]}")
+    }
+    "${i.text} | ${std.text.join(all, ", ")}"
+}
+
+test "each kind of reference of x86" {
+    provide { std.sys.Host } {
+        let x86 = language("x86/data/languages/x86")?
+        for (code, want) in [
+            ("e8fb0f0000", "CALL 0x00002000 | 00002000 0 UNCONDITIONAL_CALL"),
+            ("e9fb0f0000", "JMP 0x00002000 | 00002000 0 UNCONDITIONAL_JUMP"),
+            ("7410", "JZ 0x00001012 | 00001012 0 CONDITIONAL_JUMP"),
+            ("a100200000", "MOV EAX,[0x00002000] | 00002000 1 READ"),
+            ("a300200000", "MOV [0x00002000],EAX | 00002000 0 WRITE"),
+            ("ff0500200000", "INC dword ptr [0x00002000] | 00002000 0 READ_WRITE"),
+            ("ff2500200000", "JMP dword ptr [0x00002000] | 00002000 0 INDIRECTION"),
+            ("6205110fe307", "BOUND EAX,dword ptr [0x07e30f11] | 07e30f11 1 DATA"),
+        ] { assert say(x86, code, .None)? == want }
+    }
+}
+
+test "what looks alike and is not" {
+    provide { std.sys.Host } {
+        let x86 = language("x86/data/languages/x86")?
+        for (code, want) in [
+            // A call through memory reads, a jump through memory does not.
+            ("ff1500200000", "CALL dword ptr [0x00002000] | 00002000 0 READ"),
+            // A call to the next instruction only pushes its address.
+            ("e800000000", "CALL 0x00001005 | 00001005 0 UNCONDITIONAL_JUMP"),
+            // The target is no part of what is printed.
+            ("ea002000001b00", "JMPF 0x1b:0x2000 | 00002000 0 UNCONDITIONAL_JUMP"),
+            // Numbers are no addresses.
+            ("b800200000", "MOV EAX,0x2000 | "),
+            ("8d0500200000", "LEA EAX,[0x2000] | "),
+            ("8b048500200000", "MOV EAX,dword ptr [EAX*0x4 + 0x2000] | "),
+            ("ffd0", "CALL EAX | "),
+        ] { assert say(x86, code, .None)? == want }
+    }
+}
+
+test "a flow override changes the kind of a jump and of a call" {
+    provide { std.sys.Host } {
+        let x86 = language("x86/data/languages/x86")?
+        for (code, over, want) in [
+            ("e9fb0f0000", program.Flow.CallReturn, "JMP 0x00002000 | 00002000 0 UNCONDITIONAL_CALL"),
+            ("e9fb0f0000", .Call, "JMP 0x00002000 | 00002000 0 UNCONDITIONAL_CALL"),
+            ("e9fb0f0000", .Return, "JMP 0x00002000 | 00002000 0 UNCONDITIONAL_JUMP"),
+            ("e8fb0f0000", .Branch, "CALL 0x00002000 | 00002000 0 UNCONDITIONAL_JUMP"),
+            ("7410", .CallReturn, "JZ 0x00001012 | 00001012 0 CONDITIONAL_JUMP"),
+            ("7410", .Call, "JZ 0x00001012 | 00001012 0 CONDITIONAL_CALL"),
+            ("ff2500200000", .CallReturn, "JMP dword ptr [0x00002000] | 00002000 0 INDIRECTION"),
+        ] { assert say(x86, code, .Some(over))? == want }
+    }
+}
+
+test "a target that no operand shows belongs to the mnemonic, unless it is the next instruction" {
+    provide { std.sys.Host } {
+        assert say(language("PIC/data/languages/pic18")?, "a7af492a", .None)?.ends_with(" | 00001004 -1 CONDITIONAL_JUMP")
+        assert say(language("M16C/data/languages/M16C_60")?, "f82301", .None)?.ends_with(" | ")
+    }
+}
+
+test "the kind of a plain number that is an address" {
+    provide { std.sys.Host } {
+        let x86 = language("x86/data/languages/x86")?
+        let d = listing.Decoder.new(x86)
+        for name in ["addrsize", "opsize"] { let _ = d.set(x86, name, 1) }
+        for (code, want) in [("6800200000", "DATA"), ("8b048500200000", "DATA"), ("ff148500200000", "DATA"), ("ffd0", "COMPUTED_CALL")] {
+            let data = std.enc.hex_decode_vec(code)?
+            let m = listing.Image { sections: [listing.Section { start: 0x1000, size: data.len(), data: move data }] }
+            let i = d.at(x86, m, 0x1000)?
+            assert kind_of_number(x86, i, i.kind, 0x2000).name() == want
+        }
+    }
+}

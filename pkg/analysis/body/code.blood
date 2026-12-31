@@ -1,0 +1,73 @@
+namespace analysis.body
+
+// The code that a program reaches, decoded once.
+
+/// What the flow of a program depends on in one instruction.
+@derive(Copy)
+pub struct Step {
+    pub at: u64
+    pub length: u32
+    pub kind: listing.FlowKind
+    pub fall: Option<u64>
+    /// The pointer that it jumps or calls through, as in `CALL dword ptr [0x002e1c00]`.
+    pub through: Option<u64>
+    /// The bytes that a return takes off the stack behind the return address.
+    pub pops: Option<i32>
+    /// Its targets are `count` from here on in `Code.targets`.
+    priv first: u32
+    priv count: u32
+}
+
+/// Every call takes the language that the decoder was made with.
+pub struct Code {
+    decoder: listing.Decoder
+    pub memory: listing.Image
+    pub steps: Vec<Step> = []
+    /// The position of the function that has each step in its body, or `NONE`. `fill` finds them.
+    pub owners: Vec<u32> = []
+    targets: Vec<u64> = []
+    /// The position of the step at an address, or `NONE` where there is no instruction.
+    places: Map<u64, u32> = Map.new()
+}
+pub const NONE: u32 = std.u32.MAX
+
+pub fn Code.new(move decoder: listing.Decoder, move memory: listing.Image) -> Code { Code { decoder: move decoder, memory: move memory } }
+
+/// The position of the instruction at an address, if there is one.
+pub fn Code.step(mut c: Code, s: sleigh.Sla, at: u64) -> Option<u32> {
+    if c.places.lookup(at) is .Some(k) { return if k == NONE { .None } else { .Some(k) } }
+    let r = try c.decoder.at(s, c.memory, at)
+    let .Ok(i) = r else { c.places.insert(at, NONE); return .None }
+    let k = c.steps.len().to_u32()
+    c.steps.push(Step {
+        at, length: i.length, kind: i.kind, fall: i.fall, through: pointer(s, i), pops: popped(i)
+        first: c.targets.len().to_u32(), count: i.targets.len().to_u32()
+    })
+    c.targets.append_copy(i.targets)
+    c.places.insert(at, k)
+    .Some(k)
+}
+
+/// The function that has the instruction at an address in its body.
+pub fn Code.owner(c: Code, at: u64) -> Option<u64> {
+    let .Some(k) = c.places.lookup(at) else { return .None }
+    if k >= c.owners.len() || c.owners[k] == NONE { .None } else { .Some(c.owners[k].to_u64()) }
+}
+
+/// Where the instruction itself says that it goes.
+pub fn Code.targets_of(c: Code, x: Step) -> [u64] from { c } { c.targets.view_of()[x.first..x.first + x.count] }
+/// Where a jump always goes, if it says so itself.
+pub fn Code.jump_of(c: Code, x: Step) -> Option<u64> { if x.kind is .Jump && x.count == 1 { .Some(c.targets[x.first]) } else { .None } }
+
+priv fn pointer(s: sleigh.Sla, i: listing.Instruction) -> Option<u64> {
+    if !(i.kind is .ComputedCall | .ComputedJump) || i.operands.is_empty() { return .None }
+    let h = i.operands[0].handle
+    if h.fresh && h.space == s.code && h.ptr_space == sleigh.NONE { .Some(h.offset & s.spaces[s.code].highest) } else { .None }
+}
+
+/// The names of the returns of x86. FunctionPurgeAnalysisCmd.findPurgeInstruction knows no others.
+priv fn popped(i: listing.Instruction) -> Option<i32> {
+    if !(i.kind is .Terminator) || !(i.text == "RET" || i.text == "RETF" || i.text.starts_with("RET ") || i.text.starts_with("RETF ")) { return .None }
+    if i.operands.is_empty() { return .Some(0) }
+    .Some(i.operands[0].handle.offset.to_i16().to_i32())
+}

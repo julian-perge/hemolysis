@@ -1,0 +1,137 @@
+namespace fact_tables
+
+priv const FIRST: u64 = 0x1000
+priv const SECOND: u64 = 0x1040
+priv const THUNK: u64 = 0x1080
+priv const FIRST_STUB: u64 = 0x1100
+priv const SECOND_STUB: u64 = 0x1120
+priv const ROUTINE: u64 = 0x1200
+priv const FIRST_INFO: u64 = 0x1300
+priv const SECOND_INFO: u64 = 0x1320
+
+priv fn put(mut m: listing.Image, at: u64, hex: str) fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(hex)?
+    for i in 0..bytes.len() { m.sections[0].data[at - FIRST + i] = bytes[i] }
+}
+priv fn game() -> listing.Image fails { std.Malformed } {
+    let m = listing.Image { sections: [listing.Section { start: FIRST, size: 0x400, data: Vec.filled<u8>(0x400, 0) }] }
+    put(mut m, FIRST, "6aff680011000064a100000000506489250000000083c404c3")?
+    put(mut m, SECOND, "64a1000000006aff68201100005064892500000000c3")?
+    put(mut m, THUNK, "e97bffffff")?
+    put(mut m, FIRST_STUB, "b800130000e9f6000000")?
+    put(mut m, SECOND_STUB, "b820130000e9d6000000")?
+    put(mut m, FIRST_INFO, "20059319")?
+    put(mut m, SECOND_INFO, "20059319")?
+    m
+}
+priv fn function(entry: u64, size: u64) -> program.Function { program.Function { entry, name: "f", body: [program.Span { first: entry, last: entry + size - 1 }] } }
+priv fn from(at: u64, to: u64) -> analysis.Reference { analysis.Reference { from: at, to: .Memory(to), operand: .Some(0), kind: .Data, source: .Default, primary: true } }
+
+priv fn facts(more: Vec<program.Function>) -> project.Project needs { std.sys.Fs, std.sys.Clock } fails { project.Failed } {
+    let functions: Vec<program.Function> = [function(FIRST, 25), function(SECOND, 22), program.Function { thunk: .Some(FIRST), ..function(THUNK, 5) }]
+    for x in more { functions.push(x.clone()) }
+    functions.push(function(ROUTINE, 1))
+    let p = project.read_records("records", program.write(program.Program { functions: functions.clone() }).into_vec(), project.Cache.off("a test"))?
+    let all = [from(FIRST + 2, FIRST_STUB), from(SECOND + 8, SECOND_STUB), from(FIRST_STUB + 5, ROUTINE), from(SECOND_STUB + 5, ROUTINE)]
+    p.code.functions = project.Table.of(functions, { x => x.entry })
+    p.code.references = project.Table.of(all, { x => x.from })
+    p.code.referenced = project.Table.of([(FIRST_STUB, 0u32), (SECOND_STUB, 1u32), (ROUTINE, 2u32), (ROUTINE, 3u32)], { x => x.0 })
+    p.names.functions = [program.Function { name: HANDLER_ROUTINE.clone(), ..function(ROUTINE, 1) }]
+    p
+}
+priv fn proven_in(m: listing.Image, more: Vec<program.Function>) -> Vec<u64> fails { project.Failed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let found = proven_handlers(m, facts(more)?)
+        [at for at in [FIRST, SECOND, THUNK, ROUTINE] if found.contains(at)]
+    }
+}
+
+test "a function and the thunk to it have the handler of its frame" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let found = proven_handlers(game()?, facts([])?)
+        assert found.get_cloned(FIRST) == .Some([FIRST_STUB])
+        assert found.get_cloned(THUNK) == .Some([FIRST_STUB])
+        assert found.get_cloned(SECOND) == .Some([SECOND_STUB])
+        assert found.len() == 3
+    }
+}
+
+test "without the name of the routine nothing is proven" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = facts([])?
+        p.names.functions = []
+        assert proven_handlers(game()?, p).is_empty()
+    }
+}
+
+test "a stub is no handler when one step of the proof fails" {
+    let changes: [(u64, str); 7] = [
+        (FIRST_STUB, "b9"), (FIRST_STUB + 1, "0413"), (FIRST_INFO, "21"), (FIRST_STUB + 5, "e8"), (FIRST_STUB + 6, "f7")
+        (FIRST + 2, "b8"), (FIRST + 14, "8b")
+    ]
+    for (at, bytes) in changes {
+        let m = game()?
+        put(mut m, at, bytes)?
+        assert proven_in(m, [])? == [SECOND]
+    }
+    assert proven_in(game()?, [function(FIRST_STUB, 10)])? == [SECOND]
+}
+
+test "two stubs with one function info are both no handlers" {
+    let m = game()?
+    put(mut m, FIRST_STUB + 1, "2013")?
+    assert proven_in(m, [])?.is_empty()
+}
+
+test "a stub that something else uses too is no handler" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = facts([])?
+        p.code.referenced = project.Table.of([(FIRST_STUB, 0u32), (FIRST_STUB, 1u32), (SECOND_STUB, 1u32), (ROUTINE, 2u32), (ROUTINE, 3u32)], { x => x.0 })
+        let found = proven_handlers(game()?, p)
+        assert found.len() == 1 && found.contains(SECOND)
+    }
+}
+
+test "only the label of a handler becomes data" {
+    let other: u64 = 0x1140
+    let p = program.Program {
+        labels: [program.Label { at: FIRST_STUB, name: "LAB_00001100", constant: true }, program.Label { at: other, name: "LAB_00001140" }]
+        places: [(FIRST_STUB, "LAB_00001100"), (other, "LAB_00001140")]
+    }
+    let handlers: Map<u64, Vec<u64>> = Map.new()
+    handlers.insert(FIRST, [FIRST_STUB])
+    let q = with_handlers_as_data(move p, handlers)
+    assert [l.at for l in q.labels] == [other] && [x.0 for x in q.places] == [other]
+    assert q.data.len() == 1 && q.data[0].at == FIRST_STUB && q.data[0].name == "DAT_00001100" && q.data[0].size == 1 && q.data[0].constant
+}
+
+priv fn counted(ours: str, theirs: str) -> (u64, u64) {
+    let handlers: Map<u64, Vec<u64>> = Map.new()
+    handlers.insert(FIRST, [FIRST_STUB])
+    let n = count([Pair { entry: FIRST, ours: std.bytes.of_str(ours), theirs: std.bytes.of_str(theirs) }], handlers)
+    (n.equal.len(), n.only_handler_label.len())
+}
+
+test "only the label of the handler may differ" {
+    assert counted("x = &DAT_00001100;", "x = &DAT_00001100;") == (1, 0)
+    assert counted("x = &LAB_00001100;", "x = &DAT_00001100;") == (0, 1)
+    assert counted("&LAB_00001100 &LAB_00001100", "&DAT_00001100 &DAT_00001100") == (0, 1)
+    assert counted("x = &LAB_00001100; ", "x = &DAT_00001100;") == (0, 0)
+    assert counted("&LAB_00001100 &LAB_00001120", "&DAT_00001100 &DAT_00001120") == (0, 0)
+    assert counted("&DAT_00001100", "&LAB_00001100") == (0, 0)
+    assert counted("LAB_00001100_1", "DAT_00001100_1") == (0, 0)
+    assert counted("sLAB_00001100", "sDAT_00001100") == (0, 0)
+}
+
+priv fn entries(own: str) -> Vec<u64> fails { kit.Problem } {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for name in ["00001000", "00001040"] { kit.files.write("/c/$name.c", std.bytes.of_str("a\nb"))? }
+        [x.entry for x in pairs_of(std.bytes.of_str(own), "/c")?]
+    }
+}
+
+test "an answer without C does not count, and one that is cut or comes twice stops the count" {
+    assert entries("=== 00001000 3\na\nb\n=== 00001040 failed trap, x\n")? == [FIRST]
+    assert entries("=== 00001000 3\na\nb\n=== 00001040 1\nc\n")? == [FIRST, SECOND]
+    for wrong in ["=== 00001000 4\na\nb\n", "=== 00001000 1\na\n=== 00001000 1\na\n", "=== 00001000 x\na\n", "a\n"] { assert (try entries(wrong)).is_err() }
+}

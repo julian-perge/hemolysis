@@ -1,0 +1,227 @@
+namespace replay
+
+// The recorded questions over MCP. The client here knows only what the server says about its tools, so it also tests their schemas.
+
+/// Questions that no agent has recorded: the other commands, long answers and requests that are wrong.
+priv const MORE: [str; 27] = [
+    "info", "data", "data NtCreate", "data --labels Direct --limit 3", "pcode 0x000974E0", "pcode --high 0x000974E0", "pcode 0x00500000",
+    "dec --bare SetLoadBarProgress", "dec 0x000974E0 Nobody 0x000974E6", "dec 0x00500000", "func Nobody", "refs --from 0x000974E0", "strings --by-func LoadBar", "strings \"no such text\"",
+    "check", "check --limit 1", "export SCRATCH", "export SCRATCH --only text.obj,strings.tsv", "export SCRATCH/file --only text.obj",
+    "find ins mov \"-0x4]\" --limit 3", "find bytes 5", "funcs --gaps --limit 3", "mem 0x00500000 0x00011000 --as words,hex", "mem 0xZZ", "dis --around 1 --len 1 0x00011000",
+    // More than one answer of MCP holds.
+    "find ins mov --limit 5000", "dis 0x00011000 --len 60000",
+]
+
+/// Stands for a folder of the run.
+priv const SCRATCH: str = "SCRATCH"
+
+/// The most bytes of the first text of an answer, as pkg/commands/mcp has it.
+priv const MOST: u64 = 40_000
+
+priv struct Client { child: std.sys.IoChild, seen: std.bytes.Bytes, tools: std.json.Value }
+priv struct Told { texts: Vec<str>, is_error: bool, took: f64 }
+
+priv fn Client.send(mut c: Client, id: u64, method: str, params: str) fails { Unreadable } { c.write("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params}\n")? }
+priv fn Client.write(mut c: Client, line: str) fails { Unreadable } { c.child.write_all(line) catch { std.sys.IoError { kind, .. } => fail Unreadable { why: "the server does not read: ${kind.message()}" } } }
+
+/// The next answer and its number.
+priv fn Client.next(mut c: Client) -> (u64, std.json.Value) fails { Unreadable } {
+    loop {
+        let end = std.bytes.find_byte(c.seen, 0, c.seen.len(), '\n')
+        if end < c.seen.len() {
+            let line = std.text.from_utf8_lossy(c.seen.view_of()[..end])
+            c.seen.consume(end + 1)
+            let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => fail Unreadable { why: "stdout has a line that is no message: ${check.excerpt(line, 0)}" } }
+            if part(v, "jsonrpc")?.as_str() != .Some("2.0") { fail Unreadable { why: "stdout has a line that is no message: ${check.excerpt(line, 0)}" } }
+            if v.get_view("error") is .Some(e) { fail Unreadable { why: "the server refuses: ${e.encode()}" } }
+            return (part(v, "id")?.as_u64() ?? 0, part(v, "result")?)
+        }
+        if (c.child.read_stdout_some(mut c.seen) ?? 0) == 0 { fail Unreadable { why: "the server is gone" } }
+    }
+}
+
+priv fn Client.start(hemo: str) -> Client needs { std.sys.Process } fails { Unreadable, std.sys.IoError } {
+    let how = std.sys.command(hemo)
+    how.args = ["mcp"]
+    let child = std.sys.spawn_io(how, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+    let c = Client { child: move child, seen: std.bytes.Bytes.new(), tools: .Null }
+    let r = try {
+        c.send(1, "initialize", "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"replay\",\"version\":\"0\"}}")?
+        let _ = c.next()?
+        c.write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+        c.send(2, "tools/list", "{}")?
+        c.tools = part(c.next()?.1, "tools")?
+    }
+    if r is .Err(e) { let Client { child, .. } = move c; child.abort(); fail e }
+    c
+}
+
+/// The schema of a tool.
+priv fn schema_of(tools: std.json.Value, name: str) -> std.json.Value fails { Unreadable } {
+    if tools is .List(all) { for t in all.view_of() { if text(t, "name")? == name { return part(t, "inputSchema")? } } }
+    fail Unreadable { why: "there is no tool $name" }
+}
+
+/// The arguments of a call for a command line. Words without a name belong to the field "at", or else to the fields for texts in their order.
+pub fn call_of(schema: std.json.Value, line: str) -> str fails { Unreadable } {
+    let .Object { keys, values } = part(schema, "properties")? else { fail Unreadable { why: "the schema has no properties" } }
+    let given: Map<str, Vec<str>> = Map.new()
+    let all = words(line)
+    let i: u64 = 1
+    while i < all.len() {
+        let w = all[i].clone()
+        i += 1
+        if w.starts_with("--") {
+            let .Some(k) = keys.view_of().find_index({ n => n == w[2..] }) else { fail Unreadable { why: "the schema has no ${w[2..]}, for $line" } }
+            if text(values[k], "type")? == "boolean" { given.insert(keys[k].clone(), ["true"]); continue }
+            if i == all.len() { fail Unreadable { why: "$w has no value in $line" } }
+            given.insert(keys[k].clone(), if text(values[k], "type")? == "array" { all[i].split(",") } else { [all[i].clone()] })
+            i += 1
+            continue
+        }
+        if keys.view_of().any({ n => n == "at" }) { given.push_entry("at", w); continue }
+        let free: Option<str> = .None
+        for k in 0..keys.len() { if free.is_none() && text(values[k], "type")? == "string" && !given.contains(keys[k]) { free = .Some(keys[k].clone()) } }
+        let .Some(name) = free else { fail Unreadable { why: "no field is left for '$w' in $line" } }
+        given.insert(name, [w])
+    }
+    let out: Vec<str> = []
+    for k in 0..keys.len() {
+        let .Some(v) = given.get_cloned(keys[k]) else { continue }
+        let value = match text(values[k], "type")? { "array" => std.json.encode(v), "string" => std.json.encode(v[0]), _ => v[0].clone() }
+        out.push("${std.json.encode(keys[k])}:$value")
+    }
+    "{\"name\":${std.json.encode(all[0])},\"arguments\":{${std.text.join(out, ",")}}}"
+}
+
+/// Ask everything, with some questions at the same time. The answers are in the order of the questions.
+priv fn Client.ask(mut c: Client, lines: Vec<str>, at_once: u64) -> Vec<Told> needs { std.sys.Clock } fails { Unreadable } {
+    let (sent, from): (u64, Vec<u64>) = (0, [])
+    let out: Vec<Option<Told>> = [.None for _ in 0..lines.len()]
+    for n in 0..lines.len() {
+        while sent < lines.len() && sent < n + at_once {
+            let params = call_of(schema_of(c.tools, words(lines[sent])[0])?, lines[sent])?
+            from.push(std.sys.Clock.now())
+            c.send(sent + FIRST, "tools/call", params)?
+            sent += 1
+        }
+        let (id, v) = c.next()?
+        if id < FIRST || id - FIRST >= sent || out[id - FIRST].is_some() { fail Unreadable { why: "nobody asked question $id" } }
+        out[id - FIRST] = .Some(Told { texts: [text(t, "text")? for t in list(v, "content")?], is_error: v.get_view("isError") is .Some(.Bool(true)), took: (std.sys.Clock.now() - from[id - FIRST]).to_f64() / 1_000_000.0 })
+    }
+    [x.clone() ?? Told { texts: [], is_error: true, took: 0.0 } for x in out]
+}
+/// The number of the first question.
+priv const FIRST: u64 = 10
+
+/// One client from its start to the end of its server, which has to end by itself.
+priv fn session(hemo: str, lines: Vec<str>, at_once: u64) -> (Vec<str>, Vec<Told>) needs { std.sys.Process, std.sys.Clock } fails { Unreadable } {
+    try {
+        let c = Client.start(hemo)?
+        let names = try { [text(t, "name")? for t in (if c.tools is .List(all) { all.view_of().to_vec() } else { [] })] }
+        let r = try c.ask(lines, at_once)
+        let Client { child, .. } = move c
+        let end = child.close()?
+        if !(end.status is .Code(0)) { fail Unreadable { why: "the server does not end with exit code 0" } }
+        (names?, r?)
+    } catch { std.sys.IoError { path, kind, .. } => fail Unreadable { why: "$path: ${kind.message()}" }, _ => ? }
+}
+priv fn sessions(hemo: str, clients: u64, lines: Vec<str>, at_once: u64) -> Vec<(Vec<str>, Vec<Told>)> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Unreadable } {
+    let all = std.tasks.for_n_bounded(clients, clients) { _ => try session(hemo, lines, at_once) }
+    [x? for x in move all]
+}
+
+/// How old the facts are is another number a second later.
+priv fn ageless(s: str) -> str {
+    let out: Vec<str> = []
+    for l in s.split("\n") { out.push(if l.starts_with("facts ") && (try l.find(" old, made")) is .Ok(i) { "facts${l[i..]}" } else { l.clone() }) }
+    std.text.join(out, "\n")
+}
+
+/// What is wrong with an answer over MCP, when the shell says `o`.
+pub fn unlike(o: std.sys.Output, told: Told) -> Option<str> {
+    let (out, errors) = (ageless(o.stdout), o.stderr.trim_end())
+    let texts = [ageless(t) for t in told.texts]
+    let wanted: Vec<str> = []
+    if out.len() > MOST {
+        if texts.is_empty() || !out.starts_with(texts[0]) || !texts[0].ends_with("\n") { return .Some("the cut text is not the beginning of the shell's") }
+        let next = out[texts[0].len()..].find("\n") ?? 0
+        if texts[0].len() > MOST || texts[0].len() + next + 1 <= MOST { return .Some("${texts[0].len()} bytes are not all lines that fit") }
+        wanted.push(texts[0].clone())
+    } else if !out.is_empty() { wanted.push(out.clone()) }
+    if !errors.is_empty() { wanted.push(errors) }
+    if out.len() > MOST {
+        let last = if texts.is_empty() { "" } else { texts[texts.len() - 1].clone() }
+        if !last.contains("cut") || !last.contains(" ${out.len()} bytes") && !last.contains(" ${o.stdout.len()} bytes") { return .Some("no text says that the answer is cut, and how long it is") }
+        wanted.push(last)
+    }
+    if texts != wanted {
+        let (a, b) = (std.text.join(wanted, "|"), std.text.join(texts, "|"))
+        let at = check.before_difference(a, b)
+        return .Some("the texts differ\n    shell ${check.excerpt(a, at)}\n    MCP   ${check.excerpt(b, at)}")
+    }
+    let failed = out.is_empty() || o.status is .Code(2) || o.status is .Code(3)
+    if told.is_error != failed { return .Some("isError is ${told.is_error}, and the shell ends with ${if o.status is .Code(n) { "$n" } else { "no exit code" }}") }
+    .None
+}
+
+priv fn median(took: Vec<f64>) -> str {
+    let t = took.clone()
+    t.sort_by { x, y => if x < y { .Less } else { if x > y { .Greater } else { .Equal } } }
+    whole(std.perf.stats.median_sorted(t))
+}
+
+/// Ask all questions in the shell and over MCP. The clients come first, so with an empty cache they start with nothing.
+priv fn ask_mcp(r: Request) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Unreadable, std.sys.IoError } {
+    let _ = files()?
+    let (hemo, clients, plant, jobs) = (r.hemo.clone(), r.clients, r.plant.clone(), r.jobs)
+    let seen: Set<str> = Set.new()
+    let rows = read("proto/usage/replay.tsv")?.lines()
+    for l in rows.slice(1, rows.len()) { for q in (l.split("\t").get_cloned(1) ?? "").split(" ; ") { let _ = seen.insert(q.clone()) } }
+    let recorded = seen.len()
+    let scratch = std.test.TempDir.with_prefix("hemo-mcp")?
+    defer std.test.TempDir.close_quiet(move scratch)
+    let folder = std.test.TempDir.path(scratch).replace("\\", "/")
+    std.sys.write_text("$folder/file", "no folder")?
+    for q in MORE { let _ = seen.insert(q.replace(SCRATCH, folder)) }
+    let lines = seen.items()
+    let got = sessions(hemo, clients, lines, std.num.max(jobs / clients, 1))?
+    let shell = std.sys.run_batch([{ let c = std.sys.command(hemo); c.args = in_shell(q); c } for q in lines], jobs)?
+    let (good, planted) = (true, !plant.is_empty())
+    for name in got[0].0 { if !lines.any({ q => q == name || q.starts_with("$name ") }) { say("no question is about the tool $name")?; good = false } }
+    let (equal, cut, took): (u64, u64, Vec<f64>) = (0, 0, [])
+    let bad: Vec<str> = []
+    for k in 0..got.len() { for i in 0..lines.len() {
+        let told = got[k].1[i].clone()
+        if planted && lines[i].starts_with("$plant ") && !told.is_error { told.texts[0].push(" "); planted = false }
+        took.push(told.took)
+        if unlike(shell[i], told) is .Some(why) { bad.push("`${check.excerpt(lines[i], 0)}` of client ${k + 1}: $why") } else { equal += 1; if shell[i].stdout.len() > MOST { cut += 1 } }
+    } }
+    say("mcp: $clients client${if clients == 1 { "" } else { "s" }} with ${lines.len()} questions each, $recorded of them recorded: $equal answers equal those of the shell, $cut of them cut, ${bad.len()} different. ${median(took)} ms for one, median, with ${std.num.max(jobs / clients, 1)} at once for each client")?
+    for i in 0..std.num.min(bad.len(), if r.all { bad.len() } else { SHOWN }) { say("  ${bad[i]}")? }
+    if planted { say("there was nothing to plant in $plant")?; return 2 }
+    if good && bad.is_empty() { 0 } else { 1 }
+}
+/// The words for the shell. A text that begins with "-" stands behind "--".
+priv fn in_shell(line: str) -> Vec<str> {
+    let all = words(line)
+    if !all.any({ w => w.starts_with("-") && !w.starts_with("--") }) { return all }
+    let (options, rest): (Vec<str>, Vec<str>) = ([all[0].clone()], [])
+    let i: u64 = 1
+    while i < all.len() { if all[i].starts_with("--") { options.push("${all[i]}=${all[i + 1]}"); i += 2 } else { rest.push(all[i].clone()); i += 1 } }
+    options.push("--")
+    options.append_move(move rest)
+    options
+}
+
+/// The time of one call, 50 times by one client and then by 8 at once.
+priv fn speed_mcp(hemo: str, limit: str, line: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Unreadable, std.sys.IoError } {
+    let most = std.num.parse_f64(limit) catch { std.Malformed { .. } => fail Unreadable { why: "'$limit' is no number of milliseconds" } }
+    let lines = [line.clone() for _ in 0..50]
+    let _ = session(hemo, [line.clone()], 1)?
+    let one = [t.took for t in session(hemo, lines, 1)?.1]
+    let eight: Vec<f64> = []
+    for s in sessions(hemo, 8, lines, 1)? { for t in s.1 { eight.push(t.took) } }
+    say("hemo mcp, $line: ${median(one)} ms, median of 50, and ${median(eight)} ms with 8 clients at once")?
+    if (std.num.parse_f64(median(one)) ?? most) < most { 0 } else { 1 }
+}

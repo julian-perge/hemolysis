@@ -1,0 +1,52 @@
+namespace program.engine
+
+// The records of a text whose lines are found but not read, as facts on demand.
+
+impl Records for program.Index {
+    fn shared(r: Self) -> program.Program fails { Failed } {
+        let p = program.Program {}
+        for i in 0..r.lines.len() {
+            match r.lines[i].kind {
+                .Core | .Options | .Block | .Type | .Flow => r.add(i, mut p) catch { program.Bad { line, why } => fail Failed { why: "line $line: $why" } },
+                _ => {}
+            }
+        }
+        p
+    }
+    fn place(r: Self, at: u64) -> Option<str> fails { Failed } {
+        let k = program.position(r.places.len(), at) { k => r.lines[r.places[k]].at }
+        if k == r.places.len() || r.lines[r.places[k]].at != at { return .None }
+        let p = program.Program {}
+        r.add(r.places[k].to_u64(), mut p) catch { program.Bad { line, why } => fail Failed { why: "line $line: $why" } }
+        .Some(p.places[0].1.clone())
+    }
+    fn bodies(r: Self) -> Vec<program.Span> fails { Failed } {
+        let out: Vec<program.Span> = []
+        for i in r.functions { out.append_copy(r.body(i.to_u64()) catch { program.Bad { line, why } => fail Failed { why: "line $line: $why" } }) }
+        out
+    }
+    fn take(r: Self, first: u64, last: u64, mut read: Read, mut p: program.Program) -> u64 fails { Failed } {
+        take_records(r, first, last, mut read, mut p) catch { program.Bad { line, why } => fail Failed { why: "line $line: $why" } }
+    }
+}
+
+priv fn take_records(x: program.Index, first: u64, last: u64, mut read: Read, mut p: program.Program) -> u64 fails { program.Bad } {
+    let end = first
+    for i in around(x, x.symbols, first, last, mut end)? { if read.add(.Symbol, x.lines[i].at) { x.add(i.to_u64(), mut p)? } }
+    for i in around(x, x.functions, first, last, mut end)? { if read.add(.Function, x.lines[i].at) { x.add(i.to_u64(), mut p)? } }
+    for i in around(x, x.undefined, first, last, mut end)? { read.add_undefined(program.Span { first: x.lines[i].at, last: x.last(i.to_u64())? }, first, last, mut p) }
+    end
+}
+/// Of the lines in `list`, the one that begins at `first` or before it, if it reaches so far, and all that begin after it up to `last`.
+priv fn around(x: program.Index, list: Vec<u32>, first: u64, last: u64, mut end: u64) -> Vec<u32> fails { program.Bad } {
+    let wanted: Vec<u32> = []
+    let k = program.position(list.len(), first + 1) { i => x.lines[list[i]].at }
+    if k > 0 { let to = x.last(list[k - 1].to_u64())?; if to >= first { wanted.push(list[k - 1]); end = std.num.max(end, to) } }
+    while k < list.len() && x.lines[list[k]].at <= last { wanted.push(list[k]); k += 1 }
+    wanted
+}
+
+/// Add the bytes of `s` that lie at `first` to `last`. Each is a symbol.
+pub fn Read.add_undefined(mut r: Read, s: program.Span, first: u64, last: u64, mut p: program.Program) {
+    for b in std.num.max(first, s.first)..std.num.min(s.last, last) + 1 { if r.add(.Undefined, b) { p.undefined.push(program.Span { first: b, last: b }) } }
+}

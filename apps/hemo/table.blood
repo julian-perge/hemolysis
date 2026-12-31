@@ -1,0 +1,12 @@
+namespace hemo
+
+/// All commands, in the order of the help. The shell and MCP make theirs from this table. A package of commands adds one line.
+priv fn table() -> Vec<commands.Command> {
+    let all = commands.all()
+    all.append_move(commands.code.all())
+    all.append_move(commands.dec.all())
+    all.append_move(commands.check.all())
+    all.append_move(commands.export.all())
+    all.append_move(commands.mcp.all())
+    all
+}

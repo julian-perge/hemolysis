@@ -1,0 +1,6 @@
+Package {
+    name: "replay"
+    entry: "replay.main"
+    caps: [.Fs, .Stdio, .Env, .Process, .Clock, .Scheduler]
+    deps: [Dep { name: "differences", caps: [.Fs] }, Dep { name: "xbe", caps: [] }, Dep { name: "names", caps: [] }]
+}

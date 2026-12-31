@@ -1,0 +1,147 @@
+namespace labels
+
+// The names at 0x10000000 and above are those that Ghidra 12.2 gave to the same data. apps/delink-tables/ghidra_scripts/PlantedNames.java makes it.
+// The others are of default.xbe.
+
+priv const T: u64 = 0x1000_0000
+
+/// One datum with these bytes.
+priv fn datum(at: u64, bytes: [u8], move ty: delink.Type) -> delink.Input {
+    delink.Input {
+        memory: listing.Image { sections: [listing.Section { start: at, size: bytes.len(), data: bytes.to_vec() }] },
+        data: [delink.Data { at, size: bytes.len().to_u32(), ty: move ty }],
+    }
+}
+priv fn of(name: str) -> delink.Type { .Plain(name.clone()) }
+priv fn array(count: u32, move ty: delink.Type) -> delink.Type { .Array { count, of: Box.new(move ty) } }
+priv fn pair() -> delink.Type {
+    .Struct { name: "pair", fields: [
+        delink.Field { name: "bytes", offset: 0, size: 4, ty: array(4, of("byte")) }, delink.Field { name: "count", offset: 4, size: 4, ty: of("dword") },
+    ] }
+}
+priv fn refer(mut p: delink.Input, from: u64, to: u64, kind: analysis.Reference.Kind) {
+    p.references.push(analysis.Reference { from, to: .Memory(to), operand: .Some(0), kind, source: .Analysis, primary: true })
+}
+/// The names of places that something reads.
+priv fn names(p: delink.Input, places: Vec<u64>) -> str {
+    let q = delink.Input { memory: listing.Image { sections: p.memory.sections.clone() }, references: p.references.clone(), labels: p.labels.clone(),
+        data: p.data.clone(), instructions: p.instructions.clone(), functions: p.functions.clone() }
+    for i in 0..places.len() { refer(mut q, 0x2000_0000 + i, places[i], .Data) }
+    q.sort()
+    let t = Tables.of(q)
+    std.text.join([name(t, at) for at in places], " ")
+}
+
+test "a text gives its first 32 characters, and what lies in it the rest" {
+    assert names(datum(T, b" a  b\x00c\xe9d\x00", of("string")), [T, T + 4]) == "s_a_b_c_d_10000000 s_b_c_d_10000000+4"
+    let long = datum(T + 0x20, b"abcdefghijklmnopqrstuvwxyz abcd efghijkl\x00", of("string"))
+    assert names(long, [T + 0x20, T + 0x3b]) == "s_abcdefghijklmnopqrstuvwxyz_abcd_e_10000020 s_abcd_efghijkl_10000020+0x1b"
+    long.labels.push(delink.Label { at: T + 0x20, name: "text" })
+    assert names(long, [T + 0x3b]) == "text+0x1b"
+    assert names(datum(T + 0x60, b"\x00\x00\x00\x00", of("string")), [T + 0x60, T + 0x62]) == "s__10000060 s__10000060+2"
+    assert names(datum(T + 0x70, b"a\x00 \x00b\x00\xe9\x00c\x00\x00\x00", of("unicode")), [T + 0x70, T + 0x72]) == "u_a_b_c_10000070 u_b_c_10000070+2"
+    assert names(datum(T + 0x90, b"x y\x00", of("TerminatedCString")), [T + 0x90]) == "s_x_y_10000090"
+    assert names(datum(T + 0xa0, b"x\x00 \x00y\x00\x00\x00", of("TerminatedUnicode")), [T + 0xa0]) == "u_x_y_100000a0"
+}
+
+test "letters, and an array of them up to the first zero" {
+    assert names(datum(T + 0xb0, b"A", of("char")), [T + 0xb0]) == "CHAR_A_100000b0"
+    assert names(datum(T + 0xb1, b"\x01", of("char")), [T + 0xb1]) == "CHAR_01h_100000b1"
+    assert names(datum(T + 0xc0, b"ab c\x00defghijk\x00", array(14, of("char"))), [T + 0xc0, T + 0xc1, T + 0xc4, T + 0xca]) ==
+        "s_ab_c_100000c0 s_b_c_100000c0+1 s__100000c0+4 s_ijk_100000c0+0xa"
+}
+
+test "the name of the type, or how the place is used" {
+    let zeros: [u8; 16] = [0; 16]
+    assert names(datum(T + 0x100, zeros[..4], of("dword")), [T + 0x100, T + 0x102]) == "DWORD_10000100 DWORD_10000100+2"
+    assert names(datum(T + 0x108, zeros[..4], of("undefined4")), [T + 0x108, T + 0x10b]) == "DAT_10000108 DAT_10000108+3"
+    assert names(datum(T + 0x130, zeros[..], array(16, of("undefined1"))), [T + 0x130, T + 0x13c]) == "null_ARRAY_10000130 null_ARRAY_10000130[12]"
+    assert names(datum(T + 0x160, zeros[..4], array(4, of("undefined"))), [T + 0x160]) == "ARRAY_10000160"
+    assert names(datum(T + 0x170, zeros[..4], of("float")), [T + 0x170]) == "FLOAT_10000170"
+    let p = delink.Input { memory: listing.Image {} }
+    refer(mut p, T + 1, T + 0x401, .Data)
+    refer(mut p, T + 2, T + 0x402, .Flow(.Jump))
+    refer(mut p, T + 3, T + 0x402, .Read)
+    refer(mut p, T + 4, T + 0x403, .Flow(.ConditionalJump))
+    refer(mut p, T + 5, T + 0x403, .Flow(.Call))
+    refer(mut p, T + 6, T + 0x404, .Indirection)
+    let t = Tables.of(p)
+    assert std.text.join([name(t, T + 0x400 + i) for i in 0..5], " ") == "UNK_10000400 DAT_10000401 LAB_10000402 SUB_10000403 DAT_10000404"
+}
+
+test "the inside of structures and arrays is named after its parts" {
+    let zeros: [u8; 16] = [0; 16]
+    assert names(datum(T + 0x110, zeros[..8], pair()), [T + 0x110, T + 0x112, T + 0x114, T + 0x116]) ==
+        "pair_10000110 pair_10000110.bytes[2] pair_10000110.count pair_10000110.count+2"
+    let pairs = datum(T + 0x120, zeros[..], array(2, pair()))
+    assert names(pairs, [T + 0x120, T + 0x12b, T + 0x12e]) == "pair_ARRAY_10000120 pair_ARRAY_10000120[1].bytes[3] pair_ARRAY_10000120[1].count+2"
+    pairs.labels.push(delink.Label { at: T + 0x120, name: "pairs" })
+    assert names(pairs, [T + 0x12b]) == "pairs[1].bytes[3]"
+    assert names(datum(T + 0x140, zeros[..8], array(2, array(2, of("word")))), [T + 0x140, T + 0x146, T + 0x147]) ==
+        "WORD_ARRAY_ARRAY_10000140 WORD_ARRAY_ARRAY_10000140[1][1] WORD_ARRAY_ARRAY_10000140[1][1]+1"
+    assert names(datum(T + 0x150, zeros[..8], array(2, .Pointer)), [T + 0x150, T + 0x154]) == "PTR_ARRAY_10000150 PTR_ARRAY_10000150[1]"
+}
+
+test "a pointer is named after what it leads to" {
+    let zeros: [u8; 256] = [0; 256]
+    let p = delink.Input { memory: listing.Image { sections: [listing.Section { start: T + 0x200, size: 0x180, data: zeros[..].to_vec() }] } }
+    for i in 0u64..13 { p.data.push(delink.Data { at: T + 0x200 + i * 4, size: 4, ty: .Pointer }) }
+    p.data.push(delink.Data { at: T + 0x300, size: 8, ty: pair() })
+    p.data.push(delink.Data { at: T + 0x310, size: 4, ty: of("undefined4") })
+    p.data.push(delink.Data { at: T + 0x330, size: 4, ty: array(1, .Pointer) })
+    p.labels.push(delink.Label { at: T + 0x340, name: "there", within: "some" })
+    for (from, to) in [(0x204u64, 0x204u64), (0x208, 0x20c), (0x20c, 0x208), (0x210, 0x214), (0x214, 0x310), (0x218, 0x311), (0x21c, 0x305), (0x224, 0x340),
+        (0x228, 0x341), (0x22c, 0x216), (0x230, 0x330), (0x330, 0x310)] { refer(mut p, T + from, T + to, .Data) }
+    for (at, want) in [
+        (0x200u64, "PTR_10000200"), (0x204, "PTR_LOOP_10000204"), (0x208, "PTR_LOOP_10000208"), (0x210, "PTR_PTR_10000210"), (0x214, "PTR_DAT_10000214"),
+        (0x218, "PTR_DAT_10000310+1_10000218"), (0x21c, "PTR_pair_10000300.count+1_1000021c"), (0x224, "PTR_there_10000224"), (0x228, "PTR_DAT_10000228"),
+        (0x22c, "PTR_PTR_1000022c"), (0x230, "PTR_PTR_10000230"),
+    ] { assert names(p, [T + at]) == want }
+    // To a function with a default name, and to one with another name.
+    let q = datum(0x2e415c, b"\xf0\x4b\x05\x00", .Pointer)
+    q.functions.push(delink.Function { entry: 0x54bf0, name: "FUN_00054bf0", body: [] })
+    refer(mut q, 0x2e415c, 0x54bf0, .Data)
+    assert names(q, [0x2e415c]) == "PTR_FUN_002e415c"
+    let r = datum(0x2f27e0, b"\x34\xf7\x21\x00", .Pointer)
+    r.functions.push(delink.Function { entry: 0x21f734, name: "__purecall", body: [] })
+    refer(mut r, 0x2f27e0, 0x21f734, .Data)
+    assert names(r, [0x2f27e0]) == "PTR___purecall_002f27e0"
+}
+
+test "places in code" {
+    let p = delink.Input { memory: listing.Image {}, instructions: [delink.Instruction { at: 0x12f43, length: 3 }] }
+    assert names(p, [0x12f43, 0x12f44]) == "LAB_00012f43 LAB_00012f43+1"
+    // Made up: a call to it, and a function there.
+    refer(mut p, 0x11000, 0x12f43, .Flow(.Call))
+    assert names(p, [0x12f43, 0x12f44]) == "SUB_00012f43 LAB_00012f43+1"
+    p.functions.push(delink.Function { entry: 0x12f43, name: "FUN_00012f43", body: [] })
+    assert names(p, [0x12f43, 0x12f44]) == "FUN_00012f43 FUN_00012f43+1"
+}
+
+test "only the primary label names a place" {
+    // Made up.
+    let p = delink.Input { memory: listing.Image {}, labels: [
+        delink.Label { at: 0x1000, name: "a", primary: false }, delink.Label { at: 0x1000, name: "b", within: "x::y" }, delink.Label { at: 0x1001, name: "c", primary: false },
+    ] }
+    assert names(p, [0x1000, 0x1001]) == "b DAT_00001001"
+}
+
+test "default names of functions" {
+    assert function_name(0x11010) == "FUN_00011010"
+    assert thunk_name("FUN_00012ca0", true) == "thunk_FUN_00012ca0"
+    assert thunk_name("_memmove", false) == "_memmove"
+    // Made up: a thunk of a thunk.
+    assert thunk_name("thunk_FUN_00012ca0", false) == "thunk_FUN_00012ca0"
+}
+
+test "one place in the forms path and in code" {
+    assert path("", "a") == "a" && path("x::y", "a") == "x::y::a"
+    assert in_code("", "LAB_00012f84", "FUN_00012f30") == "LAB_00012f84"
+    assert in_code("switchD_000110bc", "caseD_0", "FUN_00011010") == "switchD_000110bc_caseD_0"
+    assert in_code("GetCASVariable::override", "prt_19d0d_33cfa187", "GetCASVariable") == "override_prt_19d0d_33cfa187"
+    // Made up: a function with a namespace, its own label, and a label that another function holds.
+    assert in_code("x::f::override", "prt", "x::f") == "override_prt"
+    assert in_code("x::f", "a", "x::f") == "a"
+    assert in_code("x::f", "a", "x::ff") == "x_f_a"
+    assert in_code("x::f", "a", "") == "x_f_a"
+}

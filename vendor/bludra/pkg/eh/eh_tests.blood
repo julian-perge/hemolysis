@@ -1,0 +1,242 @@
+namespace eh
+
+priv const BASE: u64 = 0x14000_0000
+priv fn put(mut d: Vec<u8>, at: u64, list: [u32]) { for i in 0..list.len() { for k in 0..4u64 { d[at + 4 * i + k] = (list[i] >> (8 * k).to_u32()).to_u8() } } }
+/// A program of 1 KB with one function at 100, from there to 180: a block that catches from 110 to 130, and its handler at 190. The data is of version 3.
+priv fn program() -> ir.Env {
+    let env = ir.Env.blank()
+    env.arch.machine.code = 1
+    env.arch.machine.spaces = [proto.Space { name: "const", kind: .Constant, base: proto.Loc {}, base_full: proto.Loc {} }, proto.Space { name: "ram", kind: .Processor, base: proto.Loc {}, base_full: proto.Loc {} }].to_vec()
+    let d: Vec<u8> = Vec.filled(0x400, 0)
+    // The table of functions, and unwind data: a handler, one code for `sub rsp, 28h`.
+    put(mut d, 0x40, [0x100, 0x180, 0x80])
+    put(mut d, 0x80, [0x0001_0419, 0x4204, 0x1a0, 0x200])
+    put(mut d, 0x200, [0x1993_0522, 2, 0x240, 1, 0x260, 3, 0x280, 0x20, 0, 1])
+    put(mut d, 0x240, [0xffff_ffff, 0x198, 0, 0])
+    put(mut d, 0x260, [0, 0, 1, 1, 0x2a0])
+    put(mut d, 0x280, [0x100, 0xffff_ffff, 0x110, 0, 0x130, 0xffff_ffff])
+    put(mut d, 0x2a0, [0x40, 0, 0, 0x190, 0])
+    env.memory = ir.Memory { data: move d, zones: [ir.Zone { space: 1, first: BASE, len: 0x400, at: 0 }].to_vec() }
+    env.facts = ir.Facts { base: BASE, unwind: BASE + 0x40, unwinds: 1, starts: [0x100u32, 0x190].to_vec(), sizes: [0x80u32, 0x10].to_vec(), facts: [0u8, 0].to_vec() }
+    move env
+}
+
+test "blocks and states of a function, from version 3 of the data" {
+    let env = program()
+    let x = Data {}
+    assert x.read(env, BASE + 0x100) && x.kind is .Frame3 && x.depth == 0x28 && x.help == 0x20
+    assert x.tries.len() == 1 && x.catches.len() == 1 && x.catches[0].handler == BASE + 0x190 && x.catches[0].type == 0
+    assert x.unwinds[0].to == -1 && x.unwinds[0].action == BASE + 0x198 && x.unwinds[1].action == 0
+    // What counts is where a call comes back to.
+    assert x.state_at(BASE + 0x10f) == -1 && x.state_at(BASE + 0x110) == 0 && x.state_at(BASE + 0x130) == -1
+    assert x.block_at(BASE + 0x12f) == 0 && x.block_at(BASE + 0x130) == ir.NONE && x.block_at(BASE) == ir.NONE
+    assert has_handler(env, BASE + 0x100) && !has_handler(env, BASE + 0x190) && depth_of(env, BASE + 0x100) == .Some(0x28)
+    // A function that has no data.
+    assert !x.read(env, BASE + 0x190) && x.kind is .None && x.tries.is_empty()
+}
+test "data that makes no sense is refused as a whole" {
+    // A state that leads to a later one: unwinding would not end. A state that does not exist. A block whose handlers have none. More catches than any program has.
+    // A handler outside of the program. Tables that begin behind its end.
+    for x in [(0x240u64, 1u32), (0x28c, 7), (0x268, 9), (0x26c, 0x7fff_ffff), (0x2ac, 0x5000), (0x208, 0x3fe), (0x218, 0xffff_fff0), (0x204, 0xffff_ffff)] {
+        let env = program()
+        put(mut env.memory.data, x.0, [x.1])
+        let d = Data {}
+        assert !d.read(env, BASE + 0x100)
+        assert d.kind is .None && d.places.is_empty() && d.unwinds.is_empty()
+    }
+    // Places out of order are put in order.
+    let env = program()
+    put(mut env.memory.data, 0x280, [0x130, 0xffff_ffff, 0x110, 0, 0x100, 0xffff_ffff])
+    let d = Data {}
+    assert d.read(env, BASE + 0x100) && d.state_at(BASE + 0x118) == 0 && d.state_at(BASE + 0x140) == -1
+}
+test "packed numbers of version 4" {
+    let env = program()
+    for x in [([0x0au8, 0, 0, 0, 0], 5u64, 1u64), ([0xd1, 0x48, 0, 0, 0], 0x1234, 2), ([0x03, 0x00, 0x80, 0, 0], 0x10_0000, 3), ([0x07, 0, 0, 0x80, 0], 0x800_0000, 4), ([0x0f, 0x78, 0x56, 0x34, 0x12], 0x1234_5678, 5)] {
+        for i in 0..5u64 { env.memory.data[0x300 + i] = x.0[i] }
+        let p = packed(env, BASE + 0x300)
+        assert p.number(env) == x.1 && p.at == BASE + 0x300 + x.2 && !p.bad
+    }
+    let p = packed(env, BASE + 0x3ff)
+    env.memory.data[0x3ff] = 0x0f
+    let _ = p.number(env)
+    assert p.bad
+}
+test "going outwards from block to block ends" {
+    // Two blocks for the same states, without any for their handlers: neither is around the other.
+    let env = program()
+    put(mut env.memory.data, 0x20c, [2])
+    put(mut env.memory.data, 0x260, [0, 0, 0, 1, 0x2a0, 0, 0, 0, 1, 0x2a0])
+    put(mut env.memory.data, 0x218, [0x2c0])
+    put(mut env.memory.data, 0x2c0, [0x100, 0xffff_ffff, 0x110, 0, 0x130, 0xffff_ffff])
+    let x = Data {}
+    assert x.read(env, BASE + 0x100) && x.tries.len() == 2
+    assert x.around(0) == ir.NONE && x.around(1) == ir.NONE
+    // The same for `__try`: two blocks with two lines each, of which the later lines are around the other's first.
+    x.kind = .Scopes
+    x.tries = [Try { low: 0, high: 0, first: 0, count: 1 }, Try { low: 1, high: 1, first: 1, count: 1 }].to_vec()
+    x.scopes = [Scope { first: 0x10, end: 0x20, filter: 1, target: 0x90 }, Scope { first: 0x10, end: 0x20, filter: 1, target: 0xa0 }, Scope { first: 0x10, end: 0x30, filter: 1, target: 0xa0 }, Scope { first: 0x10, end: 0x30, filter: 1, target: 0x90 }].to_vec()
+    assert x.around(0) == ir.NONE && x.around(1) == ir.NONE
+    // One that really is around the first.
+    x.scopes[2].end = 0x40
+    assert x.around(0) == 1 && x.around(1) == ir.NONE
+}
+test "what a filter writes into the frame of its function" {
+    let env = program()
+    // At 190: push rbp; sub rsp,20h; mov rbp,rdx; mov [rbp+10h],rcx; mov dword [rbp+8],1; lea rdx,[rbp+18h]; call 198h..; mov [rcx],eax; add rsp,20h; pop rbp; ret
+    let code: [u8; 36] = [0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd5, 0x48, 0x89, 0x4d, 0x10, 0xc7, 0x45, 8, 1, 0, 0, 0, 0x48, 0x8d, 0x55, 0x18, 0xe8, 0, 0, 0, 0, 0x89, 0x01, 0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3]
+    for i in 0..code.len() { env.memory.data[0x190 + i] = code[i] }
+    env.facts.sizes[1] = 36
+    // Without a description of the processor nothing can be read, and nothing is claimed.
+    let u = Runner {}
+    assert u.frame_writes(env, BASE + 0x190, 0x28).is_empty()
+}
+test "a call behind an `if` in a handler puts its return address nowhere that counts" {
+    // `call 1000h` as the general decoder has it: the address goes to [rsp], and where RSP is nobody knows behind a call that may be skipped.
+    let c = sleigh.Pcode.new()
+    let env = program()
+    let v = sleigh.Var { offset: BASE + 0x105, space: 0, size: 8 }
+    store(mut c, env, register(env, 4), v)
+    assert !pushes(c)
+    one(mut c, num.CALL, sleigh.Var {}, v)
+    assert pushes(c)
+    // And a store of its own, `mov qword [rax], 0`, is none.
+    c.clear()
+    store(mut c, env, register(env, 0), v)
+    assert !pushes(c)
+}
+test "a handler that sets what another one asks says so" {
+    let w = ir.Weak {}
+    let flag = w.place(0x40, 1)
+    let g = w.put(ir.Tree { kind: .Place, v: flag.to_u64(), size: 1 })
+    let not = w.put(ir.Tree { kind: .Op, code: num.BOOL_NEGATE, size: 1, a: g })
+    let one = w.constant(1, 1)
+    let set = ir.Told { how: .Set, args: [g, one, ir.NONE, ir.NONE], count: 2 }
+    // State 4 writes the flag, 5 too but does not lead to 3, and 3 what only it reads itself.
+    let list = [ir.Told { state: 3, to: 7, action: 70, guard: not }, ir.Told { state: 3, action: 70, ..set }, ir.Told { state: 4, to: 8, action: 80 }, ir.Told { state: 4, action: 80, ..set }, ir.Told { state: 5, to: 9, action: 90 }, ir.Told { state: 5, action: 90, ..set }].to_vec()
+    // 4 leads to 3, and 5 past it.
+    let d = Data { kind: .Frame3, unwinds: [Unwind {}, Unwind {}, Unwind { to: 0 }, Unwind { to: 2 }, Unwind { to: 3 }, Unwind { to: 2 }].to_vec() }
+    assert d.runs_after(3, 4) && d.runs_after(0, 4) && !d.runs_after(4, 3) && !d.runs_after(3, 5) && !d.runs_after(3, 3)
+    let u = Runner {}
+    let told = list.clone()
+    u.settle(d, true, w, mut told)
+    assert told.len() == 4 && told[0].to == 7 && told[1].to == 8 && told[2].how is .Set && told[3].to == 9
+    // For the older engine it is only named.
+    told = list.clone()
+    u.settle(d, false, w, mut told)
+    assert told.len() == 3 && told[0].how is .Call && told[1].how is .Handler && told[1].to == 80 && told[2].to == 9
+    // Nobody knows what it writes; or it asked the place before and calls with that later: then `Handler`, and behind it what is written.
+    told = list.clone()
+    told[3].args[1] = ir.NONE
+    u.settle(d, true, w, mut told)
+    assert told.len() == 4 && told[1].how is .Handler && told[2].how is .Set && told[2].state == 4
+    told = list.clone()
+    told.truncate(5)
+    told[4] = ir.Told { state: 4, to: 6, action: 80, args: [g, ir.NONE, ir.NONE, ir.NONE], count: 1 }
+    u.settle(d, true, w, mut told)
+    assert told.len() == 3 && told[1].how is .Handler && told[2].how is .Set
+}
+test "what a handler writes to a fixed address is said, unless it asked that before" {
+    let w = ir.Weak {}
+    let g = w.put(ir.Tree { kind: .Cell, v: 0x1_4000_3000, size: 8 })
+    let set = ir.Told { how: .Set, state: 0, action: 70, args: [g, w.constant(0, 8), ir.NONE, ir.NONE], count: 2 }
+    let d = Data { kind: .Frame3, unwinds: [Unwind {}].to_vec() }
+    let u = Runner {}
+    let told = [ir.Told { to: 7, action: 70, args: [g, ir.NONE, ir.NONE, ir.NONE], count: 1 }, set].to_vec()
+    u.settle(d, true, w, mut told)
+    assert told.len() == 2 && told[0].to == 7 && told[1].how is .Set
+    told = [set, ir.Told { to: 7, action: 70, args: [g, ir.NONE, ir.NONE, ir.NONE], count: 1 }].to_vec()
+    u.settle(d, true, w, mut told)
+    assert told[0].how is .Handler && told[0].to == 70
+    told = [set].to_vec()
+    u.settle(d, false, w, mut told)
+    assert told.len() == 1 && told[0].how is .Handler
+}
+test "landing pads that end the program and those that only destroy" {
+    let env = program()
+    // At 140: `bl` to who ends the program. At 150: a destructor, then `bl` to who goes on with the exception.
+    put(mut env.memory.data, 0x140, [0x9400_0074])
+    put(mut env.memory.data, 0x150, [0x9400_0074, 0x9400_006b])
+    // Calls from 4 on: pad 40 with `catch (...)`, pad 50, no pad. The types have four bytes each.
+    let table: [u8; 23] = [0xff, 3, 20, 1, 12, 4, 4, 0x40, 1, 8, 4, 0x50, 0, 12, 4, 0, 0, 1, 0, 0, 0, 0, 0]
+    for i in 0..23u64 { env.memory.data[0x300 + 0x20 + i] = table[i] }
+    env.facts.pads = [(BASE + 0x100, BASE + 0x320)].to_vec()
+    env.facts.library.roles = [(BASE + 0x300, ir.role.RESUME), (BASE + 0x310, ir.role.TERMINATE)].to_vec()
+    let v: Vec<(u64, u64, u8)> = []
+    assert leaving(env, BASE + 0x100, mut v) && v.len() == 3
+    assert v[0] == (BASE + 0x104, BASE + 0x108, ir.pad.ENDS) && v[1] == (BASE + 0x108, BASE + 0x10c, ir.pad.DESTROYS) && v[2].2 == ir.pad.PASSES
+    assert pad_at(env, BASE + 0x100, BASE + 0x108) == .Some((BASE + 0x150, 0)) && pad_at(env, BASE + 0x100, BASE + 0x110) is .None
+    // The same through a jump that the linker put in between, `b` or the longer one, though nobody comes back from there.
+    env.facts.dead = [BASE + 0x300, BASE + 0x310, BASE + 0x380].to_vec()
+    put(mut env.memory.data, 0x154, [0x9400_008b])
+    put(mut env.memory.data, 0x380, [0x17ff_ffe0])
+    assert role_of(env, BASE + 0x380) == ir.role.RESUME && leaving(env, BASE + 0x100, mut v) && v[1].2 == ir.pad.DESTROYS
+    put(mut env.memory.data, 0x380, [0x9000_0010, 0x910c_0210, 0xd61f_0200])
+    assert role_of(env, BASE + 0x380) == ir.role.RESUME && leaving(env, BASE + 0x100, mut v) && v[1].2 == ir.pad.DESTROYS
+    put(mut env.memory.data, 0x380, [0x17ff_ffe4])
+    assert role_of(env, BASE + 0x380) == ir.role.TERMINATE && leaving(env, BASE + 0x100, mut v) && v[1].2 == ir.pad.ENDS
+    // Two jumps in a row.
+    put(mut env.memory.data, 0x380, [0x17ff_ffe0])
+    put(mut env.memory.data, 0x390, [0x17ff_fffc])
+    put(mut env.memory.data, 0x154, [0x9400_008f])
+    assert role_of(env, BASE + 0x390) == ir.role.RESUME && leaving(env, BASE + 0x100, mut v) && v[1].2 == ir.pad.DESTROYS
+    // Who begins to catch and who ends it, behind a jump; then the end of the program is the next call or not.
+    env.facts.library.roles = [(BASE + 0x2e0, ir.role.END), (BASE + 0x2f0, ir.role.BEGIN), (BASE + 0x300, ir.role.RESUME), (BASE + 0x310, ir.role.TERMINATE)].to_vec()
+    put(mut env.memory.data, 0x3a0, [0x17ff_ffd4])
+    put(mut env.memory.data, 0x3b0, [0x17ff_ffcc])
+    put(mut env.memory.data, 0x3c0, [0x17ff_ffd4])
+    assert role_of(env, BASE + 0x3a0) == ir.role.BEGIN && role_of(env, BASE + 0x3b0) == ir.role.END && role_of(env, BASE + 0x3c0) == ir.role.TERMINATE
+    put(mut env.memory.data, 0x140, [0x9400_0098, 0x9400_009f])
+    assert leaving(env, BASE + 0x100, mut v) && v[0].2 == ir.pad.ENDS
+    put(mut env.memory.data, 0x144, [0x9400_009b, 0xd65f_03c0])
+    assert !leaving(env, BASE + 0x100, mut v)
+    put(mut env.memory.data, 0x140, [0x9400_0098, 0x9400_009f])
+    // With a type, or with a list of those that may pass, it is one that catches.
+    env.memory.data[0x320 + 19] = 1
+    assert !leaving(env, BASE + 0x100, mut v)
+    env.memory.data[0x320 + 19] = 0
+    env.memory.data[0x320 + 17] = 0x7f
+    assert !leaving(env, BASE + 0x100, mut v) && !leaving(env, BASE + 0x190, mut v)
+}
+test "a handler ends the program only if no condition stands before that call" {
+    let env = program()
+    env.arch.machine.unique = 3
+    env.arch.machine.stack = 4
+    env.facts.target = ir.Place { space: 2, offset: 0 }
+    env.facts.dead = [BASE + 0x300].to_vec()
+    // sub rsp, 28h; cmp byte [rdx + 20h], 0; je over the call; call 300, which never returns; add rsp, 28h; ret
+    let c: [u8; 20] = [0x48, 0x83, 0xec, 0x28, 0x80, 0x7a, 0x20, 0, 0x74, 5, 0xe8, 0x31, 0xff, 0xff, 0xff, 0x48, 0x83, 0xc4, 0x28, 0xc3]
+    for i in 0..20u64 { env.memory.data[0x3c0 + i] = c[i] }
+    let u = Runner {}
+    let w = ir.Weak {}
+    let told: Vec<ir.Told> = []
+    u.tell(env, 0x38, 0, Unwind { to: -1, action: BASE + 0x3c0 }, mut w, mut told)
+    assert told.len() == 1 && !(told[0].how is .Ends)
+    // Without the jump it does so each time.
+    env.memory.data[0x3c8] = 0x90
+    env.memory.data[0x3c9] = 0x90
+    told.clear()
+    u.tell(env, 0x38, 0, Unwind { to: -1, action: BASE + 0x3c0 }, mut w, mut told)
+    assert told.len() == 1 && told[0].how is .Ends
+}
+test "a handler that destroys something under a condition and then ends the program each time" {
+    let env = program()
+    env.arch.machine.unique = 3
+    env.arch.machine.stack = 4
+    env.facts.target = ir.Place { space: 2, offset: 0 }
+    env.facts.dead = [BASE + 0x300].to_vec()
+    // sub rsp, 28h; cmp byte [rdx + 20h], 0; je over the next two; lea rcx, [rdx + 30h]; call 100, a destructor; call 300, which never returns
+    let c: [u8; 24] = [0x48, 0x83, 0xec, 0x28, 0x80, 0x7a, 0x20, 0, 0x74, 9, 0x48, 0x8d, 0x4a, 0x30, 0xe8, 0x2d, 0xfd, 0xff, 0xff, 0xe8, 0x28, 0xff, 0xff, 0xff]
+    for i in 0..24u64 { env.memory.data[0x3c0 + i] = c[i] }
+    let u = Runner {}
+    let w = ir.Weak {}
+    let told: Vec<ir.Told> = []
+    u.tell(env, 0x38, 0, Unwind { to: -1, action: BASE + 0x3c0 }, mut w, mut told)
+    assert told.len() == 2 && told[0].how is .Call && told[0].to == BASE + 0x100 && told[0].guard != ir.NONE && told[1].how is .Ends
+    // What is loaded for it behind the condition is its argument: then nobody says that it ends the program.
+    let more: [u8; 9] = [0x48, 0x8d, 0x4a, 0x30, 0xe8, 0x24, 0xff, 0xff, 0xff]
+    for i in 0..9u64 { env.memory.data[0x3d3 + i] = more[i] }
+    told.clear()
+    u.tell(env, 0x38, 0, Unwind { to: -1, action: BASE + 0x3c0 }, mut w, mut told)
+    assert !(told.any { x => x.how is .Ends })
+}

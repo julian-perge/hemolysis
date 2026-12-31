@@ -1,0 +1,118 @@
+/// The reference: Ghidra's output in the folder `m0` of the setting `ref`.
+namespace dev
+
+/// The SHA-256 of each file below a folder, as `shasum` writes them.
+priv fn hashes(folder: str) -> str needs { Machine } fails { kit.Problem } {
+    let out = ""
+    for name in files_in(folder)? { out.push("${sha256(kit.files.read("$folder/$name")?)}  $name\n") }
+    out
+}
+
+/// One row for each file but those in the two large folders, which c.sha256 and units.sha256 hold.
+priv fn reference_table(folder: str) -> str needs { Machine } fails { kit.Problem } {
+    let out = "name\trows\tbytes\tsha256\n"
+    for name in files_in(folder)? {
+        if name.starts_with("c/") || name.starts_with("build/target/units/") { continue }
+        let bytes = kit.files.read("$folder/$name")?
+        let rows = if name.ends_with(".obj") { "-" } else { "${line_count(bytes)}" }
+        out.push("$name\t$rows\t${bytes.len()}\t${sha256(bytes)}\n")
+    }
+    out
+}
+
+priv fn sorted_lines(move lines: Vec<str>) -> str {
+    lines.sort()
+    let out = ""
+    for line in lines { out.push("$line\n") }
+    out
+}
+
+/// Whether the parts of the reference fit together: the hashes, the names of the functions, and a file of C for each function with code.
+priv fn is_whole(folder: str) -> bool needs { Machine } fails { kit.Problem } {
+    let hashed = kit.files.read_text("$folder/c.sha256")?
+    let good = same("the files in c/", std.bytes.of_str(hashed), std.bytes.of_str(hashes("$folder/c")?))?
+    good = same("the files in build/target/units/", kit.files.read("$folder/units.sha256")?, std.bytes.of_str(hashes("$folder/build/target/units")?))? && good
+    let (code, starts): (Vec<str>, Vec<str>) = ([], [])
+    for line in kit.files.read_text("$folder/functions.tsv")?.lines() {
+        let cells = line.split("\t")
+        if cells[0].starts_with("EXTERNAL:") { continue }
+        code.push("${cells[0]}\t${cells[1]}")
+        starts.push(cells[0].clone())
+    }
+    let names: Vec<str> = []
+    for line in kit.files.read_text("$folder/symbols.txt")?.lines() {
+        let cells = line.split("\t")
+        if cells.len() > 3 && cells[1] == "function" { names.push("${std.text.ascii_lower_str(cells[0][2..].clone())}\t${cells[3]}") }
+    }
+    good = same("names of functions, symbols.txt and functions.tsv", std.bytes.of_str(sorted_lines(move names)), std.bytes.of_str(sorted_lines(move code)))? && good
+    // A hash, two spaces, and the name.
+    let files = [line[66..].clone().replace(".c", "") for line in hashed.lines()]
+    same("functions with code and files in c/", std.bytes.of_str(sorted_lines(move starts)), std.bytes.of_str(sorted_lines(move files)))? && good
+}
+
+/// Whether the folder `name` of `ref` is the reference that docs/reference.tsv describes.
+priv fn is_reference(set: settings.Settings, name: str) -> u8 needs { Machine } fails { kit.Problem } {
+    let folder = "${set.reference.value}/$name"
+    let good = is_whole(folder)?
+    let list = kit.files.read("${set.root}/docs/reference.tsv")?
+    good = same("files and docs/reference.tsv", list, std.bytes.of_str(reference_table(folder)?))? && good
+    if !good { return 1 }
+    let (texts, units) = (line_count(kit.files.read("$folder/c.sha256")?), line_count(kit.files.read("$folder/units.sha256")?))
+    kit.say("equal: ${line_count(list) - 1} files, $texts texts of C, $units units")?
+    0
+}
+
+/// The C that apps/facts-to-c makes from the facts of a reference, against its C. `more` are words for that program.
+/// By default each function reads only the records that it asks for. The facts are the set "ghidra" in docs/differences.tsv.
+priv fn same_c(at: Place, name: str, more: Vec<str>) -> u8 needs { Machine } fails { kit.Problem } {
+    let folder = "${at.set.reference.value}/$name"
+    c_from_facts(at, folder, FactsToC { program: built(at, "facts_to_c")?, facts: "$folder/program.txt", image: "${at.set.reference.value}/bludra/headers.flat", more: more.clone() })?
+}
+
+/// A run of apps/facts-to-c.
+priv struct FactsToC { program: str, facts: str, image: str, more: Vec<str> = [], manner: Manner = Manner {}, folder: str = "" }
+
+/// Its C for all functions, against the C in the folder `reference`.
+priv fn c_from_facts(at: Place, reference: str, run: FactsToC) -> u8 needs { Machine } fails { kit.Problem } {
+    let starts = ""
+    for file in kit.files.names("$reference/c")? { starts.push("${file.replace(".c", "")}\n") }
+    let words: Vec<str> = [run.program.clone(), "c", "built-in", run.facts.clone(), run.image.clone()]
+    for word in run.more { words.push(word.clone()) }
+    let ours = "${at.scratch}/c"
+    let exit = run_filter(Filter { words: wrapped(run.manner, words), stdin: starts, out: ours.clone(), env: run.manner.env.clone(), folder: run.folder.clone() })?
+    // With 1 some function has no C, and check says which.
+    if !(exit is .Code(0) || exit is .Code(1)) { fail kit.problem("facts_to_c ended with $exit") }
+    run_here(at, tool(at, "check"), ["c", ours, "--reference", reference.clone(), "--differences", "${at.set.root}/docs/differences.tsv", "--set", "ghidra"])?
+}
+
+/// `dev reference` and its commands, which USAGE names.
+priv fn reference(set: settings.Settings, words: Vec<str>) -> u8 needs { Machine } fails { kit.Problem } {
+    let name = words.get_cloned(1) ?? "m0"
+    match words[0] {
+        "check" => is_reference(set, name)?,
+        "write" => {
+            let folder = "${set.reference.value}/$name"
+            if !is_whole(folder)? { return 1 }
+            kit.files.write("${set.root}/docs/reference.tsv", std.bytes.of_str(reference_table(folder)?))?
+            0
+        }
+        "hashes" if words.len() == 2 => {
+            let all = hashes(name)?
+            std.sys.Stdio.write_out(all) catch { e => fail broken(e) }
+            0
+        }
+        "c" => {
+            let folder = std.test.TempDir.with_prefix("dev-c") catch { e => fail broken(e) }
+            defer std.test.TempDir.close_quiet(move folder)
+            same_c(Place { set: set.clone(), scratch: folder.path(), blood: blood_path()? }, name, words.slice(std.num.min(words.len(), 2), words.len()))?
+        }
+        "bare-c" => make_bare_c(set)?,
+        "make" if words.len() <= 2 => in_slot(set)? ?? make_all(set, name)?,
+        "order" if words.len() <= 2 => in_slot(set)? ?? make_order(set, words.get_cloned(1) ?? set.reference.value)?,
+        "again" if words.len() <= 2 => in_slot(set)? ?? make_again(set, words.get_cloned(1) ?? set.reference.value)?,
+        "xbe" if words.len() == 3=> in_slot(set)? ?? make_xbe(set, name, words[2])?,
+        "cpp" if words.len() == 1 => in_slot(set)? ?? make_cpp(set)?,
+        "walk" if words.len() == 1 => make_walk(set)?,
+        _ => fail kit.problem("no such command, see dev"),
+    }
+}

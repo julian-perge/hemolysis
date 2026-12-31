@@ -1,0 +1,70 @@
+/// Are the references that instructions make themselves Ghidra's? With Ghidra's flow overrides: every reference with the source DEFAULT that starts at an
+/// instruction, in functions and outside.
+namespace dev
+
+priv fn default_rows(table: str) -> u64 {
+    let n: u64 = 0
+    for line in table.lines() { if line.contains("\tDEFAULT\t") { n += 1 } }
+    n
+}
+
+priv fn compare_references(at: Place, ours: str, rows: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    kit.run.output_in([tool(at, "check"), "table", "references", ours.clone(), "--reference", "${at.scratch}/m0", "--where", "source=DEFAULT", "--rows", rows.clone(), "--set", "ghidra-input", "--differences", "${at.scratch}/list"], at.set.root)?
+}
+
+/// The rows with another value in one cell of row `first`, or without that row when the value is empty.
+priv fn with_planted(lines: Vec<str>, first: u64, cell: u64, value: str) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i != first { out.push("${lines[i]}\n"); continue }
+        if value == "" { continue }
+        let cells = lines[i].split("\t")
+        cells[cell] = value.clone()
+        out.push("${std.text.join(cells, "\t")}\n")
+    }
+    out
+}
+
+priv fn operand(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let m0 = "${at.set.reference.value}/m0"
+    let program = built(at, "references")?
+    let ours = "${at.scratch}/ours"
+    let good = run_here(at, program, [at.set.ghidra.value.clone(), "${at.set.reference.value}/default.xbe", "$m0/instructions.tsv", ours.clone()])? == 0
+
+    // The reference without the rows that start in data.
+    let code: Set<str> = Set.new()
+    for line in kit.files.read_text("$m0/instructions.tsv")?.lines() { let _ = code.insert(line[..8].clone()) }
+    let all = kit.files.read_text("$m0/references.tsv")?
+    let from_code = ""
+    for line in all.lines() { if code.contains(line.split("\t")[0]) { from_code.push("$line\n") } }
+    kit.files.write("${at.scratch}/m0/references.tsv", std.bytes.of_str(from_code))?
+    kit.files.write("${at.scratch}/m0/functions.tsv", kit.files.read("$m0/functions.tsv")?)?
+    // The list without them too. The step `data` compares those.
+    let list = ""
+    for line in kit.files.read_text("${at.set.root}/docs/differences.tsv")?.lines() {
+        let cells = line.split("\t")
+        if cells[0] != "references" || code.contains(cells[1].split("|")[0]) { list.push("$line\n") }
+    }
+    kit.files.write("${at.scratch}/list", std.bytes.of_str(list))?
+    kit.say("${default_rows(all)} references with source DEFAULT, ${default_rows(from_code)} of them start in code")?
+
+    for rows in ["inside", "outside"] {
+        let done = compare_references(at, ours, rows)?
+        kit.say("$rows functions: ${done.stdout}${done.stderr}")?
+        good = done.status is .Code(0) && good
+    }
+
+    let lines = kit.files.read_text(ours)?.lines()
+    let .Some(first) = lines.find_index({ line => line.split("\t")[3] == "UNCONDITIONAL_CALL" }) else { fail kit.problem("our references have no call") }
+    let row = lines[first].split("\t")[0]
+    for (what, cell, value) in [("operand number", 2u64, "1"), ("kind", 3, "CONDITIONAL_CALL"), ("no row", 0, "")] {
+        kit.files.write("${at.scratch}/planted", std.bytes.of_str(with_planted(lines, first, cell, value)))?
+        let done = compare_references(at, "${at.scratch}/planted", "inside")?
+        let is_found = done.status is .Code(1) && done.stdout.contains(row)
+        kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: $what at $row")?
+        good = is_found && good
+    }
+    if !good { return 1 }
+    kit.say("the ${default_rows(from_code)} references that instructions make themselves are Ghidra's")?
+    0
+}

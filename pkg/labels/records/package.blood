@@ -1,0 +1,6 @@
+Package {
+    name: "labels.records"
+    caps: []
+    deps: [Dep { name: "labels" }, Dep { name: "delink" }, Dep { name: "program" }, Dep { name: "analysis" }, Dep { name: "analysis.data" }]
+    test_deps: [Dep { name: "listing" }]
+}

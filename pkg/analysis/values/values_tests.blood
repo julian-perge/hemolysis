@@ -1,0 +1,151 @@
+namespace analysis.values
+
+const EAX: Value = Value { base: .Space(4), offset: 0, size: 4 }
+
+test "sums and differences keep what they count from" {
+    let begin: Base = .Held { register: 0, size: 4, since: BEGIN }
+    let doubt = value(.Doubt, 8, 4)
+    for (got, want) in [
+        (add(number(3, 4), number(4, 4)), number(7, 4)),
+        (add(EAX, number(8, 4)), value(begin, 8, 4)),
+        (add(number(8, 4), EAX), value(begin, 8, 4)),
+        (add(value(begin, 8, 4), number(0xffff_fffc, 4)), value(begin, 4, 4)),
+        (add(number(1, 4), doubt), value(.Doubt, 9, 4)),
+        (add(UNKNOWN, number(8, 4)), value(.NearUnknown, 8, 0)),
+        (add(EAX, EAX), UNKNOWN),
+        (add(Value { base: .Outside, offset: 3 }, number(1, 4)), UNKNOWN),
+        (subtract(EAX, number(4, 4)), value(begin, 0xffff_fffc, 4)),
+        (subtract(EAX, EAX), number(0, 4)),
+        (subtract(UNKNOWN, UNKNOWN), UNKNOWN),
+        (subtract(number(9, 4), EAX), UNKNOWN),
+    ] { assert got == want }
+}
+
+test "masks, bits and shifts" {
+    let far = value(.Held { register: 0, size: 4, since: BEGIN }, 0x1237, 4)
+    for (got, want) in [
+        (and(far, number(0xffff_fff0, 4)), value(far.base, 0x1230, 4)),
+        // No alignment.
+        (and(far, number(0xff, 4)), UNKNOWN),
+        (and(number(0xff, 4), number(0x1234, 4)), number(0x34, 4)),
+        (and(Value { base: .Outside, offset: 3 }, number(1, 4)), Value { base: .Outside, offset: 3 }),
+        (or(EAX, number(0, 4)), EAX),
+        (or(EAX, number(1, 4)), UNKNOWN),
+        (or(number(1, 4), number(6, 4)), number(7, 4)),
+        (left(number(0x8000_0001, 4), number(1, 4)), number(2, 4)),
+        (left(EAX, number(1, 4)), UNKNOWN),
+    ] { assert got == want }
+    assert number(0x1ff, 1).offset == 0xff
+    assert extend(0xff, 1) == std.u64.MAX && extend(0x7f, 1) == 0x7f && extend(5, 8) == 5
+}
+
+priv fn hex(n: u64) -> str { std.text.fmt_hex_u64(n, 1) }
+
+/// Writes down each place that an instruction uses, and what EAX holds behind each NOP.
+priv struct Watcher { trust: Trust = .Yes, seen: Vec<str> = [] }
+impl Evaluator for Watcher {
+    fn trust(w: Self) -> Trust { w.trust }
+    fn known(w: Self, s: Scene) -> Vec<(proto.Loc, Value)> { let _ = w.trust; [(s.stack_pointer(), at_entry(s.stack_pointer()))] }
+    fn uses(mut w: Self, s: Scene, b: Body, mut f: Flow, u: Use) {
+        let _ = f.t.at
+        let at = extend(u.place.offset, 4).to_i64()
+        let place = if s.is_on_stack(u.place) { "stack $at" } else if u.place.base is .Space(_) { hex(u.place.offset) } else if u.place.base is .Outside { "import $at" } else { "somewhere" }
+        w.seen.push("${hex(b.steps[u.step].i.addr)} ${u.kind.name()} $place")
+    }
+    fn after(mut w: Self, s: Scene, b: Body, mut f: Flow, step: u32) {
+        if b.steps[step].i.text != "NOP" { return }
+        let v = f.t.get(s, EAX, false, .Doubtful)
+        w.seen.push("${hex(b.steps[step].i.addr)} EAX ${if v.number() is .Some(n) { hex(n) } else { "?" }}")
+    }
+}
+
+/// Functions at 0x1000, 0x1100, ... from their code. The second one takes `purge` bytes off the stack and has a fixup.
+priv struct Made { code: Vec<str>, purge: Option<i32> = .None, fixup: Option<str> = .None, no_return: bool = false, constant: bool = false, trust: Trust = .Yes }
+
+priv fn watch(m: Made) -> Vec<str> fails { ir.BadEnv, std.Malformed, listing.Bad } {
+    let env = builtin.env()?
+    let d = listing.Decoder.of(env)
+    let memory = listing.Image { sections: [listing.Section { start: 0x9000, size: 8, data: std.enc.hex_decode_vec("4433221100900000")? }] }
+    let p = program.Program { blocks: [program.Block { name: "data", span: program.Span { first: 0x9000, last: 0x9007 }, write: !m.constant }] }
+    p.imports.push(program.Import { at: 0x9004, library: "L", name: "i", function: true })
+    let code: Vec<(u64, u32)> = []
+    for i in 0..m.code.len() {
+        let data = std.enc.hex_decode_vec(m.code[i])?
+        let first = 0x1000 + 0x100 * i
+        let last = first + data.len() - 1
+        memory.sections.push(listing.Section { start: first, size: data.len(), data: move data })
+        let at = first
+        while at <= last { let n = d.at(env.code[0], memory, at)?.length; code.push((at, n)); at += n.to_u64() }
+        let second = i == 1
+        p.functions.push(program.Function {
+            entry: first, name: "", body: [program.Span { first, last }]
+            purge: if second { m.purge } else { .Some(0) }, fixup: if second { m.fixup.clone() } else { .None }, no_return: second && m.no_return
+        })
+    }
+    let s = Scene.new(move env, move memory, move p, code, [])
+    let b = Body.of(s, mut d, 0)
+    let f = Flow.new(s, b)
+    let w = Watcher { trust: m.trust }
+    f.run(s, b, mut w)
+    w.seen
+}
+const RET: str = "c3"
+
+test "the stack pointer is followed through pushes, calls and what the function takes off" {
+    // push eax; call 1100; push eax; ret
+    let code: Vec<str> = ["50e8fa00000050c3", RET.clone()]
+    let begin = ["1000 WRITE stack -4", "1001 WRITE stack -8"]
+    for (purge, then) in [(Option<i32>.Some(0), "stack -8"), (.Some(4), "stack -4"), (.None, "somewhere")] {
+        let seen = watch(Made { code: code.clone(), purge })?
+        assert seen[..2] == begin
+        assert seen[2] == "1006 WRITE $then"
+    }
+}
+
+test "p-code of the compiler file stands for a call of some functions" {
+    // mov eax,7; call 1100; nop; ret
+    let code: Vec<str> = ["b807000000e8f600000090c3", RET.clone()]
+    assert watch(Made { code: code.clone(), purge: .Some(0) })? == ["1005 WRITE stack -4", "100a EAX ?", "100b READ stack 0"]
+    assert watch(Made { code, purge: .Some(0), fixup: .Some("security_check_cookie") })? == ["1005 WRITE stack -4", "100a EAX 7", "100b READ stack -4"]
+}
+
+test "each way keeps its own values" {
+    // mov eax,1; test ecx,ecx; jz 100f; mov eax,2; nop; nop; ret
+    let seen = watch(Made { code: ["b80100000085c97406b8020000009090c3"] })?
+    assert seen.filter { x => x.contains("EAX") } == ["100e EAX 2", "100f EAX 2", "100f EAX 1"]
+}
+
+test "a loop is followed only until its code was seen" {
+    // mov eax,5; inc eax; nop; jmp 1005
+    assert watch(Made { code: ["b8050000004090ebfc"] })? == ["1006 EAX 6", "1006 EAX 7"]
+}
+
+test "a jump to another function ends the way" {
+    // jmp 1100, where there is a nop
+    assert watch(Made { code: ["e9fb000000", "90c3"] })?.is_empty()
+}
+
+test "what memory holds counts as far as it can be trusted" {
+    // mov eax,[9000]; nop; ret
+    let code: Vec<str> = ["a10090000090c3"]
+    for (trust, constant, want) in [(Trust.Yes, false, "11223344"), (.Near, false, "?"), (.Near, true, "11223344")] {
+        assert watch(Made { code: code.clone(), trust, constant })?[1] == "1005 EAX $want"
+    }
+    // A value that the code put there itself: mov dword ptr [9000],5; mov eax,[9000]; nop; ret
+    assert watch(Made { code: ["c7050090000005000000a10090000090c3"], trust: .Near })?[1] == "100f EAX 5"
+    // call [9004], an import
+    assert watch(Made { code: ["ff1504900000c3"] })?[..3] == ["1000 READ 9004", "1000 WRITE stack -4", "1000 COMPUTED_CALL import 1"]
+}
+
+test "parts of a register belong to it" {
+    // mov eax,11223344; mov ah,55; nop; ret
+    assert watch(Made { code: ["b844332211b45590c3"] })?[0] == "1007 EAX 11225544"
+    // mov al,55; nop: the rest is not known
+    assert watch(Made { code: ["b05590c3"] })?[0] == "1002 EAX ?"
+}
+
+test "code that was seen before is followed for the first instruction and 16 more" {
+    // test ecx,ecx; jz 1009; mov eax,2; then 40 times nop; ret
+    let seen = watch(Made { code: ["85c97405b802000000${std.text.join(["90" for _ in 0..40], "")}c3"] })?
+    assert seen.filter({ x => x.ends_with("EAX 2") }).len() == 40 && seen.filter({ x => x.ends_with("EAX ?") }).len() == 17
+}

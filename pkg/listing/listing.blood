@@ -1,0 +1,199 @@
+namespace listing
+
+// One instruction at an address of a program: length, text, raw p-code, flow and operands, as Ghidra's listing has them.
+
+/// Why there is no instruction at an address.
+@derive(Copy, Eq)
+pub enum Why {
+    /// The program has no byte there.
+    NoBytes
+    /// The processor takes instructions only at multiples of this.
+    Unaligned { align: u32 }
+    /// The bytes begin an instruction, but the program ends before it, or before its delay slot, does. Like Ghidra this reads zeros behind the end,
+    /// so what no zeros complete is `Undecodable`.
+    CutOff
+    Undecodable { fault: sleigh.Fault }
+}
+@derive(Copy)
+pub struct Bad { pub addr: u64, pub why: Why }
+
+/// A sentence with the address.
+pub fn Bad.text(b: Bad) -> str {
+    let at = std.bytes.Bytes.new()
+    at.push_hex(b.addr, 8, .Lower)
+    let why = match b.why {
+        .NoBytes => "no bytes at this address",
+        .Unaligned(align) => "not a multiple of $align",
+        .CutOff => "the instruction runs over the end of the memory",
+        .Undecodable(f) => match f {
+            .NoMatch | .NoValue | .NoName | .NoRegister => "the bytes are no instruction",
+            .TooLong => "the instruction needs more than 16 bytes",
+            .Slot => "a branch in the delay slot of a branch",
+            _ => "the decoder cannot read this instruction",
+        },
+    }
+    "${std.text.from_utf8_lossy(at)}: $why"
+}
+
+/// An operand in the order in which they are printed.
+pub struct Operand {
+    /// What the whole operand stands for. Not `fresh` if its constructor exports nothing.
+    pub handle: sleigh.Hand
+    /// The registers, numbers and addresses that are printed, such as three for `[EAX + ECX*0x4]`.
+    pub shown: Vec<sleigh.Hand>
+    /// The temporaries that its own p-code writes, such as the sum for `[EAX + 0x4]`.
+    pub writes: Vec<sleigh.Var> = []
+}
+
+pub struct Instruction {
+    pub addr: u64
+    /// Its own bytes, without delay slots.
+    pub length: u32
+    /// The same with its delay slots, which Ghidra's C++ calls the length.
+    pub whole: u32
+    pub text: str
+    /// Like in Ghidra a single operation 0 if the instruction has no p-code.
+    pub pcode: sleigh.Pcode
+    pub kind: FlowKind
+    /// The address behind it and its delay slots, unless it never goes on there.
+    pub fall: Option<u64>
+    /// Where it jumps or calls to, as far as the instruction itself says so.
+    pub targets: Vec<u64>
+    pub operands: Vec<Operand>
+}
+
+/// Working memory for one thread and one set of context values. Those hold at every address: an instruction that changes them for others changes
+/// nothing here. Every call takes the language that `new` got.
+pub struct Decoder { pub lifter: sleigh.Lifter, priv names: sleigh.RegisterNames }
+
+/// All context values are 0. `set` or `lifter.set_context` changes them.
+pub fn Decoder.new(s: sleigh.Sla) -> Decoder { Decoder { lifter: sleigh.Lifter.new(s), names: sleigh.RegisterNames.new() } }
+/// With the context values of the processor file.
+pub fn Decoder.of(env: ir.Env) -> Decoder {
+    let d = Decoder.new(env.code[0])
+    d.lifter.set_context(env.arch.context.at(proto.Addr { space: env.arch.machine.code, offset: 0 }).vals)
+    move d
+}
+/// Set a context value, such as `TMode` on ARM. False if the language has none by that name.
+pub fn Decoder.set(mut d: Decoder, s: sleigh.Sla, name: str, value: u32) -> bool { d.lifter.set_default(s, name, value) }
+
+/// The instruction at `addr`.
+pub fn Decoder.at(mut d: Decoder, s: sleigh.Sla, m: Image, addr: u64) -> Instruction fails { Bad } { d.read(s, m, addr) catch { why => fail Bad { addr, why } } }
+
+priv fn Decoder.read(mut d: Decoder, s: sleigh.Sla, m: Image, addr: u64) -> Instruction fails { Why } {
+    if addr % s.align.to_u64() != 0 { fail .Unaligned(s.align) }
+    if m.count(addr, 1) == 0 { fail .NoBytes }
+    d.lifter.done()
+    let (hi, lo) = (m.word(addr).swap_bytes(), m.word(addr.wrapping_add(8)).swap_bytes())
+    decoded(try d.lifter.decode(s, addr, hi, lo))?
+    let length = d.lifter.len
+    // The lifter sees 16 bytes, and zeros in place of the rest.
+    if length > 16 { fail .Undecodable(.TooLong) }
+    if m.count(addr, length.to_u64()) < length { fail .CutOff }
+    let text = d.text(s, m)?
+    let operands = decoded(try d.operands(s))?
+    let pcode: sleigh.Pcode = loop {
+        match try d.lifter.pcode(s) {
+            .Ok(_) => break d.to_pcode(),
+            .Err(.NoPcode) => break sleigh.Pcode { ops: [sleigh.Op { first: 0, ins: 0, outs: 0, code: 0 }], vars: [] },
+            .Err(.Needs) => { d.supply(m)?; decoded<()>(try d.lifter.decode(s, addr, hi, lo))? }
+            .Err(f) => fail .Undecodable(f),
+        }
+    }
+    let whole = d.lifter.len
+    if m.count(addr, whole.to_u64()) < whole { fail .CutOff }
+    d.lifter.len = length
+    let flags: u32 = 0
+    let targets: Vec<u64> = []
+    decoded(try walk(d.lifter, s, 0, mut flags, mut targets))?
+    let kind = kind_of(flags)
+    let fall: Option<u64> = if kind.falls() && whole <= s.spaces[s.code].highest - addr { .Some(addr + whole.to_u64()) } else { .None }
+    Instruction { addr, length, whole, text, pcode: move pcode, kind, fall, targets: move targets, operands: move operands }
+}
+
+priv fn decoded<T>(move r: Result<T, sleigh.Fault>) -> T fails { Why } { match move r { .Ok(v) => v, .Err(f) => fail .Undecodable(f) } }
+
+/// Give the lifter the bytes of the instruction that it asks for.
+priv fn Decoder.supply(mut d: Decoder, m: Image) fails { Why } {
+    let at = d.lifter.wanted
+    if m.count(at, 1) == 0 { fail .CutOff }
+    let context = d.lifter.defaults.clone()
+    d.lifter.supply(at, m.word(at), m.word(at.wrapping_add(8)), context)
+}
+
+priv fn Decoder.text(mut d: Decoder, s: sleigh.Sla, m: Image) -> str fails { Why } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        match try d.lifter.listing(s, mut d.names, mut out) {
+            .Ok(_) => return std.text.from_utf8_lossy(out),
+            .Err(.NeedsNext) => {}
+            .Err(f) => fail .Undecodable(f),
+        }
+        // The text shows where the next instruction ends.
+        out.clear()
+        if (try d.lifter.look_ahead(s)) is .Err(f) { if f != .Needs { fail .Undecodable(f) }; d.supply(m)? }
+    }
+}
+
+priv fn Decoder.operands(mut d: Decoder, s: sleigh.Sla) -> Vec<Operand> fails { sleigh.Fault } {
+    let out: Vec<Operand> = []
+    let node = d.lifter.named(s)
+    let c = s.ctors[d.lifter.states[node].ctor]
+    if c.gap == sleigh.NONE { return out }
+    let items: Vec<sleigh.Shown> = []
+    for i in c.gap + 1..c.piece_count {
+        let k = s.pieces[c.pieces + i].oper
+        if k == sleigh.NONE { continue }
+        items.clear()
+        d.lifter.list_piece(s, node, i, mut items)?
+        let kid = d.lifter.kid(node, k)
+        let h = d.lifter.hands[kid]
+        out.push(Operand {
+            handle: if h.fresh { h } else { sleigh.Hand {} }
+            shown: [x.hand for x in items if x.text == sleigh.NONE]
+            writes: if s.oper(c.opers + k).kind is .Subtable { d.writes(s, kid) } else { [] }
+        })
+    }
+    out
+}
+
+/// What the p-code of one operand writes to the space of temporaries. Nothing if it has none, or none that can be read alone.
+priv fn Decoder.writes(mut d: Decoder, s: sleigh.Sla, node: u32) -> Vec<sleigh.Var> {
+    d.lifter.ops.clear()
+    d.lifter.vars.clear()
+    d.lifter.srcs.clear()
+    if (try d.lifter.build(s, node)) is .Err(_) { return [] }
+    let bits = s.temp_bits(d.lifter.addr)
+    [sleigh.Var { offset: v.offset | bits, ..v } for v in [d.lifter.vars[op.first] for op in d.lifter.ops if op.outs > 0] if v.space == s.unique]
+}
+
+/// The operations of the lifter, with the locations of each behind those of the one before.
+priv fn Decoder.to_pcode(d: Decoder) -> sleigh.Pcode {
+    let out = sleigh.Pcode.new()
+    for op in d.lifter.ops {
+        out.ops.push(sleigh.Op { first: out.vars.len().to_u32(), ..op })
+        for i in op.first..op.first + op.outs.to_u32() + op.ins.to_u32() { out.vars.push(d.lifter.vars[i]) }
+    }
+    move out
+}
+
+/// Append p-code as text: operations with ";" between, each its number, its output or "-", and its inputs. A location is the first letter of its
+/// space, its offset in hex, ":" and its size. The first input of LOAD and STORE is the name of a space.
+pub fn push_pcode(s: sleigh.Sla, p: sleigh.Pcode, mut out: std.bytes.Bytes) {
+    for i in 0..p.ops.len() {
+        let op = p.ops[i]
+        if i > 0 { out.push_byte(';') }
+        out.push_u64(op.code.to_u64())
+        if op.outs == 0 { out.push_str(" -") }
+        let outs = op.outs.to_u32()
+        for k in 0..outs + op.ins.to_u32() {
+            let v = p.vars[op.first + k]
+            out.push_byte(' ')
+            if (op.code == 2 || op.code == 3) && k == outs { out.push_str(s.spaces[v.offset].name); continue }
+            out.push_byte(s.spaces[v.space].name.byte(0))
+            out.push_hex(v.offset, 1, .Lower)
+            out.push_byte(':')
+            out.push_u64(v.size.to_u64())
+        }
+    }
+}

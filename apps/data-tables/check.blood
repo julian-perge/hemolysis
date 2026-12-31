@@ -1,0 +1,192 @@
+namespace data_tables
+
+// Is what hemo finds outside the functions Ghidra's, and why not? One run answers for all code that is in no function, its references, all data and all texts.
+//
+//   1. default.xbe with Ghidra's functions, their code and references as input (set outside): the tables, and the C of all functions with what we find
+//      outside them. Then the C once more with one piece of code less, which the comparison has to name
+//   2. the reason of each listed row again. For that the rules of hemo make each piece of data and of code in Ghidra's own log again, from what Ghidra knew then
+//   3. the same reasons for set own, where the functions are ours too. fact_tables check compares its tables and its C
+//
+// For set own the search runs again on the facts that pkg/project has in the end. It has to find what is in them, or there is no answer.
+
+priv struct Check {
+    game: str
+    m0: str
+    logs: str
+    /// The program of apps/check.
+    check: str
+    /// The program of apps/fact-tables, which makes our facts about functions.
+    fact_tables: str
+    /// Everything that is written goes here.
+    out: str
+    list: str = "docs/differences.tsv"
+    update: bool = false
+    passes: bool = true
+}
+priv const TEXTS: str = "games/bustinout"
+/// The files of a folder with tables, and the rows to compare. Every row outside the functions of Ghidra counts.
+priv const TABLES: [(str, str); 5] = [("instructions", "outside"), ("references", "outside"), ("data", "all"), ("strings", "all"), ("string-refs", "all")]
+
+pub fn Check.say(c: Check, text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+pub fn Check.wrong(mut c: Check, text: str) needs { std.sys.Stdio } { c.passes = false; c.say("NOT EQUAL: $text") }
+
+pub fn Check.start(c: Check, is_given: bool) -> Start needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let s = own(["", c.game.clone(), "${c.m0}/symbols.txt", TEXTS.clone()])?
+    if is_given { give(mut s, tables(c.m0)?) }
+    s
+}
+
+/// What a comparison said, and whether all is equal or listed.
+priv struct Said { equal: bool, text: str }
+pub fn Check.ask(c: Check, words: Vec<str>) -> Said needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(c.check)
+    command.args = words.clone()
+    command.args.push("--reference")
+    command.args.push(c.m0.clone())
+    let r = std.sys.Process.run_status(command)?
+    Said { equal: r.status is .Code(0), text: "${r.stdout}${r.stderr}" }
+}
+
+/// Compare the tables in a folder.
+priv fn Check.compare(c: Check, folder: str, set: str, list: str, update: bool) -> Vec<Said> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out: Vec<Said> = []
+    for (table, rows) in TABLES {
+        let words: Vec<str> = ["table", table.clone(), "$folder/$table.tsv", "--rows", rows.clone(), "--set", set.clone(), "--differences", list.clone()]
+        if update { words.push("--update") }
+        out.push(c.ask(words)?)
+    }
+    out
+}
+pub fn Check.report(mut c: Check, all: Vec<Said>) needs { std.sys.Stdio } {
+    for o in all { if o.equal { c.say(o.text.lines()[0]) } else { c.passes = false; c.say(o.text) } }
+}
+
+/// Whether the reasons in the list are the ones that were found again.
+pub fn Check.same_reasons(mut c: Check, again: str) needs { std.sys.Host } fails { std.sys.IoError, Unreadable } {
+    let (old, new) = (read_list(c.list)?, read_list(again)?)
+    let shown: u64 = 0
+    for i in 0..old.len() {
+        if old[i] == new[i] { continue }
+        shown += 1
+        if shown <= 8 { c.wrong("the reason of ${old[i][0]}/${old[i][1]} ${old[i][3]}, set ${old[i][2]}, is '${new[i][6]}: ${new[i][7]}'") }
+    }
+    if shown > 8 { c.wrong("${shown - 8} more reasons are not the ones that are found") }
+}
+
+priv fn Check.tables(mut c: Check) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    for is_given in [true, false] {
+        let s = c.start(is_given)?
+        if is_given {
+            write_all(s, find(s)?, "${c.out}/$GIVEN")?
+            if c.update { let _ = c.compare("${c.out}/$GIVEN", GIVEN, c.list, true)? }
+        }
+        if c.update { write_reasons(s.clone(), c.list, c.m0, c.logs, is_given)? }
+        if is_given { c.report(c.compare("${c.out}/$GIVEN", GIVEN, c.list, false)?) }
+        let again = "${c.out}/list"
+        std.sys.Fs.write(again, std.sys.Fs.read(c.list)?)?
+        write_reasons(move s, again, c.m0, c.logs, is_given)?
+        c.same_reasons(again)?
+    }
+}
+/// The tables, with the references of code and data in one file.
+priv fn write_all(s: Start, f: Facts, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_tables(s, f, folder)?
+    let all = std.sys.Fs.read("$folder/code-references.tsv")?
+    all.append_copy(std.sys.Fs.read("$folder/references.tsv")?)
+    std.sys.Fs.write("$folder/references.tsv", all)?
+}
+
+// ---- The C
+
+priv fn sections_of(s: Start) -> Vec<program.engine.Section> { [program.engine.Section { at: x.start, size: x.size, bytes: x.data.clone() } for x in xbe.listing.image(s.image).sections] }
+
+/// The C of each of these functions.
+priv fn decompile(s: Start, p: program.Program, functions: Vec<u64>) -> Vec<(u64, program.engine.Answer)> needs { std.tasks.Tasks } fails { Unreadable } {
+    program.engine.c_of(s.env, sections_of(s), p, functions) catch { program.engine.Failed { why } => fail Unreadable { why } }
+}
+priv fn write_c(path: str, all: Vec<(u64, program.engine.Answer)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = std.bytes.Bytes.new()
+    for x in all { program.engine.put_answer(mut o, hex8(x.0), x.1) }
+    std.sys.Fs.write(path, o.into_vec())?
+}
+
+/// Our facts as tables in a folder, and the records of set bodies beside it.
+priv fn Check.make_facts(c: Check) -> (str, str) needs { std.sys.Host } fails { std.sys.IoError, Unreadable } {
+    let (folder, facts) = ("${c.out}/facts", "${c.out}/facts.txt")
+    let calls: Vec<Vec<str>> = [["tables", folder.clone()], ["facts", "${c.m0}/program.txt", facts.clone()]]
+    for words in calls {
+        let command = std.sys.command(c.fact_tables)
+        command.args = [words[0].clone(), c.game.clone(), "${c.m0}/symbols.txt", TEXTS.clone()]
+        for x in words[1..] { command.args.push(x.clone()) }
+        let _ = std.sys.Process.run(command) catch { std.sys.Nonzero { .. } => fail Unreadable { why: "${c.fact_tables} ${words[0]} failed" }, _ => ? }
+    }
+    std.sys.Fs.write("$folder/types.tsv", std.sys.Fs.read("${c.m0}/types.tsv")?)?
+    (folder, facts)
+}
+
+priv fn Check.texts(mut c: Check) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let (folder, facts) = c.make_facts()?
+    for (set, is_given) in [(GIVEN, true), (OWN, false)] {
+        let s = c.start(is_given)?
+        let m = if is_given { mix_of(s, "${c.m0}/program.txt", c.m0, c.m0)? } else { mix_of(s, facts, folder, c.m0)? }
+        // The reasons are about the C that fact_tables check compares.
+        if !is_given && !(program.write(m.whole()).view_of() == std.sys.Fs.read("$folder/program.txt")?.view_of()) { fail Unreadable { why: "the records of $facts with all that we have are not those of $folder/program.txt" } }
+        if is_given {
+            let answers = decompile(s, m.whole(), [f.entry for f in m.facts.functions])?
+            let path = "${c.out}/$set.c"
+            write_c(path, answers)?
+            let words: Vec<str> = ["c", path.clone(), "--set", set.clone(), "--differences", c.list.clone()]
+            if c.update {
+                let more = words.clone()
+                more.push("--update")
+                let _ = c.ask(more)?
+                write_causes(mut m, c.list, set, "${c.m0}/c")?
+            }
+            c.report([c.ask(words)?])
+            c.plant_code(s, m, answers)?
+        } else if c.update { write_causes(mut m, c.list, set, "${c.m0}/c")? }
+        let again = "${c.out}/list"
+        std.sys.Fs.write(again, std.sys.Fs.read(c.list)?)?
+        write_causes(mut m, again, set, "${c.m0}/c")?
+        c.same_reasons(again)?
+    }
+}
+
+// ---- Planted errors
+
+/// The rows that the comparison names and that have no reason: table, key and what differs.
+priv fn new_rows(list: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let out: Set<str> = Set.new()
+    for w in read_list(list)? { if w[6].is_empty() { let _ = out.insert("${w[0]}/${w[1]} ${w[3]}") } }
+    out
+}
+pub fn Check.expect(mut c: Check, what: str, list: str, rows: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, Unreadable } {
+    let new = new_rows(list)?
+    for r in rows { if new.contains(r) { c.say("planted, found: $what, $r") } else { c.wrong("planted, not found: $what. The comparison should name $r, and names ${new.len()} others") } }
+}
+
+/// Take the code at 002343f8 away. The C of 0004cdf0 shows its label.
+pub fn Check.plant_code(mut c: Check, s: Start, m: Mix, answers: Vec<(u64, program.engine.Answer)>) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let less = m.clone()
+    less.ours.outside.retain { x => x.begin != 0x2343f8 }
+    less.names.instructions.retain { i => i.at < 0x2343f8 || i.at > 0x234401 }
+    let all = [x.clone() for x in answers if x.0 != 0x4cdf0]
+    for x in decompile(s, less.whole(), [0x4cdf0])? { all.push(x.clone()) }
+    let (path, list) = ("${c.out}/planted.c", "${c.out}/planted.tsv")
+    write_c(path, all)?
+    std.sys.Fs.write(list, std.sys.Fs.read(c.list)?)?
+    let _ = c.ask(["c", path.clone(), "--set", GIVEN.clone(), "--differences", list.clone(), "--update"])?
+    c.expect("code that is not there", list, ["c/0004cdf0 text"])?
+}
+
+/// The whole check. `a` has the program of apps/fact-tables and a folder to write to.
+priv fn check_all(a: Vec<str>) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let s = settings.here()
+    let (reference, game) = (s.reference.value.clone(), s.game.value.clone())
+    let c = Check { game, m0: "$reference/m0", logs: "$reference/c6", check: "${s.root}/tools/bin/check", fact_tables: a[1].clone(), out: a[2].clone(), update: a.len() > 3 }
+    std.sys.Fs.make_dir_all(c.out)?
+    c.tables()?
+    c.texts()?
+    c.say(if c.passes { "all that hemo finds outside Ghidra's functions is Ghidra's or is listed, the reasons in the sets outside and own hold, and the planted error is seen" } else { "NOT EQUAL, see above" })
+    c.passes
+}

@@ -1,0 +1,130 @@
+namespace merge
+
+// Not in the original, `better.corrections`. Short strings are inside of their object, and long ones elsewhere:
+//
+//     p = size < 16 ? (char *)&s : s.pointer;
+//
+// `p` is the output of a MULTIEQUAL that reads the place `s` and its address. The original makes all of it one variable, because the covers do not overlap:
+// `s.pointer = &s`, and what `p` is read for afterwards is gone. That somebody reads the place through the pointer is not in its cover. So the value of the
+// place goes into a temporary first, and the two stay apart.
+
+//
+// The same mistake without a pointer in sight: a loop counts down in `s.size`, because its counter began with that, and then a call gets `&s`. Ghidra asks
+// whether a value lives across calls that may change the place, but not whether a call may read what now stands there. `spares_seen` keeps every place
+// apart that a pointer may reach, unless the other variable only copies it. That is seldom necessary, and makes 0.3% more lines.
+
+/// Let `op` read COPYs of the places that it would be one variable with and must not be.
+pub fn Work.keep_places(mut w: Work, mut fd: ir.Fd, op: u32, max: u64) fails { ir.Lowlevel } {
+    let out = fd.ops[op].out
+    if fd.ops[op].code != ir.opc.MULTIEQUAL || fd.high_is(fd.high(out), ir.vf.ADDRTIED) { return }
+    for i in 0..max {
+        let h = high_in(fd, op, i)
+        if !fd.high_is(h, ir.vf.ADDRTIED) { continue }
+        let apart = w.must_be_apart(mut fd, h, fd.high(out), op)
+        for j in 0..max { if apart { break }; let g = high_in(fd, op, j); apart = w.must_be_apart(mut fd, h, g, op) || g != h && fd.high_is(g, ir.vf.ADDRTIED) && w.is_seen(fd, h) }
+        if apart { w.trim_input(mut fd, op, i)? }
+    }
+}
+/// `r = s; f(&s); g(r)`: Ghidra reads s again, for nobody reads what the call leaves there and the two values do not meet. The old value gets a variable of its own.
+/// With `spares_seen`, before there are any variables.
+pub fn Work.keep_old(w: Work, mut fd: ir.Fd) fails { ir.Lowlevel } {
+    if !w.spares_seen { return }
+    let gets: Vec<(u32, u64)> = []
+    for i in 0..fd.calls.len() {
+        let op = fd.calls[i].op
+        if fd.ops[op].is_dead() { continue }
+        for k in 1..fd.num_input(op) { if stack_address(fd, fd.input(op, k)) is .Some(at) { gets.push((op, at)) } }
+    }
+    if gets.is_empty() { return }
+    let lives: Vec<ir.CoverBlock> = []
+    for vn in 0..fd.vars.len().to_u32() {
+        let v = fd.vars[vn]
+        if !v.is_live() || !v.is_written() || !v.is_addr_tied() || v.has_no_local_alias() || fd.space_kind(v.space) != ir.sk.SPACEBASE { continue }
+        let near = false
+        for g in gets { if reaches(g.1, v.off(fd), v.size) { near = true; break } }
+        if !near { continue }
+        lives.clear()
+        fd.cover_of(vn, mut lives)
+        let old = false
+        for g in gets { if reaches(g.1, v.off(fd), v.size) && fd.cover_contain(lives, g.0, 0) { old = true; break } }
+        if !old { continue }
+        let reads: Vec<u32> = []
+        let it = fd.begin_descend(vn)
+        while it != NONE { let r = fd.reader(it); it = fd.next_descend(it); if !fd.ops[r].is_marker() { reads.push(r) } }
+        if reads.is_empty() { continue }
+        snip_reads(mut fd, vn, reads)?
+    }
+}
+/// Whether a call that gets the address `at` may write to the `size` bytes at `off`: they hold it, or lie behind it, as `s.f_10` behind `&s`. No further than the
+/// largest structure that is made of such places.
+priv fn reaches(at: u64, off: u64, size: u32) -> bool { at.wrapping_sub(off) < size.to_u64() || off.wrapping_sub(at) < 128 }
+/// Whether a variable is a place on the stack that a pointer may reach. `r = way ? s.f18 : s.f20` must not become `if (!way) s.f18 = s.f20`: a call that gets `&s` would see it.
+pub fn Work.is_seen(w: Work, fd: ir.Fd, h: u32) -> bool {
+    if !w.spares_seen { return false }
+    for vn in fd.highs[h].vars { let v = fd.vars[vn]; if v.is_addr_tied() { return fd.space_kind(v.space) == ir.sk.SPACEBASE && !v.has_no_local_alias() } }
+    false
+}
+/// Whether one of two variables is a place on the stack that the other one must not share. What `op` makes, if that is not `NONE`, does not count.
+pub fn Work.must_be_apart(w: Work, mut fd: ir.Fd, a: u32, b: u32, op: u32) -> bool {
+    let tied = fd.high_is(a, ir.vf.ADDRTIED)
+    if a == b || tied == fd.high_is(b, ir.vf.ADDRTIED) { return false }
+    let (place, other) = if tied { (a, b) } else { (b, a) }
+    // Its first member may be a register.
+    let v = fd.vars[fd.highs[place].vars[0]]
+    for vn in fd.highs[place].vars { if fd.vars[vn].is_addr_tied() { v = fd.vars[vn]; break } }
+    if fd.space_kind(v.space) != ir.sk.SPACEBASE { return false }
+    for vn in fd.highs[other].vars { if stack_address(fd, vn) is .Some(at) && at.wrapping_sub(v.off(fd)) < v.size.to_u64() { return true } }
+    w.spares_seen && !v.has_no_local_alias() && !is_only_copy(mut fd, place, other, op)
+}
+/// Whether each member of `h` has only what stands in `place`.
+priv fn is_only_copy(mut fd: ir.Fd, place: u32, h: u32, op: u32) -> bool {
+    for i in 0..fd.highs[h].vars.len() {
+        let vn = fd.highs[h].vars[i]
+        let def = fd.vars[vn].def
+        if op != NONE && def == op { continue }
+        if def == NONE || fd.ops[def].code != ir.opc.COPY || fd.high(fd.input(def, 0)) != place { return false }
+        if saves_stack_value(mut fd, vn) { return false }
+    }
+    true
+}
+/// A COPY can be the last read of a stack slot before a call changes it.
+/// Check the lifetime of the copy, since the source may already be dead.
+/// Keep that copy explicit and separate from the stack variable.
+pub fn saves_stack_value(mut fd: ir.Fd, vn: u32) -> bool {
+    if fd.calls.is_empty() || !fd.vars[vn].has_cover() { return false }
+    let v = fd.vars[fd.input(fd.vars[vn].def, 0)]
+    if !v.is_addr_tied() || v.has_no_local_alias() || fd.space_kind(v.space) != ir.sk.SPACEBASE { return false }
+    let off = v.off(fd)
+    let size = v.size
+    fd.update_cover(vn)
+    for c in fd.calls {
+        let call = c.op
+        if call == NONE || fd.ops[call].is_dead() || !fd.cover_contain(fd.cover(vn), call, 0) { continue }
+        for i in 1..fd.num_input(call) {
+            if stack_address(fd, fd.input(call, i)) is .Some(at) { if reaches(at, off, size) { return true } }
+        }
+    }
+    false
+}
+/// The offset on the stack that a value is the address of, if that is known from a few ops.
+priv fn stack_address(fd: ir.Fd, vn: u32) -> Option<u64> {
+    let x = vn
+    let sum: u64 = 0
+    for _ in 0..8 {
+        if fd.vars[x].is_spacebase() { return .Some(sum) }
+        let def = fd.vars[x].def
+        if def == NONE { return .None }
+        let o = fd.ops[def]
+        if o.code == ir.opc.PTRSUB || o.code == ir.opc.INT_ADD {
+            let c = fd.vars[fd.input(def, 1)]
+            if !c.is_constant() { return .None }
+            sum = sum.wrapping_add(c.off(fd))
+        } else if o.code == ir.opc.PTRADD {
+            let (c, z) = (fd.vars[fd.input(def, 1)], fd.vars[fd.input(def, 2)])
+            if !c.is_constant() || !z.is_constant() { return .None }
+            sum = sum.wrapping_add(c.off(fd).wrapping_mul(z.off(fd)))
+        } else if o.code != ir.opc.COPY { return .None }
+        x = fd.input(def, 0)
+    }
+    .None
+}

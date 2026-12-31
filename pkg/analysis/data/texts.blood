@@ -1,0 +1,38 @@
+namespace analysis.data
+
+// Which function uses which text, as ExportStringRefs.java of bustin-out-decomp lists it. It takes more for a text than the analysis does.
+
+pub struct TextUse { pub function: u64, pub at: u64, pub text: str }
+
+priv const SHORTEST_USED: u64 = 4
+priv const LONGEST_USED: u64 = 1024
+
+/// `references` are those of the code, in order of address, and `functions` have their bodies.
+pub fn Sheet.text_uses(s: Sheet, references: Vec<analysis.Reference>, functions: Vec<program.Function>) -> Vec<TextUse> {
+    let bodies: Vec<(u64, u64, u64)> = []
+    for g in functions { for b in g.body { bodies.push((b.first, b.last, g.entry)) } }
+    bodies.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<TextUse> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    for r in references {
+        let .Memory(at) = r.to else { continue }
+        if r.kind is .Flow(_) | .Indirection || owner(bodies, at) is .Some(_) { continue }
+        let .Some(function) = owner(bodies, r.from) else { continue }
+        if !seen.insert((function, at)) { continue }
+        if s.text_at(at) is .Some(text) { out.push(TextUse { function, at, text }) }
+    }
+    out
+}
+priv fn owner(bodies: Vec<(u64, u64, u64)>, at: u64) -> Option<u64> {
+    let i = program.position(bodies.len(), at + 1) { k => bodies[k].0 }
+    if i > 0 && at <= bodies[i - 1].1 { .Some(bodies[i - 1].2) } else { .None }
+}
+
+/// The text of the item at an address, or 4 letters and more that stand there.
+priv fn Sheet.text_at(s: Sheet, at: u64) -> Option<str> {
+    if s.items.lookup(at) is .Some(i) { if i.what is .Text | .Wide { return .Some(s.letters_of(at, if i.what is .Wide { 2 } else { 1 }, i.size.to_u64())) } }
+    for width in 1u64..=2 { if s.letters(at, width, LONGEST_USED) is .Some(n) { if n >= SHORTEST_USED { return .Some(s.letters_of(at, width, (n + 1) * width)) } } }
+    .None
+}
+/// The letters in `size` bytes without the zero at the end. Every letter is one of ASCII, so its low byte says all.
+pub fn Sheet.letters_of(s: Sheet, at: u64, width: u64, size: u64) -> str { std.text.from_utf8_lossy([s.bytes[at - s.first + k * width] for k in 0..size / width - 1]) }

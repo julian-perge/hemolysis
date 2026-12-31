@@ -1,0 +1,114 @@
+namespace commands.dec
+
+/// .text at 0x11000 (0x100 bytes) and .data at 0x12000:
+///   11000  mov eax,[0x12000]; push eax; call 0x11020; add esp,4; ret
+///   11020  mov eax,[esp+4]; add eax,eax; ret
+///   11030  ret
+priv fn game_file() -> Vec<u8> fails { std.Malformed } {
+    let d = Vec.filled<u8>(0x700, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    for (at, v) in [(0x104u64, 0x10000u32), (0x108, 0x500), (0x10C, 0x4000), (0x110, 0x178), (0x118, 0x10178), (0x11C, 2), (0x120, 0x10380), (0x128, 0x11000 ^ 0xA8FC_57AB), (0x158, 0x11080 ^ 0x5B6D_40B6), (0x178, 0x1D0)] { d.put_u32_le(at, v) }
+    let sections = [[0x6u32, 0x11000, 0x100, 0x500, 0x100, 0x10480], [0x1u32, 0x12000, 0x40, 0x600, 0x30, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { d.put_u32_le(0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.data\0", 0, 12)
+    d.put_u32_le(0x580, 0x8000_00BD)
+    for x in [(0x500u64, "a10020010050e81500000083c404c3"), (0x520, "8b44240401c0c3"), (0x530, "c3")] { let bytes = std.enc.hex_decode_vec(x.1)?; for i in 0..bytes.len() { d[x.0 + i] = bytes[i] } }
+    d
+}
+priv const SYMBOLS: str = "address\tkind\tsize\tname\ttier\tevidence\n0x00011000\tfunction\t15\ttick\tsdk\tx\n0x00011020\tfunction\t7\tFUN_00011020\tauto\t\n0x00011030\tfunction\t1\tFUN_00011030\tauto\t\n"
+priv const LIBRARY: str = "address\tkind\tvalue\tsource\n0x00011020\tsignature\tint __cdecl(int n)\tx\n"
+
+priv fn write_game(symbols: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/t")?
+    std.sys.Fs.write("/g.xbe", game_file()?)?
+    std.sys.write_text("/s.txt", symbols)?
+    std.sys.write_text("/t/xbsymdb.tsv", "address\tlibrary\tname\tsource\n")?
+    std.sys.write_text("/t/library.tsv", LIBRARY)?
+    std.sys.write_text("/t/types.tsv", "name\tid\tdefinition\tsource\nint\t0x99\tint 4\tx\n")?
+}
+priv fn env(facts: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HEMO_GAME", "/g.xbe"), ("HEMO_SYMBOLS", "/s.txt"), ("HEMO_TABLES", "/t"), ("HEMO_FACTS", facts.clone())])? }
+
+/// What hemo reads for `dec`, and its answer.
+priv fn ask(ats: Vec<str>, how: str = "") -> commands.Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { commands.Refused } {
+    let c = all()
+    let a = commands.Args.new()
+    a.json = how == "json"
+    a.put(c[0].params[0], ats)?
+    if how == "bare" { a.put(c[0].params[1], [""])? }
+    let g = commands.Game.load(commands.Files.find("/", commands.Given {})?, c[0].reads(a))?
+    g.find_facts(c[0].reads(a), project.Cache { folder: "/cache", build: "a" })
+    dec(g, a)
+}
+priv fn text(a: commands.Answer) -> str { std.text.from_utf8_lossy(a.out) }
+
+/// The facts of the game as hemo finds them out.
+priv fn own_facts() -> program.Program needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed, project.Failed } {
+    let s = project.Sources.read(game_file()?, "g", project.Texts { symbols: project.Text { path: "s", text: SYMBOLS.clone() }, library: project.Text { path: "l", text: LIBRARY.clone() }, types: project.Text { path: "t", text: "name\tid\tdefinition\tsource\nint\t0x99\tint 4\tx\n" } })?
+    s.project([], project.Cache.off(""))?.program()
+}
+
+priv const TWICE: str = "\nint __cdecl FUN_00011020(int n)\n\n{\n  return n * 2;\n}\n\n"
+
+test "dec prints a line about the function and the C as the engine gives it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(SYMBOLS)?
+        let a = ask(["0x11020"])?
+        assert text(a) == "// 0x00011020 FUN_00011020 7 bytes, 7 lines, callers 0x00011000\n$TWICE" && a.code == commands.FOUND
+        assert text(ask(["0x11020"], "bare")?) == TWICE
+        // The caller and the processor come from the cache now.
+        let b = ask(["0x11004", "FUN_00011020"], "bare")?
+        assert text(b).starts_with("\nvoid tick(void)\n") && text(b).ends_with(TWICE)
+        assert text(ask(["0x11004"])?).starts_with("// 0x00011000 tick 15 bytes, with 0x00011004 in it, ") && text(ask(["tick"])?).contains(", no callers\n")
+        let j = std.json.Value.parse(text(ask(["0x11022"], "json")?).trim())?
+        assert j.encode() == "{\"at\":\"0x11022\",\"function\":\"0x00011020\",\"name\":\"FUN_00011020\",\"size\":7,\"callers\":[\"0x00011000\"],\"code\":${std.json.encode(TWICE)}}"
+    }
+}
+
+test "a new name shows in the next answer, also where the function is called" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(SYMBOLS)?
+        let before = text(ask(["0x11000", "0x11020"])?)
+        std.sys.write_text("/s.txt", SYMBOLS.replace("FUN_00011020\tauto\t", "Double\tstring\tx"))?
+        assert before.contains("FUN_00011020(") && text(ask(["0x11000", "0x11020"])?) == before.replace("FUN_00011020", "Double")
+    }
+}
+
+test "an address without a function is an error, and the others still count" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(SYMBOLS)?
+        let a = ask(["0x11018", "nobody", "0x11020"], "bare")?
+        assert text(a) == TWICE && a.code == commands.NOT_FOUND && a.errors.len() == 2
+        assert a.errors[0] == "0x11018: no function has this address in it. The nearest begin at 0x00011000 and 0x00011020" && a.errors[1].starts_with("nobody: ")
+        assert ask(["0x11018"], "json")?.out.view_of().starts_with(b"{\"at\":\"0x11018\",\"error\":")
+    }
+}
+
+test "the facts of a file take the place of hemo's own, with their names" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/facts.txt")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(SYMBOLS)?
+        let own = provide { std.sys.Env.Fixed(env("")?) } { ask(["0x11020", "0x11000"], "bare")? }
+        let records = std.text.from_utf8_lossy(program.write(own_facts()?))
+        std.sys.write_text("/facts.txt", records.replace("FUN_00011020", "Elsewhere"))?
+        let a = ask(["0x11020", "0x11000"], "bare")?
+        assert text(a) == text(own).replace("FUN_00011020", "Elsewhere") && a.code == commands.FOUND
+        assert text(ask(["0x11020"])?).starts_with("// 0x00011020 Elsewhere 7 bytes, 7 lines, callers unknown\n")
+        std.sys.write_text("/facts.txt", records.replace("model=", "modell="))?
+        let b = ask(["0x11020"])?
+        assert b.code == commands.FAILED && text(b) == "" && b.errors[0].starts_with("the facts about the code: /facts.txt:")
+    }
+}
+
+test "a function for which the engine fails has the reason, and the exit code says that hemo failed" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/facts.txt")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(SYMBOLS)?
+        let p = own_facts()?
+        p.functions[2].returns = .Some(program.Returned { ty: .Named { name: "missing", id: 1, size: .None }, at: .Register { offset: 0, size: 4 } })
+        std.sys.Fs.write("/facts.txt", program.write(p).into_vec())?
+        // That is worse than an address without a function, in either order.
+        for ats in [["0x11030", "0x11018", "0x11020"], ["0x11018", "0x11030", "0x11020"]] {
+            let a = ask(ats.to_vec(), "bare")?
+            assert text(a) == TWICE && a.code == commands.FAILED && a.errors.any({ e => e.starts_with("0x11030: the engine gives no C: function 00011030: ") })
+        }
+        assert ask(["0x11030"], "json")?.out.view_of().starts_with(b"{\"at\":\"0x11030\",\"error\":\"the engine gives no C: ")
+    }
+}

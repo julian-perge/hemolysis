@@ -1,0 +1,4 @@
+kit, the Blood library of julian-perge, from a repo that is not public. Commit f1fb126302c4eeda57bfde3eb8ec792f90f7de64.
+
+It is copied unchanged. Only the files that this repo uses are here: compiler, files, path, problem, re, run, script.
+Change them there, then copy them again and write the new commit here.

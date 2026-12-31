@@ -1,0 +1,207 @@
+namespace analysis.outside
+
+// Whether an address begins code. Ported from PseudoDisassembler.checkValidSubroutine: it follows the code and looks at what stands there, but not at what the
+// instructions compute.
+//
+// Not here, because x86 has none: delay slots, and addresses whose lowest bit chooses the instruction set.
+
+/// After so many instructions it is code.
+priv const LONGEST: u64 = 4000
+/// So many instructions in a row whose bytes are all the same are still code.
+priv const MOST_EQUAL: u32 = 4
+
+/// Why an address begins no code, and where that shows.
+@derive(Copy, Eq)
+pub struct Refusal { pub at: u64, pub why: Why }
+@derive(Copy, Eq)
+pub enum Why {
+    /// It is 8 zeros, or there are no bytes.
+    Zeros
+    /// The bytes there are no instruction, or too many are equal.
+    Unreadable
+    /// A jump there goes to the next instruction.
+    Jump
+    /// The memory there holds no code.
+    Memory
+    /// An item stands there.
+    Item
+    /// Known code stands there, and nothing that points to code may run on in it.
+    Code
+    /// Something refers to it: the middle of an instruction, or for a number in an instruction any place but the first.
+    Target
+    /// No way ends in a return or goes to a function.
+    Endless
+    /// It is only one instruction.
+    Short
+}
+
+/// The code of a program, read when it is asked for.
+pub struct Look {
+    pub env: ir.Env
+    pub code: analysis.body.Code
+    decoder: listing.Decoder
+}
+pub fn Look.new(env: ir.Env, memory: listing.Image) -> Look { Look { env: env.clone(), code: analysis.body.Code.new(listing.Decoder.of(env), memory.clone()), decoder: listing.Decoder.of(env) } }
+/// The instruction at an address, if there is one.
+pub fn Look.step(mut l: Look, at: u64) -> Option<analysis.body.Step> { if l.code.step(l.env.code[0], at) is .Some(k) { .Some(l.code.steps[k]) } else { .None } }
+
+/// What decides beside the code itself.
+pub struct Known {
+    pub blocks: Vec<program.Block> = []
+    /// Where functions begin.
+    pub entries: Set<u64> = Set.new()
+    /// Those of them that never return, also when they only jump to one that does not.
+    pub endless: Set<u64> = Set.new()
+    /// Where the first reference of each instruction goes.
+    pub first: Map<u64, u64> = Map.new()
+    /// Where something reads or writes.
+    pub used: Set<u64> = Set.new()
+    /// Where a reference of the code goes that is no plain number.
+    pub named: Set<u64> = Set.new()
+    /// Where only plain numbers go. Ghidra looks for those later, and only in a part of the code, so they say nothing about code.
+    pub numbers: Set<u64> = Set.new()
+}
+pub fn Known.of(p: program.Program) -> Known {
+    let k = Known { blocks: p.blocks.clone() }
+    for i in 0..p.functions.len() {
+        let entry = p.functions[i].entry
+        let _ = k.entries.insert(entry)
+        if p.function_at(p.behind(i) ?? entry) is .Some(last) { if p.functions[last].no_return { let _ = k.endless.insert(entry) } }
+    }
+    k
+}
+pub fn Known.add(mut k: Known, all: Vec<analysis.Reference>) {
+    for r in all {
+        let .Memory(to) = r.to else { continue }
+        if r.source is .Number { if !k.named.contains(to) { let _ = k.numbers.insert(to) }; continue }
+        if k.named.insert(to) { let _ = k.numbers.remove(to) }
+        if !k.first.contains(r.from) { k.first.insert(r.from, to) }
+        if r.kind is .Read | .Write | .ReadWrite { let _ = k.used.insert(to) }
+    }
+}
+/// Whether anything but a plain number refers to an address.
+priv fn is_target(k: Known, s: analysis.data.Sheet, at: u64) -> bool {
+    if !k.numbers.contains(at) { return s.is_target(at) }
+    for i in s.items.values_view() { if s.pointee(i) == .Some(at) { return true } }
+    false
+}
+
+priv fn block_at(k: Known, at: u64) -> Option<program.Block> {
+    for b in k.blocks { if at >= b.span.first && at <= b.span.last { return .Some(b.clone()) } }
+    .None
+}
+pub fn Known.is_executable(k: Known, at: u64) -> bool { if block_at(k, at) is .Some(b) { b.execute } else { false } }
+
+/// Whether all bytes of an instruction are the same.
+pub fn Look.is_uniform(l: Look, x: analysis.body.Step) -> bool {
+    let w = l.code.memory.word(x.at)
+    for i in 1..x.length.to_u64() { if i >= 8 || (w >> (8 * i)) & 0xff != w & 0xff { return false } }
+    true
+}
+
+/// The instructions from an address on that follow each other up to a call or an end, or the address of one that cannot be read.
+pub fn Look.run(mut l: Look, from: u64) -> Result<Set<u64>, u64> {
+    let out: Set<u64> = Set.new()
+    let at = from
+    let (equal, byte) = (0u32, 0u64)
+    loop {
+        let .Some(x) = l.step(at) else { return .Err(at) }
+        let _ = out.insert(at)
+        let b = l.code.memory.word(at) & 0xff
+        equal = if !l.is_uniform(x) { 0 } else if equal > 0 && b == byte { equal + 1 } else { 1 }
+        byte = b
+        if equal > MOST_EQUAL { return .Err(at) }
+        if x.kind.is_call() || out.len() >= LONGEST { return .Ok(move out) }
+        let .Some(next) = x.fall else { return .Ok(move out) }
+        at = next
+    }
+}
+
+/// Whether a call goes to a function that never comes back, itself or through a pointer that the program holds.
+pub fn Look.never_returns(l: Look, k: Known, x: analysis.body.Step) -> bool {
+    if !x.kind.is_call() { return false }
+    let to = l.code.targets_of(x)
+    if to.len() > 0 { return k.endless.contains(to[0]) }
+    if x.kind is .ComputedCall && x.through is .Some(cell) { k.endless.contains(l.code.memory.word(cell) & 0xffff_ffff) } else { false }
+}
+
+pub fn Look.returns(mut l: Look, x: analysis.body.Step) -> bool {
+    if !(x.kind is .Terminator | .ConditionalTerminator | .JumpTerminator | .CallTerminator | .ComputedCallTerminator) { return false }
+    let r = try l.decoder.at(l.env.code[0], l.code.memory, x.at)
+    if r is .Ok(i) { i.pcode.ops.any { op => op.code == RETURN } } else { false }
+}
+priv const RETURN: u8 = 10
+
+/// The instruction that holds an address. `seen` has the length of each by its address.
+priv fn holder(seen: Map<u64, u64>, at: u64) -> Option<u64> {
+    for back in 0..std.num.min(16, at) { if seen.lookup(at - back) is .Some(n) { if back < n { return .Some(at - back) } } }
+    .None
+}
+/// Take the first target that nobody has followed.
+priv fn next_of(seen: Map<u64, u64>, mut untried: Vec<u64>) -> Option<u64> {
+    for i in 0..untried.len() {
+        let t = untried[i]
+        if holder(seen, t) is .Some(_) { continue }
+        let _ = try untried.remove(i)
+        return .Some(t)
+    }
+    .None
+}
+
+/// Why an address begins no code, or nothing if it does. `runs_on` says that the code may go on in code that is known already, which is so when data points
+/// to it.
+pub fn Look.refusal(mut l: Look, k: Known, sheet: analysis.data.Sheet, entry: u64, runs_on: bool) -> Option<Refusal> {
+    if l.code.memory.count(entry, 8) < 8 || l.code.memory.word(entry) == 0 { return .Some(Refusal { at: entry, why: .Zeros }) }
+    let seen: Map<u64, u64> = Map.new()
+    let untried: Vec<u64> = []
+    let (ends, calls) = (false, false)
+    let block: Set<u64> = Set.new()
+    let at: Option<u64> = .Some(entry)
+    for _ in 0..LONGEST {
+        let .Some(here) = at else { break }
+        if !block.contains(here) { match l.run(here) { .Ok(b) => block = b, .Err(x) => return .Some(Refusal { at: x, why: .Unreadable }) } }
+        let .Some(x) = l.step(here) else { return .Some(Refusal { at: here, why: .Unreadable }) }
+        seen.insert(here, x.length.to_u64())
+        if l.never_returns(k, x) { at = next_of(seen, mut untried); continue }
+        ends = ends || l.returns(x)
+        let next = x.fall
+        let to = l.code.targets_of(x).to_vec()
+        let computed = x.kind is .ComputedJump | .ConditionalComputedJump
+        if x.kind.is_jump() {
+            for t in to {
+                if next == .Some(t) { return .Some(Refusal { at: here, why: .Jump }) }
+                // Like Ghidra this forgets where a conditional jump to a function goes on.
+                if k.entries.contains(t) { calls = true; next = .None } else { untried.push(t) }
+            }
+            if to.is_empty() { ends = true }
+        }
+        if x.kind.is_call() || computed {
+            if to.is_empty() { if k.first.lookup(here) is .Some(t) { to.push(t) } }
+            for t in to {
+                if k.entries.contains(t) { calls = true }
+                if block_at(k, t) is .Some(b) { if b.read && !b.execute { return .Some(Refusal { at: here, why: .Memory }) } }
+            }
+        }
+        at = if next is .None { next_of(seen, mut untried) } else { next }
+    }
+    // What nobody has followed lies in an instruction, and must be its start.
+    for t in untried { if holder(seen, t) is .Some(x) { if x != t { return .Some(Refusal { at: t, why: .Target }) } } }
+    if !ends && !calls { return .Some(Refusal { at: entry, why: .Endless }) }
+    in_the_way(k, sheet, entry, seen, runs_on, calls)
+}
+
+/// What stands in the way of these instructions. PseudoDisassembler.checkPseudoBody.
+priv fn in_the_way(k: Known, s: analysis.data.Sheet, entry: u64, code: Map<u64, u64>, runs_on: bool, calls: bool) -> Option<Refusal> {
+    let all = code.keys()
+    all.sort()
+    for at in all {
+        for x in at..at + (code.lookup(at) ?? 1) {
+            if !k.is_executable(x) { return .Some(Refusal { at: x, why: .Memory }) }
+            if s.item(x) is .Some(i) { return .Some(Refusal { at: i.at, why: .Item }) }
+            if !runs_on && !s.is_empty(x) { return .Some(Refusal { at: x, why: .Code }) }
+            // Two instructions can overlap, and then the start of one is no middle.
+            if (!code.contains(x) || !runs_on && x != entry) && is_target(k, s, x) { return .Some(Refusal { at: x, why: .Target }) }
+        }
+    }
+    if runs_on || calls || all.len() > 1 { .None } else { .Some(Refusal { at: entry, why: .Short }) }
+}

@@ -1,0 +1,61 @@
+/// A Windows job object holds slot and all that it starts. std has none for the process itself.
+namespace slot.job
+
+priv const BASIC_ACCOUNTING: i32 = 1
+
+priv const EXTENDED_LIMITS: i32 = 9
+
+priv const KILL_ON_CLOSE: u32 = 0x2000
+
+@repr(C)
+@derive(Copy)
+priv struct Accounting {
+    user_time: i64 = 0
+    kernel_time: i64 = 0
+    period_user_time: i64 = 0
+    period_kernel_time: i64 = 0
+    page_faults: u32 = 0
+    processes: u32 = 0
+    active_processes: u32 = 0
+    terminated_processes: u32 = 0
+}
+
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION, of which only the flags are set.
+@repr(C)
+priv struct Limits {
+    process_time: u64 = 0
+    job_time: u64 = 0
+    flags: u32 = 0
+    others: [u64; 15] = [0; 15]
+}
+
+pub extern service Kernel {
+    fn new_job(attributes: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn limit(job: u64, class: i32, limits: Limits, size: u32) -> i32 = "SetInformationJobObject"
+    fn this_process() -> u64 = "GetCurrentProcess"
+    fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn ask(job: u64, class: i32, mut answer: Accounting, size: u32, returned: u64) -> i32 = "QueryInformationJobObject"
+    fn times(process: u64, mut created: u64, mut ended: u64, mut kernel_time: u64, mut user_time: u64) -> i32 = "GetProcessTimes"
+}
+
+/// Puts this process, and so all that it starts from now on, into a new job. Nothing closes the handle, so Windows does it
+/// when this process ends in any way, and then Windows ends all others in the job.
+pub fn begin() -> Option<u64> needs { Kernel } {
+    if !(std.os.target() is .Windows) { return .None }
+    let job = Kernel.new_job(0, 0)
+    let is_ready = job != 0 && Kernel.limit(job, EXTENDED_LIMITS, Limits { flags: KILL_ON_CLOSE }, 144) != 0 && Kernel.assign(job, Kernel.this_process()) != 0
+    if is_ready { .Some(job) } else { .None }
+}
+
+/// The CPU seconds of all processes that were ever in the job, without this one: slot looks after the command 10 times a second, and that is no work of the command.
+pub fn cpu_seconds(job: u64) -> f64 needs { Kernel } {
+    if !(std.os.target() is .Windows) { return 0.0 }
+    let answer = Accounting {}
+    if Kernel.ask(job, BASIC_ACCOUNTING, mut answer, 48, 0) == 0 { return 0.0 }
+    let created: u64 = 0
+    let ended: u64 = 0
+    let kernel_time: u64 = 0
+    let user_time: u64 = 0
+    if Kernel.times(Kernel.this_process(), mut created, mut ended, mut kernel_time, mut user_time) == 0 { return 0.0 }
+    (answer.user_time + answer.kernel_time - (kernel_time + user_time).to_i64()).to_f64() / 1e7
+}

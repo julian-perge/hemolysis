@@ -1,0 +1,47 @@
+namespace commands.mcp
+
+// The commands of hemo as MCP tools.
+//
+// The server answers nothing itself. For each call it runs this program again with the words that a shell would give it, so the text is the one of the
+// shell, every file is read anew, and a crash ends one answer and not the server.
+
+pub const NAME: str = "mcp"
+
+/// `serve` does its work. It is in the table for the help and the command line.
+pub fn all() -> Vec<commands.Command> {
+    [commands.Command {
+        name: NAME.clone()
+        help: "serve the other commands to an agent over MCP, on stdin and stdout"
+        when: "An MCP client such as Claude Code or Codex starts it. In a shell, use the other commands."
+        params: []
+        more: """
+            Each command is a tool with the same name, and its parameters are the fields. --limit 9 is the field limit there. In .mcp.json:
+
+              {"mcpServers": {"hemo": {"type": "stdio", "command": "hemo", "args": ["mcp"]}}}
+
+            The server finds the files as every command does, from the folder in which it starts. It ends when its stdin closes.
+            An answer has at most $LIMIT bytes, and then it says how much is missing and how to get the rest.
+            """
+        answer: { _, _ => commands.Answer.refused("hemo mcp speaks JSON-RPC and has no answer of its own") }
+    }]
+}
+
+priv const ABOUT: str = """
+    hemo reads an Xbox game without Ghidra: names, memory, code and C. No tool here changes the game or its names.
+    An address is 0x and hex digits. A name of symbols.txt works everywhere in its place. The field at takes several at once, which is faster than many calls.
+    The texts are those of the command line. An option in them, such as --limit 154, is the field limit here.
+    An edit of symbols.txt shows in the next answer. The first question about the code of a new game file takes some seconds.
+    """
+
+/// A tool for each command, but not for this one.
+pub fn served(all: Vec<commands.Command>) -> Vec<commands.Command> { [c.clone() for c in all if c.name != NAME] }
+
+priv fn tool(c: commands.Command) -> mcp.Tool fails { mcp.Error } {
+    let about = "${c.help}. ${c.when}\n\n${c.more.trim()}\n\nAn answer of more than $LIMIT bytes is cut and says so."
+    mcp.Tool.new(c.name.clone(), about, mcp.Schema.parse(schema(c))?).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(!c.writes), open_world_hint: .Some(false) })
+}
+
+priv fn session(tools: Vec<commands.Command>) -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config { instructions: .Some(ABOUT.clone()), ..mcp.Session.Config.new("hemo", commands.VERSION.clone()) }
+    mcp.Session.new(move config, mcp.Catalog.new(tools: [tool(c)? for c in tools])?)?
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "commands.check"
+    caps: [.Fs, .Env, .Clock, .Process]
+    deps: [
+        Dep { name: "commands", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "project", caps: [.Fs, .Env, .Clock, .Process] }
+        Dep { name: "program", caps: [] }, Dep { name: "xbe", caps: [] }, Dep { name: "xbe.listing", caps: [] }, Dep { name: "names", caps: [] }
+        Dep { name: "listing" }, Dep { name: "analysis" }, Dep { name: "ir" }, Dep { name: "sleigh" }
+    ]
+    test_caps: [.Scheduler]
+}

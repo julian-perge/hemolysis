@@ -1,0 +1,222 @@
+namespace replay
+
+priv const LIST: str = """
+    n	hemo	path	query
+    2	dec 0x00011000	/force_decompile	{"function": "0x00011000"}
+    1	dec 0x00011000 Nobody ; func 0x00011000 Nobody	/get_functions	{"fields": "decompiled_code", "functions": "0x00011000,Nobody"}
+    1	mem 0x00012000 --bytes 2	/read_memory	{"address": "0x00012000", "length": 2}
+
+    """
+priv const RECORDED: str = r#"["/force_decompile", "{\"function\": \"0x00011000\"}", 0.1, "{\"address\":\"00011000\",\"name\":\"tick\",\"decompiled\":\"\\n/* Made up */\\n\\nvoid tick(void)\\n\\n{\\n  a();\\n}\\n\"}"]
+["/get_functions", "{\"fields\": \"decompiled_code\", \"functions\": \"0x00011000,Nobody\"}", 0.1, "{\"functions\":{\"0x00011000\":{\"address\":\"00011000\",\"name\":\"tick\",\"size\":4,\"decompiled_code\":\"\\n// Made up\\n\\nvoid tick(void)\\n\\n{\\n  a();\\n}\\n\"},\"Nobody\":{\"error\":\"not found\"}}}"]
+["/read_memory", "{\"address\": \"0x00012000\", \"length\": 2}", 0.1, "{\"hex\":\"00ff\"}"]
+"#
+priv const CODE: str = r#"\n/* Made up */\n\nvoid tick(void)\n\n{\n  a();\n}\n"#
+
+priv fn known(names: Vec<str>) -> Vec<Known> { [k.clone() for k in commands() if names.contains(k.name)] }
+priv fn asked() -> Vec<Question> fails { Unreadable } { questions(LIST, RECORDED, known(["dec", "mem"]))? }
+priv fn tick(code: str) -> str { "{\"at\":\"0x00011000\",\"function\":\"0x00011000\",\"name\":\"tick\",\"code\":\"$code\"}\n" }
+priv const NOBODY: str = "{\"at\":\"Nobody\",\"error\":\"no\"}\n"
+
+/// The counts for the question at a position: equal, listed, different, wrong exit codes.
+priv fn counts(i: u64, out: str, code: Option<u8>, list: Listed, planted: bool) -> (u64, u64, u64, u64) fails { Unreadable } {
+    let t = Tally {}
+    t.add(asked()?[i], Answer { out: out.clone(), code }, list, if planted { .FirstFact } else { .Nowhere })
+    assert t.report.len() == t.different + t.exits_different && t.exits + t.exits_different == 1
+    (t.equal, t.listed, t.different, t.exits_different)
+}
+
+test "the questions of the chosen commands, each with what Ghidra said" {
+    let q = asked()?
+    assert [x.line.clone() for x in q] == ["dec 0x00011000", "dec 0x00011000 Nobody", "mem 0x00012000 --bytes 2"]
+    // The two styles of a comment are one.
+    assert q[0].wanted[0].1 == q[1].wanted[0].1 && q[1].wanted[1] == ("Nobody", Said.Nothing)
+    assert questions(LIST, RECORDED, known(["mem"]))?.len() == 1 && questions(LIST, RECORDED, commands())?.len() == 4
+    assert (try questions(LIST.replace("\t/read_memory", "\t/other"), RECORDED, commands())) is .Err(_)
+    // An answer without the field that was asked for is no answer.
+    assert (try questions(LIST, RECORDED.replace("decompiled_code\\\":", "code\\\":"), commands())) is .Err(_)
+}
+
+test "words of a command" {
+    assert words("find ins call \"+ 0x1b8]\" --limit 3") == ["find", "ins", "call", "+ 0x1b8]", "--limit", "3"]
+}
+
+test "equal answers count, and every other answer is a difference" {
+    let none = Listed {}
+    assert counts(0, tick(CODE), .Some(0), none, false)? == (1, 0, 0, 0)
+    assert counts(1, "${tick(CODE)}$NOBODY", .Some(1), none, false)? == (2, 0, 0, 0)
+    assert counts(2, "{\"at\":\"0x00012000\",\"hex\":\"00ff\"}\n", .Some(0), none, false)? == (1, 0, 0, 0)
+    for bad in [tick("$CODE "), tick(CODE).replace("tick\",", "tock\","), tick(CODE).replace("function\":\"0x00011000", "function\":\"0x00011001"), "", "{\"at\":\"0x00011000\",\"error\":\"no\"}\n", tick(CODE).replace("\"at\":\"0x00011000", "\"at\":\"0x00011004")] {
+        let (equal, listed, different, _) = counts(0, bad, .Some(0), none, false)?
+        assert equal == 0 && listed == 0 && different > 0
+    }
+    assert counts(0, "${tick(CODE)}what\n", .Some(0), none, false)? == (1, 0, 1, 0)
+    // An answer where Ghidra has nothing, a wrong exit code, and a program that was stopped.
+    assert counts(1, "${tick(CODE)}${tick(CODE).replace("at\":\"0x00011000", "at\":\"Nobody")}", .Some(1), none, false)? == (1, 0, 1, 0)
+    assert counts(1, "${tick(CODE)}$NOBODY", .Some(0), none, false)? == (2, 0, 0, 1)
+    assert counts(0, tick(CODE), .None, none, false)? == (1, 0, 0, 1)
+}
+
+test "a planted error is a difference in each command" {
+    assert counts(0, tick(CODE), .Some(0), Listed {}, true)? == (0, 0, 1, 0)
+    assert counts(1, "$NOBODY${tick(CODE)}", .Some(1), Listed {}, true)? == (1, 0, 1, 0)
+    assert counts(2, "{\"at\":\"0x00012000\",\"hex\":\"00ff\"}\n", .Some(0), Listed {}, true)? == (0, 0, 1, 0)
+}
+
+test "a listed difference counts only for its set, its values and with a reason" {
+    let ghidra = CODE.replace("\\n", "\n")
+    let row = check.Listed { line: 7, table: "c", key: "00011000", set: "own", what: "text", reference: check.short(ghidra), ours: check.short(ghidra.replace("a()", "b()")), reason: "order", evidence: "x" }
+    let list = Listed.of([row.clone()], "own")
+    let other = tick(CODE.replace("a()", "b()"))
+    assert counts(0, other, .Some(0), list, false)? == (0, 1, 0, 0)
+    assert counts(0, other, .Some(0), Listed.of([row.clone()], "facts"), false)? == (0, 0, 1, 0)
+    assert counts(0, other, .Some(0), Listed.of([check.Listed { reason: "", ..row }], "own"), false)? == (0, 0, 1, 0)
+    assert counts(0, tick(CODE.replace("a()", "c()")), .Some(0), list, false)? == (0, 0, 1, 0)
+    // The name differs too, and no row says that.
+    assert counts(0, other.replace("tick\",", "tock\","), .Some(0), list, false)? == (0, 0, 1, 0)
+    // A row about a difference that is gone.
+    assert counts(0, tick(CODE), .Some(0), list, false)? == (0, 0, 1, 0)
+}
+
+test "a request names a program and known commands" {
+    let r = request(["ask", "hemo", "dec", "--set", "own", "mem", "dec", "--all", "--plant", "mem", "--jobs", "2"])?
+    assert r.hemo == "hemo" && [k.name.clone() for k in r.only] == ["dec", "mem"] && r.set == "own" && r.all && r.plant == "mem" && r.jobs == 2
+    for bad in ["ask hemo", "ask hemo mcp", "ask hemo dec --set", "ask hemo dec --jobs x", "ask hemo dec --plant mem"] { assert (try request(bad.split(" "))) is .Err(_) }
+}
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// The verdict on one line, or all lines, of hemo for what Ghidra said to a question.
+priv fn verdict(c: Command, path: str, query: str, answer: str, out: str, code: u8 = 0, planted: bool = false) -> (u64, u64, u64) fails { Unreadable, std.json.Bad } {
+    let t = Tally {}
+    t.add(Question { line: "x", command: c, wanted: wanted_of(c, path, json(query)?, json(answer)?)? }, Answer { out: out.clone(), code: .Some(code) }, Listed {}, if planted { .FirstFact } else { .Nowhere })
+    (t.equal, t.different, t.exits_different)
+}
+
+test "dis: every instruction in its order, from the first to the last" {
+    let (q, a) = (r#"{"address":"0x10"}"#, r#"{"instructions":[{"address":"00000010","instruction":"NOP"},{"address":"00000011","instruction":"RET"}],"resolved_function":{"name":"f","address":"00000010"}}"#)
+    let line = r#"{"at":"0x10","function":"0x00000010","name":"f","size":2,"instructions":[{"address":"0x00000010","text":"NOP"},{"address":"0x00000011","text":"RET"}]}"#
+    assert verdict(.Dis, "/disassemble_function", q, a, line)? == (1, 0, 0) && verdict(.Dis, "/disassemble_function", q, a, line, 0, true)? == (0, 1, 0)
+    for bad in [line.replace(r#"{"address":"0x00000010","text":"NOP"},"#, ""), line.replace(r#",{"address":"0x00000011","text":"RET"}"#, ""), line.replace("RET\"}", "RET\"},{\"address\":\"0x00000012\",\"text\":\"NOP\"}"), line.replace("RET", "NOP"), line.replace(r#""name":"f""#, r#""name":"g""#)] { assert verdict(.Dis, "/disassemble_function", q, a, bad)? == (0, 1, 0) }
+    assert verdict(.Dis, "/disassemble_function", q, r#"{"error":"no"}"#, r#"{"at":"0x10","error":"x"}"#, 1)? == (1, 0, 0)
+    // The other endpoints: mnemonic and operands apart, and the lines before in the wrong order.
+    assert verdict(.Dis, "/disassemble_bytes", r#"{"start_address":"0x10"}"#, r#"{"instructions":[{"address":"00000010","mnemonic":"MOV","operands":"CL, 0x1"}]}"#, r#"{"at":"0x10","function":null,"name":null,"instructions":[{"address":"0x00000010","text":"MOV CL,0x1"}]}"#)? == (1, 0, 0)
+    let around = r#"{"0x11":{"instruction":"RET","context_before":["00000010: NOP","0000000f: CLC"],"context_after":[]},"0x12":{"error":"no"}}"#
+    let said = r#"{"at":"0x11","function":null,"name":null,"instructions":[{"address":"0x0000000F","text":"CLC"},{"address":"0x00000010","text":"NOP"},{"address":"0x00000011","text":"RET"}]}"#
+    assert verdict(.Dis, "/get_assembly_context", r#"{"xref_sources":"0x11,0x12"}"#, around, "$said\n{\"at\":\"0x12\",\"error\":\"x\"}", 1)? == (2, 0, 0)
+}
+
+test "a list that Ghidra cut has to go on" {
+    let a = r#"{"functions":{"0x10":{"name":"f","size":1,"address":"00000010","disassembly":[{"address":"00000010","mnemonic":"NOP","operands":""}],"caller_count":2,"callers":[{"address":"00000020"}],"truncation":{"disassembly":true,"callers":true}}}}"#
+    let dis = r#"{"at":"0x10","function":"0x00000010","name":"f","instructions":[{"address":"0x00000010","text":"NOP"},{"address":"0x00000011","text":"RET"}]}"#
+    let q = r#"{"fields":"callers,disassembly"}"#
+    assert verdict(.Dis, "/get_functions", q, a, dis)? == (1, 0, 0) && verdict(.Dis, "/get_functions", q, a, dis.replace(r#",{"address":"0x00000011","text":"RET"}"#, ""))? == (0, 1, 0)
+    assert verdict(.Dis, "/get_functions", q, a, dis.replace(r#"[{"address":"0x00000010""#, r#"[{"address":"0x0000000F","text":"NOP"},{"address":"0x00000010""#))? == (0, 1, 0)
+    let func = r#"{"at":"0x10","function":"0x00000010","name":"f","start":"0x00000010","end":"0x00000010","size":1,"signature":"s","callers":["0x00000020","0x00000030"],"callees":[],"refs":[]}"#
+    assert verdict(.Func, "/get_functions", q, a, func)? == (1, 0, 0)
+    for bad in [func.replace(r#","0x00000030""#, ""), func.replace("0x00000020", "0x00000021"), func.replace("0x00000030\"", "0x00000030\",\"0x00000040\"")] { assert verdict(.Func, "/get_functions", q, a, bad)? == (0, 1, 0) }
+}
+
+test "func: the fields that were asked for, and no others" {
+    let a = r#"{"functions":{"0x11":{"name":"f","size":2,"address":"00000010","body_end":"00000011","refs":["0x00000040<0x00000050","0x00000050"],"callee_count":1,"callees":[{"address":"00000030"}]},"x":{"error":"no"}}}"#
+    let line = r#"{"at":"0x11","function":"0x00000010","name":"f","start":"0x00000010","end":"0x00000011","size":2,"signature":"nobody asked","callers":["0x00000020"],"callees":["0x00000030"],"refs":["0x00000040<0x00000050","0x00000050"]}"#
+    let nobody = "\n{\"at\":\"x\",\"error\":\"no\"}"
+    let q = r#"{"fields":"body_end,callees,refs"}"#
+    assert verdict(.Func, "/get_functions", q, a, "$line$nobody", 1)? == (2, 0, 0) && verdict(.Func, "/get_functions", q, a, "$line$nobody", 1, true)? == (1, 1, 0)
+    for bad in [line.replace(r#""size":2"#, r#""size":3"#), line.replace("0x00000030", "0x00000031"), line.replace("<0x00000050", ""), line.replace(r#""end":"0x00000011""#, r#""end":"0x00000012""#), line.replace(r#"["0x00000030"]"#, "[]")] { assert verdict(.Func, "/get_functions", q, a, "$bad$nobody", 1)? == (1, 1, 0) }
+    // A field that nobody can compare is no answer.
+    for fields in ["tags", "signature"] { assert (try wanted_of(.Func, "/get_functions", json("{\"fields\":\"$fields\"}")?, json(a)?)) is .Err(_) }
+}
+
+test "refs: place, kind and function of each, in any order, also of none" {
+    let (q, a) = (r#"{"addresses":"0x10,0x20"}"#, r#"{"references_by_address":{"0x10":[{"from_address":"00000030","type":"DATA"},{"from_address":"0000002a","type":"READ","from_function":"f"}],"0x20":[]}}"#)
+    let line = r#"{"at":"0x10","refs":[{"from":"0x0000002A","type":"READ","function":"f"},{"from":"0x00000030","type":"DATA","function":null}]}"#
+    let none = "\n{\"at\":\"0x20\",\"refs\":[]}"
+    assert verdict(.Refs, "/get_xrefs_to", q, a, "$line$none")? == (2, 0, 0) && verdict(.Refs, "/get_xrefs_to", q, a, "$line$none", 0, true)? == (1, 1, 0) && verdict(.Refs, "/get_xrefs_to", q, a, line)? == (1, 1, 0)
+    for bad in [line.replace("READ", "WRITE"), line.replace(r#""f""#, r#""g""#), line.replace(r#""function":null"#, r#""function":"f""#), line.replace("2A", "2B")] { assert verdict(.Refs, "/get_xrefs_to", q, a, "$bad$none")? == (1, 1, 0) }
+    let (from, to) = (r#"{"references":["To 0000001f to data x [DATA]","To EXTERNAL:0000002a to function y [COMPUTED_CALL]"]}"#, r#"{"at":"0x10","refs":[{"to":"0x0000001F","type":"DATA"},{"to":"EXTERNAL:0000002A","type":"COMPUTED_CALL"}]}"#)
+    assert verdict(.Refs, "/get_xrefs_from", r#"{"address":"0x10"}"#, from, to)? == (1, 0, 0) && verdict(.Refs, "/get_xrefs_from", r#"{"address":"0x10"}"#, from, to.replace("COMPUTED_CALL", "COMPUTED_JUMP"))? == (0, 1, 0)
+    // Of a function, only the references to its start are recorded.
+    let of = r#"{"functions":{"0x11":{"name":"f","size":2,"address":"00000010","xrefs":[]},"0x90":{"error":"no"}}}"#
+    assert verdict(.Refs, "/get_functions", r#"{"fields":"xrefs"}"#, of, "${line.replace("\"at\":\"0x10\"", "\"at\":\"0x11\"")}\n{\"at\":\"0x90\",\"refs\":[]}")? == (0, 0, 0)
+}
+
+test "find, strings and funcs: one list" {
+    let (q, a) = ("{}", r#"{"matches":[{"address":{"address":"00000010"},"mnemonic":"MOV","operands":"CL, 0x1"},{"address":{"address":"00000020"},"function":"f","mnemonic":"RET","operands":""}]}"#)
+    let out = "{\"address\":\"0x00000020\",\"function\":\"f\",\"text\":\"RET\"}\n{\"address\":\"0x00000010\",\"function\":null,\"text\":\"MOV CL,0x1\"}\n"
+    assert verdict(.Find, "/search_instructions", q, a, out)? == (1, 0, 0) && verdict(.Find, "/search_instructions", q, a, out, 0, true)? == (0, 1, 0)
+    assert verdict(.Find, "/search_instructions", q, a, out.replace("0x1", "0x2"))? == (0, 1, 0) && verdict(.Find, "/search_instructions", q, a, out.lines()[0])? == (0, 1, 0)
+    // Nothing found is exit code 1, and an answer that was cut is none.
+    assert verdict(.Find, "/search_instructions", q, r#"{"matches":[]}"#, "", 1)? == (1, 0, 0) && verdict(.Find, "/search_instructions", q, r#"{"matches":[]}"#, "", 0)? == (1, 0, 1)
+    assert verdict(.Find, "/search_instructions", q, a, "$out{\"missing\":3}\n")? == (0, 2, 0)
+    let (texts, said) = (r#"{"strings":[{"address":"00000010","value":"a\nb"}]}"#, r#"{"address":"0x00000010","text":"a\nb"}"#)
+    assert verdict(.Strings, "/list_strings", q, texts, said)? == (1, 0, 0) && verdict(.Strings, "/list_strings", q, texts, said, 0, true)? == (0, 1, 0) && verdict(.Strings, "/list_strings", q, texts, said.replace("nb", "nc"))? == (0, 1, 0)
+    let (functions, rows) = (r#"{"functions":[{"address":"00000010","name":"f","is_thunk":true}]}"#, r#"{"address":"0x00000010","name":"f","thunk":true}"#)
+    assert verdict(.Funcs, "/find_functions", q, functions, rows)? == (1, 0, 0) && verdict(.Funcs, "/find_functions", q, functions, rows, 0, true)? == (0, 1, 0) && verdict(.Funcs, "/find_functions", q, functions, rows.replace("true", "false"))? == (0, 1, 0)
+    assert verdict(.Funcs, "/find_code_gaps", q, r#"{"gaps":[{"start":"00000010","end":"0000001f"}]}"#, r#"{"start":"0x00000010","end":"0x0000001F"}"#)? == (1, 0, 0)
+}
+
+test "the rows of two tables that only one of them has" {
+    assert differences(["b", "a", "a"], ["a", "c", "b"]) == ["< a", "> c"] && differences([], []).is_empty() && differences(["a"], []) == ["< a"] && differences([], ["a"]) == ["> a"]
+}
+
+test "false code in no function is a row that only hemo has" {
+    let all = little([])?
+    let line = r#"{"function":"0x00011000","name":"f","instructions":[{"address":"0x00011000","text":"NOP","bytes":"90"},{"address":"0x00011001","text":"CALL 0x00011010","bytes":"e80a000000"},{"address":"0x00011008","text":"NOP","bytes":"90","mark":"in no function"},{"address":"0x00011010","text":"JMP 0x00011000","bytes":"e9ebffffff","mark":"in g"}]}"#
+    let good = known_pair(decoded(line)?, all)
+    assert good.sides.len() == 1 && good.sides[0].len() == 4 && differences([w.text.clone() for w in good.sides[0]], good.got).is_empty()
+    let bad = known_pair(decoded(line.replace("]}", r#",{"address":"0x00011030","text":"NOP","bytes":"90","mark":"in no function"}]}"#))?, all)
+    assert differences([w.text.clone() for w in bad.sides[0]], bad.got) == ["> 0x00011030\t1\tNOP\tin no function"]
+}
+
+test "a command line becomes a call by the schema of the tool" {
+    let mem = json(r#"{"properties":{"at":{"type":"array"},"bytes":{"type":"integer"},"as":{"type":"array"},"deep":{"type":"boolean"}}}"#)?
+    assert call_of(mem, "mem 0x10 --bytes 8 A --as hex,float --deep")? == r#"{"name":"mem","arguments":{"at":["0x10","A"],"bytes":8,"as":["hex","float"],"deep":true}}"#
+    let find = json(r#"{"properties":{"what":{"type":"string"},"pattern":{"type":"string"},"operands":{"type":"string"},"limit":{"type":"integer"}}}"#)?
+    assert call_of(find, "find ins call \"+ 0x1b8]\" --limit 3")? == r#"{"name":"find","arguments":{"what":"ins","pattern":"call","operands":"+ 0x1b8]","limit":3}}"#
+    // What the schema does not have cannot be asked.
+    assert (try call_of(mem, "mem 0x10 --len 3")) is .Err(_) && (try call_of(find, "find a b c d")) is .Err(_)
+    assert in_shell("find ins mov \"-0x4]\" --limit 3") == ["find", "--limit=3", "--", "ins", "mov", "-0x4]"] && in_shell("mem 0x10 --bytes 8") == ["mem", "0x10", "--bytes", "8"]
+}
+
+priv fn over_mcp(out: str, errors: str, code: u8, texts: Vec<str>, is_error: bool) -> bool {
+    unlike(std.sys.Output { status: .Code(code), stdout: out.clone(), stderr: errors.clone(), timed_out: false, elapsed_ms: 0 }, Told { texts: texts.clone(), is_error, took: 0.0 }).is_none()
+}
+
+test "every byte of an answer over MCP counts, and where a long one is cut" {
+    assert over_mcp("a\n", "", 0, ["a\n"], false) && over_mcp("a\n", "hemo: b\n", 1, ["a\n", "hemo: b"], false) && over_mcp("", "hemo: b\n", 1, ["hemo: b"], true)
+    for texts in [["a"].to_vec(), ["a\n\n"].to_vec(), ["a\n", ""].to_vec(), ["b\n"].to_vec()] { assert !over_mcp("a\n", "", 0, texts, false) }
+    assert !over_mcp("a\n", "", 0, [], false) && !over_mcp("a\n", "", 0, ["a\n"], true) && !over_mcp("a\n", "hemo: b\n", 3, ["a\n", "hemo: b"], false) && !over_mcp("a\n", "hemo: b\n", 1, ["a\n"], false)
+    let line = "${"x".repeat(99)}\n"
+    let (long, note) = (line.repeat(500), "it is cut and has 50000 bytes")
+    assert over_mcp(long, "", 0, [line.repeat(400), note.clone()], false)
+    for texts in [[line.repeat(399), note.clone()], [line.repeat(401), note.clone()], [line.repeat(400), "it is cut"], [long.clone(), note.clone()]] { assert !over_mcp(long, "", 0, texts.to_vec(), false) }
+    assert !over_mcp(long, "", 0, [line.repeat(400)], false)
+    // Only the age of the facts may differ.
+    assert over_mcp("facts      3 s old, made x\n", "", 0, ["facts      5 s old, made x\n"], false) && !over_mcp("facts      3 s old, made x\n", "", 0, ["facts      3 s old, made y\n"], false)
+}
+
+test "a planted row has to be named with its place, its line and its kind" {
+    let p = Plant { row: "0x00011000\tdata\t0\tx\tsdk\tx", kind: "in-code", says: "of tick" }
+    let lines = ["head", "0x00011000\tdata\t0\tx\tsdk\tx"].to_vec()
+    let good = Found { line: .Some(2), address: .Some("0x00011000"), kind: "in-code", why: "it is in the code of tick" }
+    assert is_found(p, lines, good)
+    for bad in [Found { line: .Some(1), ..good.clone() }, Found { line: .None, ..good.clone() }, Found { address: .Some("0x00011004"), ..good.clone() }, Found { kind: "size", ..good.clone() }, Found { why: "it is in code", ..good.clone() }] { assert !is_found(p, lines, bad) }
+    let gone = Plant { old: "0x00011000", of: "0x00011000", kind: "function-without-row" }
+    let none = Found { address: .Some("0x00011000"), kind: "function-without-row" }
+    assert is_found(gone, ["head"], none) && !is_found(gone, lines, none)
+    assert with_plants("a\n0x00011000\tb\nc\n", [gone.clone(), p])? == "a\nc\n0x00011000\tdata\t0\tx\tsdk\tx\n" && (try with_plants("a\n", [gone])).is_err()
+}
+
+test "the comment of an object file is its second section" {
+    let d = Vec.filled<u8>(110, 0)
+    d[2] = 2
+    d.copy_from_str(60, ".comment", 0, 8)
+    d.put_u32_le(76, 5)
+    d.put_u32_le(80, 100)
+    d.put_u32_le(96, 0xa00)
+    d.copy_from_str(100, "hello", 0, 5)
+    assert comment("a", d)? == std.bytes.of_str(".comment\0\n\0\0hello")
+    d.put_u32_le(80, 106)
+    assert (try comment("a", d)).is_err()
+}

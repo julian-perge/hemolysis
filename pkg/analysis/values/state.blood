@@ -1,0 +1,171 @@
+namespace analysis.values
+
+// What registers and memory hold while the code of a function is followed. Ported from Ghidra's VarnodeContext.
+
+pub struct State {
+    /// Where the instruction at work is.
+    pub at: u64 = 0
+    /// Byte by byte. A number is split, and every byte of another value has all of it.
+    registers: Vec<Option<Value>>
+    memory: Map<(Base, u64), Value> = Map.new()
+    /// The registers that the instruction at work has set. The operations behind it see them first, and `settle` makes them hold.
+    now: Vec<(u64, Value)> = []
+    temporaries: Vec<(u64, Value)> = []
+    /// Where each register, by offset and size, was set last on the way here.
+    set: Map<(u64, u32), u64> = Map.new()
+    /// What was there before each change, to go back.
+    past: Vec<Past> = []
+}
+@derive(Copy)
+priv enum Past { Register { offset: u64, old: Option<Value> }, Memory { base: Base, offset: u64, old: Option<Value> }, Set { offset: u64, size: u32, old: Option<u64> } }
+
+/// Whether a value that writable memory holds in the file still counts when the code runs. ContextEvaluator.allowAccess.
+@derive(Copy, Eq)
+pub enum Trust {
+    Yes
+    /// Only within 4 KiB behind the instruction, and it is doubtful.
+    Near
+    /// It is doubtful.
+    Doubtful
+}
+
+pub fn State.new(s: Scene) -> State {
+    let end: u64 = 0
+    for r in s.env.arch.machine.registers { if r.0.space == s.registers() { end = std.num.max(end, r.0.offset + r.0.size.to_u64()) } }
+    State { registers: Vec.filled(end, .None) }
+}
+
+/// A location of p-code as a value.
+pub fn location(v: sleigh.Var) -> Value { if v.space == 0 { number(v.offset, v.size) } else { Value { base: .Space(v.space), offset: v.offset, size: v.size } } }
+/// A register as a value.
+pub fn register(r: proto.Loc) -> Value { Value { base: .Space(r.space), offset: r.offset, size: r.size } }
+
+/// Put the bytes of a location together. Nothing if one is missing or they belong to different values.
+priv fn whole(size: u32, signed: bool, byte: u64 -> Option<Value>) -> Option<Value> {
+    let .Some(first) = byte(0) else { return .None }
+    if first.base is .Zero {
+        let n: u64 = 0
+        for i in 0u64..size.to_u64() {
+            let .Some(b) = byte(i) else { return .None }
+            if !(b.base is .Zero) { return .None }
+            n |= b.offset << (i * 8 & 63)
+        }
+        return .Some(number(if signed && size != 0 { extend(n, size) } else { n }, size))
+    }
+    if first.size != 0 && first.size != size { return .None }
+    for i in 1u64..size.to_u64() { if byte(i) != .Some(first) { return .None } }
+    .Some(if signed && first.size != 0 && first.size < 8 { value(first.base, extend(first.offset, size), first.size) } else { first })
+}
+priv fn part(v: Value, of: u32, i: u64) -> Value { if of == 1 || !(v.base is .Zero) { v } else { number(v.offset >> (i * 8 & 63), 1) } }
+
+priv fn find(list: Vec<(u64, Value)>, offset: u64) -> Option<Value> {
+    for x in list { if x.0 == offset { return .Some(x.1) } }
+    .None
+}
+priv fn keep(mut list: Vec<(u64, Value)>, offset: u64, v: Value) {
+    for x in mut list { if x.0 == offset { x.1 = v; return } }
+    list.push((offset, v))
+}
+
+/// What a location holds, `Unknown` if that is not known. For a register it is then the register itself. VarnodeContext.getValue.
+pub fn State.get(t: State, s: Scene, v: Value, signed: bool, trust: Trust) -> Value {
+    match v.base {
+        .Zero | .Doubt => v,
+        .Space(space) => {
+            let here = whole(v.size, signed) { i => if space == s.sla().unique { find(t.temporaries, v.offset + i) } else if space == s.registers() { find(t.now, v.offset + i) } else { .None } }
+            if here is .Some(x) { return x }
+            if space == s.sla().unique { return UNKNOWN }
+            if space == s.sla().code { return t.read(s, v, signed, trust) }
+            let .Some(x) = whole(v.size, signed) { i => t.registers[v.offset + i] } else { return v }
+            if x.base is .Unknown { return v }
+            if x.base is .Zero && (x.offset == 0 || x.offset == std.u64.MAX) { return value(.Doubt, x.offset, x.size) }
+            x
+        }
+        .Held { .. } | .Unknown | .NearUnknown => {
+            let x = whole(v.size, signed) { i => t.memory.lookup((v.base, v.offset + i)) } ?? UNKNOWN
+            // Another function may have changed it since.
+            if x.number() is .Some(n) && (n == 0 || n == std.u64.MAX) { UNKNOWN } else { x }
+        }
+        .Outside => UNKNOWN,
+    }
+}
+
+/// What the memory of the program holds.
+priv fn State.read(t: State, s: Scene, v: Value, signed: bool, trust: Trust) -> Value {
+    let at = v.offset
+    if at == 0 || at == 0xffff_ffff { return UNKNOWN }
+    if (whole(v.size, signed) { i => t.memory.lookup((v.base, at + i)) }) is .Some(x) { return x }
+    if s.import_at(at) is .Some(n) { return Value { base: .Outside, offset: n } }
+    let constant = is_constant(s, at)
+    if !constant && trust is .Near && (at < t.at || at - t.at > 4096) { return UNKNOWN }
+    if !(v.size is 1 | 2 | 4 | 8) || s.memory.count(at, v.size.to_u64()) < v.size { return UNKNOWN }
+    // Four bytes come as a signed number, one and two do not.
+    let n = s.memory.word(at) & mask(v.size)
+    if v.size == 4 || signed { n = extend(n, v.size) }
+    if n == 0 { return UNKNOWN }
+    value(if constant || trust is .Yes { .Zero } else { .Doubt }, n, v.size)
+}
+
+/// Put a value into a location. VarnodeContext.putValue.
+pub fn State.put(mut t: State, s: Scene, to: Value, v: Value) {
+    match to.base {
+        .Space(space) if space == s.sla().unique => for i in 0u64..to.size.to_u64() { keep(mut t.temporaries, to.offset + i, part(v, to.size, i)) },
+        .Space(space) if space == s.registers() => {
+            let r = proto.Loc { space, offset: to.offset, size: to.size }
+            let x = if v.base is .Unknown && s.is_worth_following(r) { value(.Held { register: r.offset.to_u32(), size: r.size, since: t.at }, 0, r.size) } else { v }
+            t.note_set(s, r)
+            for i in 0u64..to.size.to_u64() { keep(mut t.now, to.offset + i, part(x, to.size, i)) }
+        }
+        .Space(space) if space != s.sla().code => {}
+        .Zero | .Doubt | .Outside | .NearUnknown => {}
+        _ => for i in 0u64..to.size.to_u64() {
+            let old = t.memory.replace((to.base, to.offset + i), part(v, to.size, i))
+            t.past.push(.Memory { base: to.base, offset: to.offset + i, old })
+        },
+    }
+}
+
+/// Flags are not.
+priv fn Scene.is_worth_following(s: Scene, r: proto.Loc) -> bool { s.env.arch.machine.register_at(r) != proto.NONE && (r.size > 1 || s.register_around(r) is .Some(_)) }
+
+priv fn State.note_set(mut t: State, s: Scene, r: proto.Loc) {
+    let old = t.set.replace((r.offset, r.size), t.at)
+    t.past.push(.Set { offset: r.offset, size: r.size, old })
+    if r.size > 8 { return }
+    if s.register_around(r) is .Some(whole) { if whole.size <= 8 { t.note_set(s, whole) } }
+}
+/// The instruction that set a register last on the way here.
+pub fn State.set_at(t: State, r: proto.Loc) -> Option<u64> { t.set.lookup((r.offset, r.size)) }
+
+/// What the instruction at work has set holds from now on. At its `end` its temporaries go. VarnodeContext.propogateResults.
+priv fn settle(mut t: State, end: bool) {
+    for (offset, v) in t.now {
+        t.past.push(.Register { offset, old: t.registers[offset] })
+        t.registers[offset] = .Some(v)
+    }
+    if end { t.now.clear(); t.temporaries.clear() }
+}
+
+/// Go back to where `past` had `n` changes.
+priv fn go_back(mut t: State, n: u64) {
+    while t.past.len() > n {
+        let p = t.past[t.past.len() - 1]
+        t.past.truncate(t.past.len() - 1)
+        match p {
+            .Register { offset, old } => t.registers[offset] = old,
+            .Memory { base, offset, old } => if old is .Some(v) { t.memory.insert((base, offset), v) } else { let _ = t.memory.remove((base, offset)) },
+            .Set { offset, size, old } => if old is .Some(at) { t.set.insert((offset, size), at) } else { let _ = t.set.remove((offset, size)) },
+        }
+    }
+    t.now.clear()
+    t.temporaries.clear()
+}
+
+/// The place that a value points to, in this space of memory if it is a number. VarnodeContext.getVarnode.
+pub fn place(s: Scene, space: u32, v: Value, size: u32) -> Option<Value> {
+    match v.base {
+        .Zero | .Doubt => .Some(Value { base: .Space(space), offset: v.offset & s.sla().spaces[space].highest, size }),
+        .Outside => .None,
+        _ => { let c = counted(v); .Some(value(c.base, c.offset, size)) }
+    }
+}

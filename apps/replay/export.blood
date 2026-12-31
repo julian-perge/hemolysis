@@ -1,0 +1,57 @@
+namespace replay
+
+// The files of `hemo export` against those that Ghidra wrote.
+
+priv const WRITTEN: [str; 3] = ["target/relocs.tsv", "target/symbols.tsv", "strings.tsv"]
+
+priv fn compare_export(r: Request, reference: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Unreadable, std.sys.IoError } {
+    let scratch = std.test.TempDir.with_prefix("hemo-export")?
+    let path = std.test.TempDir.path(scratch).replace("\\", "/")
+    defer std.test.TempDir.close_quiet(move scratch)
+    if export_in(r, reference, path)? { 0 } else { 1 }
+}
+
+priv fn export_in(r: Request, reference: str, scratch: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Unreadable, std.sys.IoError } {
+    let out = "$scratch/build"
+    let c = std.sys.command(r.hemo)
+    c.args = ["export", out.clone()]
+    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "HEMO_FACTS"]
+    env.push("HEMO_FACTS=$reference/m0")
+    c.env = .Some(env)
+    let o = std.sys.Process.run_status(c)?
+    if !(o.status is .Code(0)) { fail Unreadable { why: "hemo export fails: ${o.stderr.trim()}" } }
+    let (good, planted) = (true, false)
+    for name in WRITTEN {
+        let (a, b) = (std.sys.Fs.read("$reference/m0/build/$name")?, std.sys.Fs.read("$out/$name")?)
+        if name.ends_with(r.plant) && !r.plant.is_empty() { let k = b.len() / 2; b[k] = b[k] ^ 1; planted = true }
+        good = same(name, a, b, r.all)? && good
+    }
+    let (a, b) = (comment("text.obj of Ghidra", std.sys.Fs.read("$reference/m0/build/target/text.obj")?)?, comment("text.obj of hemo", std.sys.Fs.read("$out/target/text.obj")?)?)
+    if r.plant == "text.obj" { b[b.len() - 1] = b[b.len() - 1] ^ 1; planted = true }
+    say("target/text.obj: the comment is ${if a == b { "equal, ${a.len()} bytes" } else { "different" }}")?
+    if !r.plant.is_empty() && !planted { fail Unreadable { why: "nothing here writes ${r.plant}" } }
+    good && a == b
+}
+
+/// Compare two files byte for byte, and say in which lines they differ.
+priv fn same(name: str, wanted: Vec<u8>, found: Vec<u8>, all: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (a, b) = (std.text.from_utf8_lossy(wanted).lines(), std.text.from_utf8_lossy(found).lines())
+    if wanted == found { say("$name: equal, ${a.len()} rows")?; return true }
+    let bad: Vec<str> = []
+    for i in 0..std.num.max(a.len(), b.len()) { let (x, y) = (a.get_cloned(i) ?? "nothing", b.get_cloned(i) ?? "nothing"); if x != y { bad.push("line ${i + 1}: Ghidra $x, hemo $y") } }
+    say("$name: ${bad.len()} of ${a.len()} rows different")?
+    for i in 0..std.num.min(bad.len(), if all { bad.len() } else { SHOWN }) { say("  ${bad[i]}")? }
+    false
+}
+
+/// The flags and the bytes of the second section of an object file, which bodecomp.unitsplit copies into every unit.
+pub fn comment(name: str, d: Vec<u8>) -> Vec<u8> fails { Unreadable } {
+    let at: u64 = 20 + 40
+    if d.len() < at + 40 || std.bytes.load_u16_le(d, 2) < 2 { fail Unreadable { why: "$name has no second section" } }
+    let (size, from) = (std.bytes.load_u32_le(d, at + 16).to_u64(), std.bytes.load_u32_le(d, at + 20).to_u64())
+    if from + size > d.len() { fail Unreadable { why: "$name ends inside its second section" } }
+    let out = d[at..at + 8].to_vec()
+    out.push_bytes(d.view_of()[at + 36..at + 40])
+    out.push_bytes(d.view_of()[from..from + size])
+    out
+}

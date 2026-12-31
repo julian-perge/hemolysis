@@ -1,0 +1,10 @@
+Package {
+    name: "commands.mcp"
+    caps: [.Fs, .Env, .Clock, .Process, .Stdio]
+    deps: [
+        Dep { name: "commands", caps: [.Fs, .Env, .Clock, .Process] }
+        Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    test_deps: [Dep { name: "settings", caps: [.Env, .Fs] }]
+    test_caps: [.Scheduler]
+}

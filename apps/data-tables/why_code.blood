@@ -1,0 +1,95 @@
+namespace data_tables
+
+// The reasons in docs/differences.tsv for code that is in no function and for its references. As in why.blood each is tested again each time.
+
+/// Whether a row is about code that is in no function of Ghidra. In set own the references of our functions get their reasons from apps/constants, and those to
+/// the stack from apps/stack-tables.
+pub fn Case.is_outside(c: Case, w: Vec<str>) -> bool {
+    if w[0] != "instructions" && w[0] != "references" { return false }
+    let at = hex(w[1].split("|")[0]) catch { Unreadable { .. } => return false }
+    if c.set == OWN && w[0] == "references" && (c.our_bodies.at(at) is .Some(_) || w[1].contains("|Stack[")) { return false }
+    c.theirs_bodies.at(at) is .None && (w[0] == "instructions" || !is_mine(w) || c.ours.data.sheet.item(at) is .None && c.theirs.lookup(at) is .None)
+}
+
+/// Why only one side has an instruction.
+pub fn Case.of_instruction(c: Case, at: u64, is_lost: bool) -> Option<Reason> {
+    // Then it is not lost.
+    let s = c.ours.data.sheet
+    if is_lost && s.unit(at) == at && !s.is_empty(at) && s.item(at) is .None { return .None }
+    if c.owner_listed(at) is .Some(f) { return because("follows:functions/${hex8(f)}", if is_lost { "our body of ${hex8(f)} has other code here" } else { "only our body of ${hex8(f)} has it" }) }
+    if is_lost { c.of_lost_code(at) } else { c.of_extra_code(at) }
+}
+
+priv fn Case.of_extra_code(c: Case, at: u64) -> Option<Reason> {
+    let h = c.history
+    let piece = c.pieces.lookup(at)?
+    let begin = hex8(piece.begin)
+    if h.w.made.contains(at) {
+        if h.taken.lookup(at) is .Some(gone) { return because("order", "import.tsv: Ghidra made this code too. The script that makes the functions of symbols.txt took it away, because other code without a function was in the way of one: CreateFunctions.clearStrayCode (${h.l.file(gone)})") }
+    }
+    if h.w.answers.lookup(piece.begin) is .Some(a) {
+        let r = a.refusal?
+        if r.why is .Item && c.listed.contains("data/${hex8(r.at)}") { return because("follows:data/${hex8(r.at)}", "the code begins at $begin, and for Ghidra that data stands in it") }
+        return because("order", "${h.l.file(a.at)}: when Ghidra looked at $begin, where the code begins, ${words_of(r)}")
+    }
+    // Nothing of Ghidra goes to where the code begins.
+    for x in c.references_to(piece.begin) { if c.row_of(x) is .Some(row) { return because("follows:$row", "the code begins at $begin, and only this reference of hemo goes there") } }
+    for s in c.ours.starts { if s.at == piece.begin {
+        if c.listed.contains("instructions/${hex8(s.from)}") { return because("follows:instructions/${hex8(s.from)}", "the code begins at $begin, and only that instruction goes there") }
+        if c.listed.contains("data/${hex8(s.from)}") { return because("follows:data/${hex8(s.from)}", "the code begins at $begin, and only that data goes there") }
+    } }
+    .None
+}
+
+priv fn Case.of_lost_code(c: Case, at: u64) -> Option<Reason> {
+    let h = c.history
+    let begin = h.w.made.lookup(at)?
+    let from = h.w.causes.lookup(begin)?
+    let by_data = c.theirs.lookup(from) is .Some(_)
+    if by_data && c.listed.contains("data/${hex8(from)}") && c.ours.data.sheet.items.lookup(from) is .None { return because("follows:data/${hex8(from)}", "the code begins at ${hex8(begin)}, and only that pointer goes there") }
+    let l = analysis.outside.Look.new(c.start.env, xbe.listing.image(c.start.image))
+    let r = l.refusal(c.ours.known, c.ours.data.sheet, begin, by_data)?
+    let made = h.m.code[at - h.m.s.first]
+    let place = h.l.file(made)
+    if r.why is .Endless {
+        for f in h.w.endless.keys_view() {
+            let k = c.ours.known.clone()
+            let _ = k.endless.remove(f)
+            if (h.w.endless.lookup(f) ?? 0) > made && l.refusal(k, c.ours.data.sheet, begin, by_data) is .None { return because("order", "$place: Ghidra made it before it knew that ${hex8(f)} never returns. Now the code that begins at ${hex8(begin)} has no end") }
+        }
+        return .None
+    }
+    if c.owner_listed(r.at) is .Some(f) { return because("follows:functions/${hex8(f)}", "the code begins at ${hex8(begin)}, and our body of ${hex8(f)} is in the way") }
+    if r.why is .Target { for x in c.references_to(r.at) { if c.row_of(x) is .Some(row) { return because("follows:$row", "the code begins at ${hex8(begin)}, and only hemo has this reference into it") } } }
+    let since = h.since(analysis.data.Refusal { at: r.at, why: if r.why is .Item { .Item } else if r.why is .Code { .Code } else { .Target } })
+    if since > made { because("order", "$place: Ghidra made it when nothing was in the way. Now, where the code begins at ${hex8(begin)}, ${words_of(r)} (${h.l.file(since)})") } else { .None }
+}
+
+/// Why only one side has a reference of such code. `later` has the plain numbers that Ghidra finds when it looks again.
+pub fn Case.of_reference(c: Case, w: Vec<str>) -> Option<Reason> fails { Unreadable } {
+    let cells = w[1].split("|")
+    let (from, to) = (hex(cells[0])?, cells[1].clone())
+    if c.owner_listed(from) is .Some(f) { return because("follows:functions/${hex8(f)}", if w[3] == "extra" { "only our body of ${hex8(f)} has the instruction there" } else { "our body of ${hex8(f)} has other code there" }) }
+    if c.listed.contains("instructions/${hex8(from)}") && (w[3] == "extra") == c.pieces.contains(from) { return because("follows:instructions/${hex8(from)}", "it belongs to the instruction there") }
+    if w[3] == "extra" { return if c.later.contains("${cells[0]}|$to|${cells[2]}") { because("order", "ref/c4/later.tsv: Ghidra makes it when it looks for plain numbers here, which it did only in later code") } else { .None } }
+    if w[3] != "lost" || to.contains(":") { return .None }
+    let at = hex(to)?
+    if c.references_to(at).any({ r => r.from == from }) { return .None }
+    let h = c.history
+    let made = h.l.first_reference(from, at)?
+    let since = h.since(analysis.data.Refusal { at, why: .Code })
+    if since > made { because("order", "${h.l.file(made)}: Ghidra made it before there was code at $to. SymbolicPropogator.evaluatePureDataRef refuses it when there is") } else { .None }
+}
+
+priv fn words_of(r: analysis.outside.Refusal) -> str {
+    let at = hex8(r.at)
+    match r.why {
+        .Zeros => "there were only zeros at $at", .Unreadable => "the bytes at $at were no instruction", .Jump => "the jump at $at went to the next instruction", .Memory => "there was no memory for code at $at"
+        .Item => "there was data at $at", .Code => "it ran into known code at $at", .Target => "something referred to $at", .Endless => "it had no end", .Short => "it was only one instruction"
+    }
+}
+
+pub fn Log.first_reference(l: Log, from: u64, to: u64) -> Option<u32> {
+    for k in 0..l.events.len() { let e = l.events[k]; if e.kind is .Refer && e.first == from && e.last == to { return .Some(k.to_u32()) } }
+    .None
+}

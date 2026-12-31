@@ -1,0 +1,315 @@
+namespace heritage
+
+// Memory that heritage uses again for every pass and every function. Nothing here says anything about a function between two
+// passes; `Work.default()` is a good one.
+
+/// An address range to be linked: Ghidra's MemRange. `first` and `last` bound its varnodes in `Work.found`.
+@derive(Copy)
+pub struct Task { pub at: ir.Addr = ir.Addr {}, pub size: i32 = 0, pub flags: u32 = 0, pub first: u32 = 0, pub last: u32 = 0, pub group: u32 = ir.NONE }
+/// No earlier pass has seen any of these addresses, or some of them.
+pub const NEW: u32 = 1
+pub const OLD: u32 = 2
+/// Just made by refinement, so not to be refined again.
+pub const CUT: u32 = 4
+/// All its varnodes start at one offset and have one size. Or they are in order of location.
+pub const EVEN: u32 = 8
+pub const SORTED: u32 = 16
+
+/// Varnodes that start at one address, or, once a range is worked on, those that get the value of the whole range: a place. Their
+/// sizes and number, the accesses from `first` to `last` in `Work.accesses`, the last block with a write, the next group in the
+/// same range, and the place in `table`. For the linking: the value on top, in `held`, and the input of the function.
+@derive(Copy)
+pub struct Group { pub offset: u64 = 0, pub space: u32 = 0, pub min: u32 = 0, pub max: u32 = 0, pub reads: u32 = 0, pub writes: u32 = 0, pub first: u32 = ir.NONE, pub last: u32 = ir.NONE, pub step: u32 = ir.NONE, pub next: u32 = ir.NONE, pub slot: u32 = 0, pub top: u32 = ir.NONE, pub base: u32 = ir.NONE, pub flags: u32 = 0 }
+/// Something reads the place in a block that did not write it before; a write is in a block from which ways lead to others that can
+/// also come from elsewhere; something is there that is neither, or that the walk does not meet; a varnode has two readers.
+pub const EXPOSED: u32 = 1
+pub const EXITS: u32 = 2
+pub const MIXED: u32 = 4
+pub const TWICE: u32 = 8
+/// Reads of this place are to be linked.
+pub const ON: u32 = 16
+/// In `Access.key`: this op writes a part of the range and puts the rest of the old value beside it.
+pub const KEEPS: u64 = 0x2_0000_0000
+/// An access of a group, by varnode, with the key of an `Event`, the op that reads or writes, the next one in the walk, and
+/// which input or `WRITE`.
+@derive(Copy)
+pub struct Access { pub key: u64 = 0, pub op: u32 = ir.NONE, pub next: u32 = ir.NONE, pub slot: u32 = WRITE }
+/// Of the first `count` trials of a call the last byte in `space`, if there is any. `NONE` if that is of no use.
+@derive(Copy)
+pub struct TrialEnd { pub space: u32 = ir.NONE, pub any: bool = false, pub last: u64 = 0, pub count: u64 = 0 }
+/// `Work.ranked`: known, and no block has ops between those of another; known; not known.
+pub const RANKED: u32 = 1
+pub const MIXED_BLOCKS: u32 = 2
+pub const UNRANKED: u32 = 3
+/// What a convention does to a register, kept from function to function.
+@derive(Copy)
+pub struct Answer { pub offset: u64 = 0, pub space: u32 = ir.NONE, pub size: i32 = 0, pub model: u32 = 0, pub flags: u32 = 0, pub effect: u8 = 0, pub output: proto.Fit = .No, pub input: proto.Fit = .No }
+
+/// A read or write of the place being linked: where the walk of the original meets it, the op that reads or writes, which input, and
+/// `vn` or empty. For an INDIRECT that writes, `by` is the op it belongs to.
+@derive(Copy)
+pub struct Event { pub key: u64 = 0, pub op: u32 = ir.NONE, pub vn: u32 = ir.NONE, pub slot: u32 = 0, pub by: u32 = ir.NONE }
+/// A value that reaches the block being looked at, the number of the block that wrote it, `Event.by`, and where all
+/// places share one list, the value before. `past`: the number of a guarded LOAD that has looked at it; see peek.blood.
+@derive(Copy)
+pub struct Held { pub vn: u32 = ir.NONE, pub step: u32 = 0, pub by: u32 = ir.NONE, pub below: u32 = ir.NONE, pub past: u32 = ir.NONE }
+/// A place with reads that no write reaches, from `first` to before `last` in `Work.waits`, which has positions in `links`. `op` and
+/// `slot` are the first of them.
+/// What `place` found: in `Work.placed_blocks` from `at` on the blocks it began with, by index, and then those that need a
+/// MULTIEQUAL.
+@derive(Copy)
+pub struct Placed { pub hash: u64 = 0, pub at: u32 = 0, pub begins: u32 = 0, pub found: u32 = 0 }
+/// An entry of `augment`: a block, its index, and the index of its dominator.
+@derive(Copy)
+pub struct Way { pub block: u32 = ir.NONE, pub index: u32 = 0, pub above: u32 = 0 }
+/// A place that is linked at the end, with its varnodes from `first` to before `last` in `Work.linked`, and those of `group`
+/// before them. `peeked`: guarded LOADs may read it.
+@derive(Copy)
+pub struct Place { pub at: ir.Addr = ir.Addr {}, pub size: u32 = 0, pub first: u32 = 0, pub last: u32 = 0, pub group: u32 = ir.NONE, pub peeked: bool = false }
+@derive(Copy)
+pub struct Base { pub op: u32 = ir.NONE, pub slot: u32 = 0, pub at: ir.Addr = ir.Addr {}, pub size: u32 = 0, pub first: u32 = 0, pub last: u32 = 0, pub made: u32 = ir.NONE }
+/// A read of a value that guarded LOADs have looked at, `past` the last of them. `base`: it reads the input of the function at `bases[base]`.
+@derive(Copy)
+pub struct Behind { pub link: ir.NewLink = ir.NewLink {}, pub past: u32 = 0, pub place: u32 = 0, pub base: u32 = ir.NONE }
+
+/// What calls like `call` do to the range being guarded. `own`: the prototype has locked parts, so no other call shares this.
+/// `quiet`: they do nothing to it.
+@derive(Copy)
+pub struct Effects { pub call: u32 = 0, pub own: bool = false, pub quiet: bool = false, pub effect: u8 = 0, pub output: proto.Fit = .No, pub input: proto.Fit = .No }
+
+/// A varnode reached from the stack pointer: Ghidra's StackNode.
+@derive(Copy)
+pub struct Step { pub vn: u32 = ir.NONE, pub offset: u64 = 0, pub seen: u32 = 0, pub edge: u32 = ir.NONE }
+
+/// A varnode that PreferSplitManager divides, and its halves.
+@derive(Copy)
+pub struct Halves { pub vn: u32 = ir.NONE, pub cut: u32 = 0, pub hi: u32 = ir.NONE, pub lo: u32 = ir.NONE }
+
+@derive(Default)
+pub struct Work {
+    /// Leave out what the first dead code pass would remove; see live.blood. The state is not the original's then, the C is.
+    pub lean: bool = false
+    /// Cut places of 16 bytes and more in memory if something reads or writes a part. See `cut_wide`. `wide_cut`: that has happened, and values
+    /// may be split into lanes for it now.
+    pub whole: bool = false
+    /// `better.keeps_moves`.
+    pub moves: bool = false
+    pub wide_cut: bool = false
+    /// The last answer of `wants_half`, what it was asked, and whether there is one for the range being cut. For another range, pass or function it says nothing.
+    pub half_known: bool = false
+    pub half_at: u64 = 0
+    pub half: bool = false
+    /// A write to the stack was cut: only then can there be rows to join, pkg/parts/rows.blood.
+    pub stack_cut: bool = false
+    /// Do not cut a place on the stack through what an ordinary read or write takes as a whole. See `keep_whole`.
+    pub keep_reads: bool = false
+    /// The function has locked operations. See locked.blood.
+    pub atomics: bool = false
+    /// The low 4 bits of the stack pointer when the function begins, or `NONE` where that is not known. For `find_indexed`.
+    pub zeros: u32 = ir.NONE
+    pub tasks: Vec<Task> = []
+    /// Ranges made by refinement that are still to be done, the next one last.
+    pub parts: Vec<Task> = []
+    /// Varnodes of the ranges, by location, and room for sorting them.
+    pub found: Vec<u32> = []
+    /// By space: how it is looked at in this pass, and its varnodes that may have to be linked.
+    pub turn: Vec<u8> = []
+    pub lists: Vec<Vec<u32>> = []
+    pub changed: Vec<u32> = []
+    /// What a pass has linked, the next one does not look at, because it lies in a known range. This is what does not: temporaries
+    /// that were made for pieces, reads that could not be linked, and values that reach out of their range since that was cut. The scan of the original meets the
+    /// last kind again and again, and joins the ranges because of it. Belongs to the function of the last pass.
+    pub late: Vec<u32> = []
+    /// The changes of this pass itself have to be looked at too.
+    pub odd: bool = false
+    /// The first temporary that this pass has made, and a space in which it made a varnode outside of the range
+    /// being worked on. Later ranges can have varnodes then that the scan has not seen.
+    pub first_temp: u64 = 0
+    pub stray_space: u32 = ir.NONE
+    /// Two known ranges overlap, so that every scan of this space has to be complete. See `cover`.
+    pub messy: u32 = ir.NONE
+    /// A first pass over a function in which nothing is linked yet has everything in groups; see fresh.blood. For each varnode twice
+    /// its group, and 1 for a write; and a hash table of addresses.
+    pub fresh: bool = false
+    /// There are `group_count` groups; the arrays never get shorter.
+    pub groups: Vec<Group> = []
+    pub group_count: u32 = 0
+    /// How much of `group_of` belongs to this function.
+    pub group_end: u64 = 0
+    pub values: Vec<Held> = []
+    /// By space, its groups, by offset once they are sorted.
+    pub ranks: Vec<Vec<(u64, u32)>> = []
+    pub group_of: Vec<u32> = []
+    pub table: Vec<u32> = []
+    pub accesses: Vec<Access> = []
+    /// `Fd.renumbered` when `accesses` were noted. The group whose accesses are all there is of the place, or `NONE`; and the group
+    /// that varnodes of the place belong to.
+    pub noted: u32 = 0
+    pub from: u32 = ir.NONE
+    pub spot: u32 = ir.NONE
+    /// By op, its place in the order of address and time, and how far that is known; 0 if nobody asked.
+    pub rank_of: Vec<u32> = []
+    /// Keys of ops, by block, and for each block its lowest key and where it starts there.
+    pub by_place: Vec<u64> = []
+    pub stretches: Vec<(u64, u32)> = []
+    pub ranked: u32 = 0
+    /// The first op that this pass has made.
+    pub first_op: u32 = 0
+    /// The groups of a range with accesses of several sizes, and whether `reads` and `writes` came from them.
+    pub chain: Vec<u32> = []
+    pub written: Vec<(u64, u32)> = []
+    pub sized: bool = false
+    /// What to link, which of those go to an input of the function and its group, and the groups that need one.
+    pub links: Vec<ir.NewLink> = []
+    pub based: Vec<(u32, u32)> = []
+    pub needs: Vec<u32> = []
+    /// Guarded LOADs are looked at as in peek.blood, and may read the range being worked on. The LOADs in order, reads that are linked after
+    /// all others, and what the LOADs saw.
+    pub peeking: bool = false
+    pub peeked: bool = false
+    pub peeks: Vec<Event> = []
+    pub behind: Vec<Behind> = []
+    pub glimpses: Vec<u32> = []
+    /// `ask_calls` keeps what it was told here, for the language with this name.
+    pub answers: Vec<Answer> = []
+    pub answers_for: str = ""
+    pub keyed: Vec<(u64, u32)> = []
+    pub other: Vec<(u64, u32)> = []
+    /// Varnodes of one range.
+    pub reads: Vec<u32> = []
+    pub writes: Vec<u32> = []
+    pub inputs: Vec<u32> = []
+    pub removed: Vec<u32> = []
+    /// With `stack_fields`: the INDIRECTs that `remove_markers` took away, by what changes the place, whether for a STORE, and whether the value is to be kept.
+    pub again: Vec<(u32, u32, bool)> = []
+    /// Where a LocationMap insertion ended last.
+    pub hint: u64 = 0
+
+    /// Varnodes of the place being worked on that are to be linked, and where they are met.
+    pub active: Vec<u32> = []
+    /// Places and their varnodes, which are linked when all are made; and varnodes that start at another address than the place they
+    /// were met in, or were met alone.
+    pub places: Vec<Place> = []
+    pub linked: Vec<u32> = []
+    pub others: Vec<u32> = []
+    /// Some varnode of the range being worked on starts at another address.
+    pub astray: bool = false
+    pub events: Vec<Event> = []
+    pub event_room: Vec<Event> = []
+    pub held: Vec<Held> = []
+    pub waits: Vec<u32> = []
+    pub bases: Vec<Base> = []
+    /// Free varnodes read by a MULTIEQUAL. The renaming fills these in even where nothing asked for their address.
+    pub strays: Vec<u32> = []
+
+    /// The blocks in a walk of the dominator tree, the number of each, its index, and by number in the walk the last one below it.
+    /// `doms` and `edges` are the graph they were made from.
+    pub doms: Vec<u32> = []
+    pub edges: Vec<u32> = []
+    /// `step_of` and `index_of` are by block, `NONE` for one that is not in the walk.
+    pub step_of: Vec<u32> = []
+    pub index_of: Vec<u32> = []
+    pub last_step: Vec<u32> = []
+    pub walk: Vec<u32> = []
+    pub stack: Vec<u32> = []
+    /// buildADT's arrays.
+    pub a: Vec<i32> = []
+    pub b: Vec<i32> = []
+    pub t: Vec<i32> = []
+    pub z: Vec<i32> = []
+    pub ups: Vec<(u32, u32)> = []
+    /// By block index: its way out of the tree in `ways`, its children in `below`, its depth. See `flatten`.
+    pub ways_at: Vec<u32> = []
+    pub ways: Vec<Way> = []
+    pub below_at: Vec<u32> = []
+    pub below: Vec<u32> = []
+    pub depths: Vec<i32> = []
+    /// PriorityQueue: by depth the block on top, by block index the one below it.
+    pub top: Vec<u32> = []
+    pub under: Vec<u32> = []
+    pub depth_now: i32 = -1
+    /// By block index: marks for placing MULTIEQUALs, and the blocks that have some.
+    pub marks: Vec<u8> = []
+    pub marked: Vec<u32> = []
+    pub merge: Vec<u32> = []
+    pub begins: Vec<u32> = []
+    pub placed: Vec<Placed> = []
+    pub placed_blocks: Vec<u32> = []
+    /// By block index: where the block starts, and the instruction there; `NONE` as long as nobody asked.
+    pub starts: Vec<(ir.Addr, u32)> = []
+
+    /// By call: its instruction, and its entry in `effects`.
+    pub group_at: Vec<u32> = []
+    pub kind_of: Vec<u32> = []
+    pub effects: Vec<Effects> = []
+    /// By call, see `has_trial`.
+    pub trial_ends: Vec<TrialEnd> = []
+    /// INDIRECTs that are about to be made.
+    pub carried: Vec<ir.Carry> = []
+
+    /// The space of the program's data, spaces in which something was left out, and whether the range may be part of the return
+    /// value.
+    pub data_space: u32 = 0
+    pub pruned: u64 = 0
+    pub pruning: bool = false
+    /// `Better.quiet_calls`, and that INDIRECTs of the range being worked on are left out because of it. See quiet.blood: `shared`: somebody else may
+    /// have its address. Then ranges whose writes have to be looked at when all is linked, variables that STOREs have become, and marks of blocks.
+    pub quiet: bool = false
+    pub holding: bool = false
+    /// `put_back` has made reads that have to be linked.
+    pub linking: bool = false
+    pub shared: bool = false
+    pub hushed: Vec<(ir.Addr, u32)> = []
+    pub converted: Vec<u32> = []
+    pub past: Vec<u8> = []
+    pub ahead: Vec<u8> = []
+    pub fed: Vec<u8> = []
+    pub barriers: Vec<u64> = []
+    pub returned: bool = false
+    /// How many reads the range has so far, those of new markers included; that nothing can read it; that there is a way to every
+    /// block, so that no value has to stay marked. `busy`: some call does something to the range.
+    pub readers: u32 = 0
+    pub dead: bool = false
+    pub busy: bool = false
+    /// A write in a block from which ways lead to others that can also come from elsewhere: only that needs MULTIEQUALs.
+    pub exits: bool = false
+    pub all_reached: bool = false
+    /// `Fd.renumbered` when `events` were noted.
+    pub stamp: u32 = 0
+    /// By number in the walk: the lowest block that an edge from there leads past, the first of `lives`, whether the range is live at
+    /// the start, whether orders of ops are loose.
+    pub lowest: Vec<u32> = []
+    pub first_at: Vec<u32> = []
+    pub live_at: Vec<bool> = []
+    pub loose_at: Vec<bool> = []
+    pub lives: Vec<(u64, u32)> = []
+    pub todo: Vec<u32> = []
+    pub touched: Vec<u32> = []
+    pub loosened: Vec<u32> = []
+
+    /// For new varnodes of the range being worked on; see `shape`.
+    pub mold: ir.Mold = ir.Mold {}
+    /// By space: 1 if `answers_are_steady`, 2 if not, 0 if nobody asked in this pass.
+    pub steady: Vec<u8> = []
+    /// Where symbols can be in the space `symbols_of`; see `Fd.symbol_places`.
+    pub symbols: Vec<(u64, u64)> = []
+    pub symbols_of: u32 = ir.NONE
+    pub symbols_known: bool = false
+    /// The same for `is_stored`.
+    pub stored: Vec<u8> = []
+    pub refine: Vec<i32> = []
+    pub uncut: Vec<i32> = []
+    pub pieces: Vec<u32> = []
+    pub combo: Vec<u32> = []
+    pub level: Vec<u32> = []
+    pub path: Vec<Step> = []
+    pub seen: Vec<u32> = []
+    pub free_stores: Vec<u32> = []
+    pub forces: Vec<u32> = []
+    pub sinks: Vec<u32> = []
+    pub solver: expr.Solver
+    pub halves: Vec<u32> = []
+}
+
+/// Varnodes and ops have new numbers. The rest that goes by number is made anew in each pass.
+pub fn Work.follow(mut w: Work, r: ir.Ranks) { r.list_of_vars(mut w.late) }

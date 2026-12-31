@@ -1,0 +1,46 @@
+namespace references
+
+// references GHIDRA XBE INSTRUCTIONS OUT
+//   The references that instructions make themselves, in the format of ref/m0/references.tsv. INSTRUCTIONS has the columns of ref/m0/instructions.tsv,
+//   of which this reads the address and the flow override.
+//   An address without an instruction gets no line. It is named on standard error, and the exit status is 1.
+
+priv fn override_of(name: str) -> Option<program.Flow> fails { std.Malformed } {
+    match name { "NONE" => .None, "BRANCH" => .Some(.Branch), "CALL" => .Some(.Call), "CALL_RETURN" => .Some(.CallReturn), "RETURN" => .Some(.Return), _ => fail std.Malformed { at: 0 } }
+}
+
+priv fn write(a: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow, ir.BadEnv, xbe.Error } {
+    let shelf = langs.Shelf.open("${a[0]}/Ghidra/Processors")
+    let k = shelf.fetch("x86:LE:32:default:windows")?
+    let env = shelf.envs[k]
+    let s = env.code[0]
+    let m = xbe.listing.image(xbe.Image.parse(std.sys.Fs.read(a[1])?)?)
+    let list = std.sys.Fs.read(a[2])?
+    let d = listing.Decoder.of(env)
+    let out = std.bytes.Bytes.new()
+    let status: u8 = 0
+    let at: u64 = 0
+    while at < list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), '\n')
+        // address, length, text, override
+        let addr = std.bytes.parse_u64(list, 16, mut at)?
+        for _ in 0..3 { at = std.bytes.find_byte(list, at, end, '\t') + 1 }
+        let over = override_of(std.text.from_utf8_lossy(list[at..std.bytes.find_byte(list, at, end, '\t')]))?
+        at = end + 1
+        let i = d.at(s, m, addr) catch { b => { std.sys.Stdio.eprintln(b.text()); status = 1; continue } }
+        for r in analysis.operand.references(s, i, over) { r.push_row(mut out) }
+    }
+    std.sys.Fs.write(a[3], out.into_vec())?
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() != 4 { std.sys.Stdio.eprintln("usage: references GHIDRA XBE INSTRUCTIONS OUT"); return 2 }
+    try { write(a)? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+        ir.BadEnv { why } => { std.sys.Stdio.eprintln(why); 2 }
+        xbe.Error { field, why } => { std.sys.Stdio.eprintln("${a[1]}: $field: $why"); 2 }
+        _ => { std.sys.Stdio.eprintln("a file or a number is malformed"); 2 }
+    }
+}

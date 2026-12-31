@@ -1,0 +1,110 @@
+/// Are the instructions of pkg/listing Ghidra's?
+namespace dev
+
+/// 0x12000 in .text, whose bytes begin at 0x1000 in the file for the address 0x11000.
+priv const PLANTED: str = "00012000"
+
+priv const PLANTED_AT: u64 = 0x2000
+
+/// The first `n` cells of each line.
+priv fn first_cells(table: [u8], n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(table.len())
+    let at: u64 = 0
+    while at < table.len() {
+        let end = std.bytes.find_byte(table, at, table.len(), '\n')
+        let stop = std.bytes.find_byte(table, at, end, '\t')
+        for _ in 1..n { if stop < end { stop = std.bytes.find_byte(table, stop + 1, end, '\t') } }
+        out.push_bytes(table[at..stop])
+        out.push_byte('\n')
+        at = end + 1
+    }
+    out
+}
+
+/// A job file for proto/consoles/walk.cc names files of the computer that made it. `Ghidra/Processors` and `ref/consoles` are here in other folders.
+priv fn job_here(text: str, set: settings.Settings) -> str {
+    let out = ""
+    for line in text.lines() {
+        let moved = line.clone()
+        for (known, here) in [("/Ghidra/Processors/", set.ghidra.value.clone()), ("/consoles/", set.reference.value.clone())] {
+            let words = line.split(" ")
+            if words.len() > 1 && (try words[1].split_once(known)) is .Ok(cut) {
+                words[1] = "$here$known${cut.after}"
+                moved = std.text.join(words, " ")
+            }
+        }
+        out.push("$moved\n")
+    }
+    out
+}
+
+/// The samples of the consoles against Ghidra's C++ SLEIGH, which proto/consoles/walk.cc is a program for. The jobs `job` use a language of Ghidra, and
+/// `job-ext` one of an extension.
+priv fn samples(at: Place, listing: str) -> bool needs { Machine } fails { kit.Problem } {
+    let consoles = "${at.set.reference.value}/consoles"
+    let good = true
+    for kind in ["job", "job-ext"] {
+        let names: Vec<str> = []
+        let runs: Vec<std.sys.Command> = []
+        for name in kit.files.names(consoles)? {
+            if !kit.path.is_there("$consoles/$name/$kind.txt") { continue }
+            let job = "${at.scratch}/$name-$kind.txt"
+            kit.files.write(job, std.bytes.of_str(job_here(kit.files.read_text("$consoles/$name/$kind.txt")?, at.set)))?
+            names.push(name.clone())
+            let sides: Vec<(str, Vec<str>)> = [("ghidra", ["$consoles/walk${ending()}", job.clone(), "list"]), ("ours", [listing.clone(), "sample", job.clone()])]
+            for (side, words) in sides {
+                let run = kit.run.command(words, "")
+                run.stdout = .File { path: "${at.scratch}/$name-$kind.$side", append: false }
+                runs.push(move run)
+            }
+        }
+        if names.is_empty() { fail kit.problem("$consoles has no sample with $kind.txt") }
+        let done = std.sys.run_batch(runs, 8) catch { e => fail broken(e) }
+        let count: u64 = 0
+        for i in 0..names.len() {
+            let path = "${at.scratch}/${names[i]}-$kind"
+            let ghidra = kit.files.read("$path.ghidra")?
+            count += line_count(ghidra)
+            good = same("${names[i]} $kind", ghidra, kit.files.read("$path.ours")?)? && good
+            for (side, answer) in [("Ghidra's", done[2 * i].clone()), ("our", done[2 * i + 1].clone())] {
+                if answer.status is .Code(0) { continue }
+                kit.say("${names[i]} $kind: $side side ended with ${answer.status}: ${answer.stderr.trim()}")?
+                good = false
+            }
+        }
+        kit.say("$kind: $count instructions in ${names.len()} samples")?
+    }
+    good
+}
+
+priv fn listing(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let m0 = "${at.set.reference.value}/m0"
+    let program = built(at, "listing_files")?
+    let game = kit.files.read("${at.set.reference.value}/default.xbe")?
+    let out = "${at.scratch}/out"
+    let words: Vec<str> = ["built-in", "${at.set.reference.value}/default.xbe", "$m0/instructions.tsv", out.clone()]
+    let start = std.sys.Clock.now()
+    let good = run_here(at, program, words)? == 0
+    let seconds = (std.sys.Clock.now() - start).to_f64() / 1e9
+    let wanted = kit.files.read("$m0/pcode.tsv")?
+    let instructions = first_cells(kit.files.read("$m0/instructions.tsv")?, 3)
+    good = same("address, length, text", instructions, kit.files.read("$out/instructions.tsv")?)? && good
+    good = same("p-code", wanted, kit.files.read("$out/pcode.tsv")?)? && good
+
+    // One bit of the program is another one. Now the comparison has to fail there.
+    let planted = "${at.scratch}/planted"
+    let bytes = game.view_of().to_vec()
+    bytes[PLANTED_AT] = bytes[PLANTED_AT] ^ 1
+    kit.files.write("$planted.xbe", bytes)?
+    let _ = run_here(at, program, ["built-in", "$planted.xbe", "$m0/instructions.tsv", planted.clone()])?
+    let found = differences(wanted, kit.files.read("$planted/pcode.tsv")?)
+    if found.any({ line => line.starts_with("> $PLANTED") }) { kit.say("planted, found: a changed bit at 0x$PLANTED")? }
+    else {
+        kit.say("NOT FOUND: a changed bit at 0x$PLANTED")?
+        good = false
+    }
+    good = samples(at, program)? && good
+    if !good { return 1 }
+    kit.say("${line_count(instructions)} instructions of default.xbe in ${std.text.fmt_f64_fixed(seconds, 2)} s, and all samples, are Ghidra's")?
+    0
+}

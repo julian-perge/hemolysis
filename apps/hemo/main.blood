@@ -1,0 +1,42 @@
+namespace hemo
+
+priv fn say(why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("hemo: $why") }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let all = table()
+    try {
+        let r = match move parse(all, std.os.args())? {
+            .Print(text) => { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; return commands.FOUND }
+            .Run(r) => r,
+        }
+        let c = all[r.command]
+        if c.name == commands.mcp.NAME { return provide { std.tasks.PoolTasks } { serve(all, r)? } }
+        let inputs = c.reads(r.args)
+        // First, because it has to know the file of this program before a new build takes its place.
+        let cache = if inputs.contains(.Facts) || inputs.contains(.KeptFacts) { project.Cache.here() } else { project.Cache.off("") }
+        let game = commands.Game.load(commands.Files.find(std.path.resolve(".")?, r.given)?, inputs)?
+        provide { std.tasks.PoolTasks } { game.find_facts(inputs, cache) }
+        if game.files.facts is .Some(f) && game.cache is .Some(_) { say("the facts are those of ${f.path}, because ${f.from} is set for a test") }
+        let answer = c.answer
+        let a = answer(game, r.args)
+        a.close()
+        a.write_files()?
+        // A reader that stops early, such as head, is no failure.
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(a.out)?
+        for e in a.errors { say(e) }
+        a.code
+    } catch {
+        commands.Refused { why } => { say(why); commands.REFUSED }
+        commands.NotWritten { why } => { say(why); commands.FAILED }
+        std.sys.IoError { path, kind, .. } => { say("$path: $kind"); commands.FAILED }
+    }
+}
+
+priv fn serve(all: Vec<commands.Command>, r: Request) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { commands.Refused, std.sys.IoError } {
+    if r.args.json { fail commands.Refused { why: "hemo mcp always speaks JSON. Leave --json out" } }
+    let first: Vec<str> = []
+    if r.given.game is .Some(path) { first.push("--game=$path") }
+    if r.given.symbols is .Some(path) { first.push("--symbols=$path") }
+    let program = std.sys.Process.self_path()?
+    commands.mcp.serve(program, first, commands.mcp.served(all))
+}

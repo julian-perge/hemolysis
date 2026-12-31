@@ -1,0 +1,94 @@
+namespace check
+
+/// The run could not compare. `code` is 2 for a wrong request and 3 for a broken input.
+pub struct Stop { pub code: u8, pub why: str }
+
+priv const LONG: u64 = 100
+
+pub fn wrong(why: str) -> Stop { Stop { code: 2, why: why.clone() } }
+
+pub fn broken(path: str, line: u64, why: str) -> Stop { Stop { code: 3, why: "$path:$line: $why" } }
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail wrong("$path: ${kind.message()}") }
+    if data.is_empty() { fail Stop { code: 3, why: "$path is empty" } }
+    data
+}
+
+priv fn is_plain(d: [u8]) -> bool {
+    for b in d { if b < ' ' || b == 127 { return false } }
+    d.is_valid_utf8() && !d.starts_with("sha256:")
+}
+
+/// What stands for a value in docs/differences.tsv: the value itself, or its hash when it does not fit into a cell of a table.
+pub fn short(d: [u8]) -> str {
+    if d.len() <= LONG && is_plain(d) { return std.text.from_utf8_lossy(d) }
+    hashed(d)
+}
+
+priv fn hashed(d: [u8]) -> str {
+    let hex: str = ""
+    let sum = std.crypto.sha256(d)
+    for i in 0..8 {
+        let b = sum[i].to_u64()
+        hex.push("0123456789abcdef"[b / 16..b / 16 + 1])
+        hex.push("0123456789abcdef"[b % 16..b % 16 + 1])
+    }
+    "sha256:$hex ${d.len()} bytes"
+}
+
+/// A cell of a key. It is never cut, because a person looks for it.
+pub fn key_cell(d: [u8]) -> str { if is_plain(d) { std.text.from_utf8_lossy(d) } else { hashed(d) } }
+
+/// Several cells in one cell: "|" between them, and "\" before a "|" or "\" inside one.
+pub fn join_cells(cells: Vec<str>) -> str {
+    std.text.join([c.replace("\\", "\\\\").replace("|", "\\|") for c in cells], "|")
+}
+
+pub fn split_cells(s: str) -> Vec<str> {
+    let cells: Vec<str> = []
+    let cell = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '|' {
+            cells.push(std.text.from_utf8_lossy(cell))
+            cell.clear()
+        } else {
+            if d[i] == '\\' && i + 1 < d.len() { i += 1 }
+            cell.push_byte(d[i])
+        }
+        i += 1
+    }
+    cells.push(std.text.from_utf8_lossy(cell))
+    cells
+}
+
+/// Part of a value for the report, from the place `at` on, with control characters spelled out.
+pub fn excerpt(d: [u8], at: u64) -> str {
+    let end = std.num.min(at + 160, d.len())
+    let out: str = if at > 0 { "(from byte $at) " } else { "" }
+    for c in std.text.from_utf8_lossy(d[at..end]).chars() {
+        match c {
+            '\n' => out.push("\\n"),
+            '\t' => out.push("\\t"),
+            '\r' => out.push("\\r"),
+            _ => out.push_char(c),
+        }
+    }
+    if end < d.len() { out.push(" ...") }
+    out
+}
+
+/// Where to start an excerpt of two values so that it shows their first difference: at the start of its line, or a few bytes before it.
+pub fn before_difference(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    let from = if i > 40 { i - 40 } else { 0 }
+    let line = i
+    while line > from && a[line - 1] != '\n' { line -= 1 }
+    if line == from && a.len() <= 160 && b.len() <= 160 { return 0 }
+    while line < i && a[line] & 0xc0 == 0x80 { line += 1 }
+    line
+}

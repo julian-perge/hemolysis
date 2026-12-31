@@ -1,0 +1,195 @@
+namespace dev
+
+/// The commit of bustin-out-decomp that the reference comes from.
+priv const DECOMP: str = "706d675"
+
+priv const LINKED: [str; 3] = ["relocs.tsv", "symbols.tsv", "text.obj"]
+
+priv const STEPS: [str; 6] = ["split", "unitsplit", "relink", "match --check", "trivial generate", "names check"]
+
+/// All files of that commit in a new folder, with the bytes that git has. The index is one of its own, so nothing in the checkout changes.
+priv fn copy_decomp(set: settings.Settings, to: str) needs { Machine } fails { kit.Problem } {
+    let git: Vec<str> = ["git", "-C", set.decomp.value.clone(), "-c", "core.autocrlf=false"]
+    let index = "$to.index"
+    let both: Vec<Vec<str>> = [["read-tree", DECOMP.clone()], ["checkout-index", "--all", "--prefix=$to/"]]
+    for more in both {
+        let words = git.clone()
+        for word in more { words.push(word.clone()) }
+        let done = kit.run.Start { words, env: [("GIT_INDEX_FILE", index.clone())] }.output()?
+        if !(done.status is .Code(0)) { fail kit.problem("${std.text.join(more, " ")} in ${set.decomp.value}: ${done.stderr.trim()}") }
+    }
+    std.sys.Fs.remove(index) ?? ()
+}
+
+priv struct Linked { said: str, units: str, written: str }
+
+priv fn ready_copy(at: Place, strings: str, files: str, copy: str) needs { Machine } fails { kit.Problem } {
+    copy_decomp(at.set, copy)?
+    kit.files.write("$copy/build/strings.tsv", kit.files.read(strings)?)?
+    for name in LINKED { kit.files.write("$copy/build/target/$name", kit.files.read("$files/$name")?)? }
+    kit.files.write("$copy/orig/default.xbe", kit.files.read("${at.set.reference.value}/default.xbe")?)?
+    // What git does not have: the compiler, and wibo to run it where Windows is not the system.
+    for name in ["xdk", "wibo"] {
+        let from = "${at.set.decomp.value}/tools/$name"
+        if kit.path.is_folder(from) { copy_folder(from, "$copy/tools/$name")? }
+    }
+}
+
+priv fn run_steps_in(copies: Vec<str>, steps: Vec<str>, java: NoJava) -> Vec<str> needs { Machine } fails { kit.Problem } {
+    let said: Vec<str> = ["" for _ in copies]
+    let env = java.env()
+    env.push(("PYTHONDONTWRITEBYTECODE", "1"))
+    for step in steps {
+        let runs: Vec<std.sys.Command> = []
+        for copy in copies {
+            let words: Vec<str> = ["python3", "-m"]
+            words.append_move("bodecomp.$step".split(" "))
+            let run = kit.run.command(words, copy)
+            run.env = .Some(kit.run.environment(env))
+            runs.push(move run)
+        }
+        let done = std.sys.run_batch(runs, copies.len()) catch { e => fail broken(e) }
+        for i in 0..done.len() {
+            said[i].push("== $step\n${done[i].stdout}${done[i].stderr}")
+            if !(done[i].status is .Code(0)) { said[i].push("exit ${done[i].status}\n") }
+        }
+    }
+    said
+}
+
+priv fn linked(copy: str, said: str) -> Linked needs { Machine } fails { kit.Problem } {
+    let written = "${sha256(kit.files.read("$copy/build/target/units.txt")?)}  build/target/units.txt\n"
+    for folder in ["config", "src"] {
+        for line in hashes("$copy/$folder")?.lines() { written.push("${line[..66]}$folder/${line[66..]}\n") }
+    }
+    Linked { said: said.clone(), units: hashes("$copy/build/target/units")?, written }
+}
+
+priv const LINKS: [str; 3] = ["mismatched bytes 0", "unresolved names 0", "unit problems 0"]
+
+priv fn does_the_same(ghidra: Linked, ours: Linked, whose: str) -> bool needs { Machine } fails { kit.Problem } {
+    let good = true
+    for line in ours.said.lines() {
+        if !line.starts_with("0x") { kit.say(cut(line))? }
+        if line.starts_with("exit ") { good = false }
+    }
+    if !good { kit.say("a program of the decomp fails with $whose")? }
+    good = same("the answers with Ghidra's files and with $whose, in lines", std.bytes.of_str(ghidra.said), std.bytes.of_str(ours.said))? && good
+    good = same("the sources and lists that they wrote", std.bytes.of_str(ghidra.written), std.bytes.of_str(ours.written))? && good
+    for line in LINKS {
+        if ours.said.lines().contains(line) { continue }
+        kit.say("NOT EQUAL: relink does not say: $line")?
+        good = false
+    }
+    good
+}
+
+pub struct Units { starts: Vec<str>, ends: Vec<str> }
+
+pub fn Units.holding(u: Units, at: str) -> Option<str> {
+    let (low, high) = (0u64, u.starts.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if u.starts[middle].cmp(at) is .Greater { high = middle } else { low = middle + 1 }
+    }
+    if low > 0 && u.ends[low - 1].cmp(at) is .Greater { .Some(u.starts[low - 1].clone()) } else { .None }
+}
+
+priv struct Other { units: u64, with_relocations: u64, unexplained: Vec<str> }
+
+priv fn other_units(at: Place, copy: str) -> Other needs { Machine } fails { kit.Problem } {
+    let m0 = "${at.set.reference.value}/m0"
+    let theirs: Set<str> = Set.new()
+    for line in kit.files.read_text("$m0/units.sha256")?.lines() { let _ = theirs.insert(line.clone()) }
+    let all = hashes("$copy/build/target/units")?.lines()
+    let other = [line[66..line.len() - ".obj".len()].clone() for line in all if !theirs.contains(line)]
+    let bounds = [line.split_whitespace() for line in kit.files.read_text("$copy/build/target/units.txt")?.lines()]
+    let units = Units { starts: [b[0].clone() for b in bounds], ends: [b[1].clone() for b in bounds] }
+    let (relocations, names): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for c in cells_of("${at.set.root}/docs/differences.tsv")? {
+        if c[2] != EXPORT_SET { continue }
+        if c[0] == "relocs" { let _ = relocations.insert(c[1].clone()) }
+        if c[0] == "delink-symbols" { let _ = names.insert(c[1].clone()) }
+    }
+    let (relocated, named): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for place in names.items() { if units.holding(place) is .Some(unit) { let _ = named.insert(unit) } }
+    for file in ["$m0/build/target/relocs.tsv", "$copy/build/target/relocs.tsv"] {
+        for c in cells_of(file)? {
+            let (is_other, is_renamed) = (relocations.contains(c[0]), names.contains(c[4]))
+            if !is_other && !is_renamed { continue }
+            let .Some(unit) = units.holding(c[0]) else { continue }
+            if is_other { let _ = relocated.insert(unit.clone()) }
+            if is_renamed { let _ = named.insert(unit) }
+        }
+    }
+    let missing = std.num.max(theirs.len(), all.len()) - all.len()
+    let unexplained = [unit.clone() for unit in other if !relocated.contains(unit) && !named.contains(unit)]
+    if missing > 0 { unexplained.push("$missing that are not there") }
+    Other { units: other.len(), with_relocations: other.filter({ unit => relocated.contains(unit) }).len(), unexplained }
+}
+
+priv enum Seen { AsUnexplainedUnit { unit: str }, InCountOfRelink { count: str } }
+
+priv struct WrongFile { what: str, file: str, old: str, new: str, seen: Seen }
+
+priv fn wrong_files() -> Vec<WrongFile> {
+    [
+        WrongFile { what: "a lost relocation", file: "relocs.tsv", old: "0001114D\tR\t4\tFFFFFFFF\t0021DF00\t-4\tT:0021DF00\n", new: "", seen: .AsUnexplainedUnit("00011130") }
+        WrongFile { what: "a wrong target", file: "relocs.tsv", old: "000110A4\tA\t4\tFFFFFFFF\t0035D1A0\t", new: "000110A4\tA\t4\tFFFFFFFF\t0035D1A4\t", seen: .InCountOfRelink("mismatched bytes") }
+        WrongFile { what: "a renamed label", file: "symbols.tsv", old: "\tDAT_0035d1a0\n", new: "\tDAT_wrong\n", seen: .InCountOfRelink("unresolved names") }
+        WrongFile { what: "a wrong boundary of a unit", file: "units.txt", old: "00011000 00011010", new: "00011000 00011011", seen: .InCountOfRelink("unit problems") }
+    ]
+}
+
+priv fn sees_wrong_file(at: Place, copy: str, java: NoJava, x: WrongFile) -> bool needs { Machine } fails { kit.Problem } {
+    let path = "$copy/build/target/${x.file}"
+    let before = kit.files.read_text(path)?
+    if before.split(x.old).len() != 2 { fail kit.problem("${x.file} does not have '${x.old}' once") }
+    kit.files.write(path, std.bytes.of_str(before.replace(x.old, x.new)))?
+    if x.file != "units.txt" { let _ = run_steps_in([copy.clone()], ["unitsplit"], java)? }
+    let (is_found, found): (bool, str) = match x.seen {
+        .AsUnexplainedUnit(unit) => {
+            let all = other_units(at, copy)?.unexplained
+            (all == [unit.clone()], "the unexplained units are ${std.text.join(all, " ")}")
+        }
+        .InCountOfRelink(count) => {
+            let lines = [line.clone() for line in run_steps_in([copy.clone()], ["relink"], java)?[0].lines() if line.starts_with(count)]
+            (lines.len() == 1 && lines[0] != "$count 0", std.text.join(lines, " "))
+        }
+    }
+    kit.files.write(path, std.bytes.of_str(before))?
+    let _ = run_steps_in([copy.clone()], ["unitsplit"], java)?
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: ${x.what}, $found")?
+    is_found
+}
+
+priv fn relink(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    let folder = std.test.TempDir.new_in(at.set.scratch.value, "hemo-relink") catch { e => fail broken(e) }
+    defer std.test.TempDir.close_quiet(move folder)
+    let m0 = "${at.set.reference.value}/m0"
+    let java = no_java(at)?
+    delinked(at, built(at, "delink_tables")?, m0, "${at.scratch}/ours")?
+    copy_inputs(at, "${at.scratch}/inputs")?
+    let _ = with_own_facts(at, "${at.scratch}/inputs", java).lines(["export", "${at.scratch}/own"])?
+    let copies: Vec<str> = ["${folder.path()}/ghidra", "${folder.path()}/hemo", "${folder.path()}/own"]
+    ready_copy(at, "$m0/build/strings.tsv", "$m0/build/target", copies[0])?
+    ready_copy(at, "$m0/build/strings.tsv", "${at.scratch}/ours", copies[1])?
+    ready_copy(at, "${at.scratch}/own/strings.tsv", "${at.scratch}/own/target", copies[2])?
+    let said = run_steps_in(copies, STEPS[..].to_vec(), java)?
+    let (ghidra, ours, own) = (linked(copies[0], said[0])?, linked(copies[1], said[1])?, linked(copies[2], said[2])?)
+    let good = does_the_same(ghidra, ours, "our delinker")?
+    good = same("the units, against the reference", kit.files.read("$m0/units.sha256")?, std.bytes.of_str(ours.units))? && good
+    good = does_the_same(ghidra, own, "our own facts")? && good
+    let other = other_units(at, copies[2])?
+    kit.say("with our own facts ${other.units} of ${line_count(std.bytes.of_str(own.units))} units have another file, ${other.with_relocations} of them because of a relocation and the others only because of names")?
+    if !other.unexplained.is_empty() {
+        kit.say("NOT EQUAL: ${other.unexplained.len()} units differ and docs/differences.tsv does not say why: ${cut(std.text.join(other.unexplained, " "))}")?
+        good = false
+    }
+    for x in wrong_files() { good = sees_wrong_file(at, copies[2], java, x)? && good }
+    good = java.was_not_called()? && good
+    if !good { return 1 }
+    kit.say("the decomp does the same with our files, also with nothing from Ghidra: ${line_count(std.bytes.of_str(ours.units))} units, 0 mismatched bytes, and ${wrong_files().len() + 1} planted errors are found")?
+    0
+}

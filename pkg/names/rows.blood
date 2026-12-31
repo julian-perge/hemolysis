@@ -1,0 +1,72 @@
+namespace names
+
+pub struct Bad { pub file: str, pub line: u64, pub why: str }
+
+pub fn Bad.text(b: Bad) -> str { "${b.file}:${b.line}: ${b.why}" }
+
+priv struct Row { line: u64, cells: Vec<str> }
+
+priv struct Table { file: str, rows: Vec<Row> }
+
+priv fn bad_row(t: Table, line: u64, why: str) -> Bad { Bad { file: t.file.clone(), line, why: why.clone() } }
+
+priv fn table_of(file: str, text: str, header: str) -> Table fails { Bad } {
+    let (t, wrong) = readable_rows(file, text, header)?
+    if !wrong.is_empty() { fail wrong[0].clone() }
+    t
+}
+
+/// The rows that can be split into columns, and what is wrong with the others. Without the right header no row can be read.
+priv fn readable_rows(file: str, text: str, header: str) -> (Table, Vec<Bad>) fails { Bad } {
+    let t = Table { file: file.clone(), rows: [] }
+    let wrong: Vec<Bad> = []
+    let lines = text.split("\n")
+    if lines[0] != header { fail bad_row(t, 1, "the header is not '${header.replace("\t", " ")}' with tabs between") }
+    let count = lines.len() - 1
+    if !lines[count].is_empty() { count += 1; wrong.push(bad_row(t, count, "the file ends inside this row")) }
+    let columns = header.split("\t").len()
+    for i in 1..count {
+        let cells = lines[i].split("\t")
+        if cells.len() != columns { wrong.push(bad_row(t, i + 1, "${cells.len()} columns, but a row has $columns")); continue }
+        if has_control(lines[i]) { wrong.push(bad_row(t, i + 1, "there is a control character in this row")); continue }
+        t.rows.push(Row { line: i + 1, cells: move cells })
+    }
+    (t, wrong)
+}
+
+priv fn has_control(line: str) -> bool {
+    for k in 0..line.len() { let c = line.byte(k); if c < ' ' && c != '\t' || c == 127 { return true } }
+    false
+}
+
+priv fn address_cell(t: Table, row: Row, column: u64) -> u32 fails { Bad } {
+    let cell = row.cells[column]
+    let ok = cell.len() == 10 && cell.starts_with("0x")
+    for i in 2..cell.len() {
+        let c = cell.byte(i)
+        ok = ok && (c >= '0' && c <= '9' || c >= 'A' && c <= 'F')
+    }
+    if !ok { fail bad_row(t, row.line, "'$cell' is not an address such as 0x00012ABC") }
+    (std.num.parse_u64_radix(cell[2..], 16) ?? 0).to_u32()
+}
+
+priv fn number(cell: str) -> Option<u32> {
+    let v = std.num.parse_u32(cell) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if "$v" == cell { .Some(v) } else { .None }
+}
+
+priv fn name_cell(t: Table, row: Row, column: u64) -> str fails { Bad } {
+    let cell = row.cells[column]
+    if cell.is_empty() { fail bad_row(t, row.line, "the name is empty") }
+    if cell.contains(" ") { fail bad_row(t, row.line, "there is a space in the name '$cell'") }
+    cell.clone()
+}
+
+priv fn filled_cell(t: Table, row: Row, column: u64, what: str) -> str fails { Bad } {
+    if row.cells[column].is_empty() { fail bad_row(t, row.line, "the $what is empty") }
+    row.cells[column].clone()
+}
+
+priv fn hex(at: u32) -> str { std.text.fmt_hex_u64(at.to_u64(), 8) }
+
+priv fn shown(at: u32) -> str { "0x${std.text.fmt_hex_u64_upper(at.to_u64(), 8)}" }

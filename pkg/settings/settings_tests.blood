@@ -1,0 +1,75 @@
+namespace settings
+
+priv fn home(own: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } {
+    let all: Vec<(str, str)> = [("HOME", "/home")]
+    all.append_cloned(own)
+    std.sys.EnvMap.from(all)?
+}
+
+priv fn checkout(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/pkg/settings")?
+    std.sys.write_text("$root/pkg/settings/package.blood", "")?
+}
+
+test "a variable wins over the file, and the file over the default" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home([("HEMO_REF", "/data")])?) } {
+        checkout("/repo")?
+        std.sys.write_text("/repo/settings.json", r#"{"ref": "/kept", "ghidra": "/ghidra", "slots": 8}"#)?
+        let s = Settings.near("/repo/pkg/settings")
+        assert s.root == "/repo" && s.main == "/repo" && s.problem == ""
+        assert s.reference.value == "/data" && s.reference.from == "HEMO_REF"
+        assert s.game.value == "/data/default.xbe" && s.game.from == "default"
+        assert s.ghidra.value == "/ghidra" && s.ghidra.from == "settings.json"
+        assert s.decomp.value == "/home/code/bustin-out-decomp"
+        assert s.places(0) == .Some(8)
+    }
+}
+
+test "a worktree reads the file and the data of its main checkout" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home([])?) } {
+        checkout("/repo/.claude/worktrees/w1")?
+        std.sys.write_text("/repo/.claude/worktrees/w1/.git", "gitdir: /repo/.git/worktrees/w1\n")?
+        std.sys.write_text("/repo/settings.json", r#"{"slots": 3}"#)?
+        let s = Settings.near("/repo/.claude/worktrees/w1/apps")
+        assert s.root == "/repo/.claude/worktrees/w1" && s.main == "/repo"
+        assert s.reference.value == "/repo/ref" && s.places(0) == .Some(3)
+        std.sys.write_text("/repo/.claude/worktrees/w1/settings.json", r#"{"slots": 2}"#)?
+        assert Settings.near("/repo/.claude/worktrees/w1").places(0) == .Some(2)
+    }
+}
+
+test "a broken file and a wrong number are told" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home([("HEMO_SLOTS", "many")])?) } {
+        checkout("/repo")?
+        std.sys.write_text("/repo/settings.json", "{\"ref\": 1}")?
+        let s = Settings.near("/repo")
+        assert s.problem.starts_with("/repo/settings.json is no JSON object") && s.reference.value == "/repo/ref"
+        assert s.places(0) is .None
+    }
+}
+
+test "a folder outside of a checkout has the defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home([])?) } {
+        std.sys.Fs.make_dir_all("/other")?
+        assert Settings.near("/other").reference.value == "/other/ref"
+    }
+}
+
+test "the default is one heavy job for each 16 GB of memory" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home([])?) } {
+        let s = Settings.near("/other")
+        assert s.places(17_179_869_184) == .Some(1) && s.places(8_589_934_592) == .Some(1) && s.places(0) == .Some(1)
+        // What a PC with 64 GB says.
+        assert s.places(68_632_932_352) == .Some(4)
+    }
+}
+
+test "the Ghidra in ref wins over the one of Homebrew" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home([])?) } {
+        checkout("/repo")?
+        let without = if std.os.target() is .Windows { "/repo/ref/ghidra_12.2_PUBLIC" } else { "/opt/homebrew/Cellar/ghidra/12.2/libexec" }
+        assert Settings.near("/repo").ghidra.value == without
+        std.sys.Fs.make_dir_all("/repo/ref/ghidra_12.2_PUBLIC")?
+        assert Settings.near("/repo").ghidra.value == "/repo/ref/ghidra_12.2_PUBLIC"
+    }
+}

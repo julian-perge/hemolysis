@@ -1,0 +1,220 @@
+namespace project
+
+// What the analysis finds out about the code of a program, in the form in which it is kept. All of it is here without the names of symbols.txt.
+//
+// New facts and kept ones are both read from this form, so they cannot differ.
+
+/// Rows of one kind, in order of address. Several can have the same address. A row stays bytes until somebody asks for it.
+pub struct Table<T> {
+    /// The address of each row and where it ends, 4 bytes each, and then the rows.
+    priv data: Vec<u8> = []
+    priv count: u64 = 0
+}
+
+/// `rows` have to be in order of `address`.
+pub fn Table.of<T: bind.Pack>(rows: [T], address: T -> u64) -> Table<T> {
+    let (data, ends, body): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let last: u64 = 0
+    for x in rows {
+        let at = address(x)
+        assert at >= last && at <= std.u32.MAX
+        last = at
+        data.push_u32_le(at.to_u32())
+        x.pack(mut body.items)
+        ends.push_u32_le(body.len().to_u32())
+    }
+    data.push_bytes(ends)
+    data.push_bytes(body)
+    Table { data: move data, count: rows.len() }
+}
+pub fn Table.len<T>(t: Table<T>) -> u64 { t.count }
+pub fn Table.address<T>(t: Table<T>, i: u64) -> u64 { std.bytes.load_u32_le(t.data, i * 4).to_u64() }
+/// The position of the first row whose address is not below `at`.
+pub fn Table.position<T>(t: Table<T>, at: u64) -> u64 { program.position(t.count, at) { i => t.address(i) } }
+pub fn Table.row<T: bind.Pack>(t: Table<T>, i: u64) -> T {
+    let ends = t.count * 4
+    let from = if i == 0 { 0 } else { std.bytes.load_u32_le(t.data, ends + i * 4 - 4).to_u64() }
+    let to = std.bytes.load_u32_le(t.data, ends + i * 4).to_u64()
+    unpacked(t.data.view_of()[ends * 2 + from..ends * 2 + to])
+}
+/// The first row at an address.
+pub fn Table.at<T: bind.Pack>(t: Table<T>, at: u64) -> Option<T> {
+    let i = t.position(at)
+    if i < t.count && t.address(i) == at { .Some(t.row(i)) } else { .None }
+}
+/// The rows from address `first` to `last`.
+pub fn Table.between<T: bind.Pack>(t: Table<T>, first: u64, last: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    let i = t.position(first)
+    while i < t.count && t.address(i) <= last { out.push(t.row(i)); i += 1 }
+    out
+}
+pub fn Table.all<T: bind.Pack>(t: Table<T>) -> Vec<T> { [t.row(i) for i in 0..t.count] }
+
+priv fn unpack<T: bind.Pack>(d: [u8]) -> T fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader_with_limit(d, std.u64.MAX)?
+    let x: T = bind.Pack.unpack(d, mut r)?
+    bind.finished(d, r)?
+    x
+}
+/// The checksum of the cache has said that these are the bytes that this build wrote. So a value that cannot be read is an error in hemo.
+priv fn unpacked<T: bind.Pack>(d: [u8]) -> T {
+    unpack(d) catch { std.Malformed { .. } | bind.TooLarge { .. } => { assert false; unpacked(d) } }
+}
+
+@derive(Copy, bind.Pack)
+pub struct Instruction {
+    pub at: u32
+    pub length: u32
+    /// The function that has it in its body. Ghidra also decodes code that is in no function.
+    pub owner: Option<u32>
+}
+
+/// A piece of the body of a function.
+@derive(Copy, bind.Pack)
+pub struct Piece { pub first: u32, pub last: u32, pub owner: u32 }
+
+/// Something that a step could not find out.
+@derive(bind.Pack)
+pub struct Problem { pub step: str, pub at: u64, pub why: str }
+
+/// What has no address.
+@derive(bind.Pack)
+pub struct Whole { pub options: program.Options, pub spaces: Vec<(u32, str)>, pub blocks: Vec<program.Block>, pub core: Vec<program.Type>, pub types: Vec<program.Type>, pub problems: Vec<Problem> }
+
+pub struct Facts {
+    // All lists of `program.Program`. A step that fills one of them has nothing to do here.
+    pub functions: Table<program.Function>
+    pub data: Table<program.Data>
+    pub labels: Table<program.Label>
+    pub undefined: Table<program.Span>
+    pub imports: Table<program.Import>
+    pub flows: Table<(u64, program.Flow)>
+    pub places: Table<(u64, str)>
+    pub strings: Table<program.Text>
+    /// The bodies of all functions. Two functions share no byte.
+    pub bodies: Table<Piece>
+    // What only the analysis has.
+    pub instructions: Table<Instruction>
+    pub switches: Table<program.engine.JumpTable>
+    pub references: Table<analysis.Reference>
+    /// By the address that a reference goes to: its position in `references`.
+    pub referenced: Table<(u64, u32)>
+    /// What stands where there is no code: `data` as Ghidra lists it, and the cells of the imports.
+    pub items: Table<analysis.data.Item>
+    pub whole: Whole
+}
+
+priv fn facts_of(w: Work) -> Facts {
+    let p: view program.Program = w.program
+    let instructions = [Instruction { at: w.code.steps[k].at.to_u32(), length: w.code.steps[k].length, owner: .Some(p.functions[w.code.owners[k].to_u64()].entry.to_u32()) } for k in 0..w.code.owners.len() if w.code.owners[k] != analysis.body.NONE]
+    for x in w.outside { instructions.push(Instruction { at: x.at.to_u32(), length: x.length, owner: .None }) }
+    instructions.sort_by { a, b => a.at.cmp(b.at) }
+    let whole = facts_in(p)
+    whole.instructions = Table.of(instructions, { x => x.at.to_u64() })
+    whole.switches = Table.of(w.switches, { x => x.at })
+    put_references(mut whole, w.references.clone())
+    whole.items = Table.of(w.items, { x => x.at })
+    whole.whole.problems = w.problems.clone()
+    whole
+}
+
+priv fn put_references(mut f: Facts, move all: Vec<analysis.Reference>) {
+    all.sort_by { a, b => a.from.cmp(b.from) }
+    let referenced: Vec<(u64, u32)> = []
+    for i in 0..all.len() { if all[i].to is .Memory(to) { referenced.push((to, i.to_u32())) } }
+    referenced.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    f.references = Table.of(all, { x => x.from })
+    f.referenced = Table.of(referenced, { x => x.0 })
+}
+
+/// The facts that a program holds. What only the analysis has is empty.
+priv fn facts_in(p: program.Program) -> Facts {
+    let bodies: Vec<Piece> = []
+    for f in p.functions { for s in f.body { bodies.push(Piece { first: s.first.to_u32(), last: s.last.to_u32(), owner: f.entry.to_u32() }) } }
+    bodies.sort_by { a, b => a.first.cmp(b.first) }
+    Facts {
+        functions: Table.of(p.functions, { x => x.entry })
+        data: Table.of(p.data, { x => x.at })
+        labels: Table.of(p.labels, { x => x.at })
+        undefined: Table.of(p.undefined, { x => x.first })
+        imports: Table.of(p.imports, { x => x.at })
+        flows: Table.of(p.flows, { x => x.0 })
+        places: Table.of(p.places, { x => x.0 })
+        strings: Table.of(p.strings, { x => x.at })
+        bodies: Table.of(bodies, { x => x.first.to_u64() })
+        instructions: Table {}
+        switches: Table {}
+        references: Table {}
+        referenced: Table {}
+        items: Table {}
+        whole: Whole { options: p.options.clone(), spaces: p.spaces.clone(), blocks: p.blocks.clone(), core: p.core.clone(), types: p.types.clone(), problems: [] }
+    }
+}
+
+/// All facts as bytes. `read_facts` takes them in the same order.
+priv fn write_facts(f: Facts) -> Vec<u8> {
+    let out: Vec<u8> = []
+    f.functions.put(mut out)
+    f.data.put(mut out)
+    f.labels.put(mut out)
+    f.undefined.put(mut out)
+    f.imports.put(mut out)
+    f.flows.put(mut out)
+    f.places.put(mut out)
+    f.strings.put(mut out)
+    f.bodies.put(mut out)
+    f.instructions.put(mut out)
+    f.switches.put(mut out)
+    f.references.put(mut out)
+    f.referenced.put(mut out)
+    f.items.put(mut out)
+    f.whole.pack(mut out.items)
+    out
+}
+priv fn read_facts(d: [u8]) -> Facts {
+    let at: u64 = 0
+    Facts {
+        functions: take(d, mut at), data: take(d, mut at), labels: take(d, mut at), undefined: take(d, mut at), imports: take(d, mut at), flows: take(d, mut at)
+        places: take(d, mut at), strings: take(d, mut at), bodies: take(d, mut at), instructions: take(d, mut at), switches: take(d, mut at), references: take(d, mut at)
+        referenced: take(d, mut at), items: take(d, mut at), whole: unpacked(d[at..])
+    }
+}
+priv fn Table.put<T>(t: Table<T>, mut out: Vec<u8>) {
+    out.push_u64_le(t.count)
+    out.push_u64_le(t.data.len())
+    out.push_bytes(t.data)
+}
+priv fn take<T>(d: [u8], mut at: u64) -> Table<T> {
+    let (count, size) = (std.bytes.load_u64_le(d, at), std.bytes.load_u64_le(d, at + 8))
+    at += 16 + size
+    Table { data: d[at - size..at].to_vec(), count }
+}
+
+/// All facts in the form for the engine, without the names of symbols.txt.
+pub fn Facts.program(f: Facts) -> program.Program {
+    let w = f.whole
+    program.Program {
+        options: w.options.clone(), spaces: w.spaces.clone(), blocks: w.blocks.clone(), core: w.core.clone(), types: w.types.clone()
+        functions: f.functions.all(), data: f.data.all(), labels: f.labels.all(), undefined: f.undefined.all(), imports: f.imports.all(), flows: f.flows.all()
+        places: f.places.all(), strings: f.strings.all()
+    }
+}
+/// The entry of the function that has the instruction at an address in its body.
+pub fn Facts.owner(f: Facts, at: u64) -> Option<u64> { if f.instructions.at(at) is .Some(i) && i.owner is .Some(o) { .Some(o.to_u64()) } else { .None } }
+/// The entry of the function that has the byte at an address in its body.
+pub fn Facts.holder(f: Facts, at: u64) -> Option<u64> {
+    let i = f.bodies.position(at + 1)
+    if i == 0 { return .None }
+    let b = f.bodies.row(i - 1)
+    if b.last.to_u64() >= at { .Some(b.owner.to_u64()) } else { .None }
+}
+/// Whether an instruction or an item has the byte at an address.
+pub fn Facts.has(f: Facts, at: u64) -> bool {
+    let (i, k) = (f.instructions.position(at + 1), f.items.position(at + 1))
+    if i > 0 { let x = f.instructions.row(i - 1); if at < x.at.to_u64() + x.length.to_u64() { return true } }
+    if k > 0 { let x = f.items.row(k - 1); if at < x.at + x.size.to_u64() { return true } }
+    false
+}
+/// The references to an address, in order of the place where they are.
+pub fn Facts.references_to(f: Facts, at: u64) -> Vec<analysis.Reference> { [f.references.row(x.1.to_u64()) for x in f.referenced.between(at, at)] }

@@ -1,0 +1,388 @@
+namespace flow
+
+// Mistakes in Ghidra's description of the processor, corrected: `ir.Better.corrections`. Found by asking the processor itself about 6,440 kinds of instructions
+// (tools/oracle/prove/forms.sh). It works on the bytes of the instruction and its finished p-code, like packed.blood, and before it.
+//
+// XCHG [memory], r32     clears the upper half of the register, as every write to 32 bits does. The description forgets it, for this form alone.
+// With VEX, found the same way in a program that uses AVX everywhere:
+// VADDSS and its like    keep the rest of the first source: for ADD, SUB and MUL of one number the description has zeros there.
+// VSQRTSS, VSQRTSD       the root is that of the second source and the rest comes from the first. The description has them the other way round.
+// VPINSRD                has one lane changed, whichever it is. The description changes all of them for lane 0, and none for the others.
+// VPSLLD x, y, 5         and the other shifts by a number clear what is above their register, as everything with VEX does.
+// VEXTRACTPS, VCVTTSS2SI, VCVTTSD2SI   clear the upper half of the general register.
+// VCVTSD2SI r64          gives a whole number. The description stops after rounding.
+// CVTPS2DQ, CVTPD2DQ     round to the nearest number, and an even one if there are two. The description cuts off, as CVTTPS2DQ does.
+// ARM64, found by asking the processor of a Mac (tools/oracle/prove/arm.c):
+// LDRSB, LDRSH to W      clear the upper half of the register, as every write to 32 bits does. The description extends the sign into it.
+// LDURSB to W            keeps the sign of the byte. The description puts zeros above it.
+// CAS, LDADD, SWP, ... W  clear the upper half of the register that gets what was there. The description leaves it as it was.
+// UCVTF, SCVTF, FCVTZU x, #64   divide or multiply by 2^64, for which the description has 1.
+// FCMP, FCCMP            have no branch inside for what is no number: the flags are said at once, and the C knows what happens then.
+// FRINTM, FRINTP, ...    floor, ceil, round and trunc give a number with a point. The description puts the bits of a whole one into the register.
+// FMAX, FMIN, FMAXNM, FMINNM   of one number, say what happens to one that is none, and to two zeros. In the description all four are `n > m ? n : m`, and it writes the result before it compares:
+//                        `fmax s0, s1, s0` is s1.
+// FCVTMS and its like    round down, up or to the nearest number, as their names say. The description cuts all of them off.
+
+/// The same for a word of ARM64.
+@inline
+pub fn right_word(w: u32, unique: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    if w & 0xffe0_0c00 == 0x38c0_0000 { return signed_byte(mut code, first) }
+    if w & 0x3ec0_0000 == 0x38c0_0000 && w >> 31 == 0 { return extend_less(w & 31, mut code, first) }
+    if w >> 30 != 3 && (w & 0x3f20_0c00 == 0x3820_0000 || w & 0x3fa0_7c00 == 0x08a0_7c00) { return clear_above(mut code, first) }
+    if w & 0xff20_fc00 == 0x9e00_0000 { return whole_scale(mut code, first) }
+    if w & 0xff20_fc07 == 0x1e20_2000 || w & 0xff20_0c00 == 0x1e20_0400 { return flags_at_once(unique, mut code, first) }
+    if w & 0xffe0_fc00 == 0x4ee0_cc00 { return product_of_two(w, mut code, first) }
+    if w & 0xffe0_fc00 == 0x0ea0_cc00 { return two_differences(mut code, first) }
+    if arm64.which_end(w) != 0 { return one_end(w, mut code, first) }
+    let kind = whole_number(w)
+    if kind != 0 { return to_whole(kind, unique, mut code, first) }
+    let how = way_of(w)
+    if how == 0 { return false }
+    round_first(unique, mut code, first, how)
+}
+/// `ldursb w8, [x1, #1]`: x8 = zext(byte), and it has a sign.
+@cold
+priv fn signed_byte(mut code: sleigh.Pcode, first: u32) -> bool {
+    let k = code.ops.len()
+    if k <= first.to_u64() || code.ops[k - 1].code != num.INT_ZEXT { return false }
+    let at = code.ops[k - 1].first.to_u64()
+    let v = code.vars[at]
+    if v.size != 8 || code.vars[at + 1].size != 1 { return false }
+    let half = sleigh.Var { size: 4, ..v }
+    code.vars[at] = half
+    code.ops[k - 1].code = num.INT_SEXT
+    push_op(mut code, num.INT_ZEXT, v, half)
+    true
+}
+/// The last operation gives a register 4 bytes: the 4 above them are 0.
+@cold
+priv fn clear_above(mut code: sleigh.Pcode, first: u32) -> bool {
+    let k = code.ops.len()
+    if k <= first.to_u64() || code.ops[k - 1].outs != 1 || code.ops[k - 1].code == num.CALLOTHER { return false }
+    let v = code.vars[code.ops[k - 1].first]
+    if v.size != 4 || v.space == 0 { return false }
+    push_op(mut code, num.INT_ZEXT, sleigh.Var { size: 8, ..v }, v)
+    true
+}
+/// The number of digits behind the point is 64, and the description made 1 << 64 of it in 8 bytes: 2^64 as it should be.
+@cold
+priv fn whole_scale(mut code: sleigh.Pcode, first: u32) -> bool {
+    if code.ops.len() <= first.to_u64() { return false }
+    let o = code.ops[first]
+    let (out, one) = (code.vars[o.first], code.vars[o.first + 1])
+    if o.code != num.FLOAT_INT2FLOAT || one.space != 0 || out.size != 4 && out.size != 8 { return false }
+    code.ops[first].code = num.COPY
+    code.vars[o.first.to_u64() + 1] = sleigh.Var { offset: if out.size == 8 { 0x43f0_0000_0000_0000 } else { 0x5f80_0000 }, space: 0, size: out.size }
+    true
+}
+/// `fmls v0.2s, v1.2s, v2.2s`: the description takes one number of 8 bytes from another, and there are two of 4 bytes.
+@cold
+priv fn two_differences(mut code: sleigh.Pcode, first: u32) -> bool {
+    for i in first.to_u64()..code.ops.len() {
+        let o = code.ops[i]
+        if o.code != num.FLOAT_SUB || code.vars[o.first].size != 8 { continue }
+        let behind: Vec<sleigh.Op> = []
+        for k in i + 1..code.ops.len() { behind.push(code.ops[k]) }
+        code.ops.truncate(i)
+        for half in 0..2u64 {
+            let k = code.vars.len().to_u32()
+            for j in 0..3u64 { let v = code.vars[o.first.to_u64() + j]; code.vars.push(sleigh.Var { offset: v.offset + 4 * half, size: 4, ..v }) }
+            code.ops.push(sleigh.Op { first: k, ins: 2, outs: 1, code: num.FLOAT_SUB })
+        }
+        for x in behind { code.ops.push(x) }
+        return true
+    }
+    false
+}
+/// What the description has: d = n; what is above d is 0; past the rest if n > m; d = m; what is above d is 0.
+@cold
+priv fn one_end(w: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    let at = first.to_u64()
+    let k = code.ops.len()
+    if at >= k || code.ops[at].code != num.COPY { return false }
+    let (d, n) = (code.vars[code.ops[at].first], code.vars[code.ops[at].first + 1])
+    let clears: Vec<sleigh.Var> = []
+    while k > at { let o = code.ops[k - 1]; if o.code != num.COPY || code.vars[o.first + 1].space != 0 { break }; clears.push(code.vars[o.first]); k -= 1 }
+    if k <= at + 1 || code.ops[k - 1].code != num.COPY || code.vars[code.ops[k - 1].first] != d { return false }
+    let m = code.vars[code.ops[k - 1].first + 1]
+    code.ops.truncate(at)
+    call(mut code, ir.packed.id(arm64.which_end(w), if d.size == 8 { ir.packed.F8 } else { ir.packed.F4 }), d, [n, m])
+    while clears.try_pop() is .Some(v) { plain(mut code, num.COPY, v, [sleigh.Var { offset: 0, space: 0, size: v.size }]) }
+    true
+}
+/// `fmls v0.2d, v1.2d, v2.2d`: the description multiplies v1 by v0, the result, and not by v2. The products are the first two operations, and what is taken from is in the two behind them.
+@cold
+priv fn product_of_two(w: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    let at = first.to_u64()
+    if at + 4 > code.ops.len() { return false }
+    for i in 0..2u64 { if code.ops[at + i].code != num.FLOAT_MULT || code.ops[at + i + 2].code != num.FLOAT_SUB { return false } }
+    for i in 0..2u64 {
+        let k = code.ops[at + i].first.to_u64()
+        let (n, m) = (code.vars[k + 1], code.vars[k + 2])
+        // How far it is from one register to the next, these say, unless they are the same one.
+        let (a, b, c) = ((w >> 5) & 31, w & 31, (w >> 16) & 31)
+        if m != code.vars[code.ops[at + i + 2].first.to_u64() + 1] { return false }
+        let step: u64 = if a == b { 0x20 } else { n.offset.wrapping_sub(m.offset).to_i64().abs().to_u64() / (if a > b { a - b } else { b - a }).to_u64() }
+        code.vars[k + 2].offset = m.offset.wrapping_add(step.wrapping_mul(c.to_u64())).wrapping_sub(step.wrapping_mul(b.to_u64()))
+    }
+    true
+}
+/// The flags of FCMP and FCCMP without a branch. The description skips the rest if one of the two is no number; that branch is lost with the tests for NaN, and with
+/// it what such a number does. N: `a < b`; Z: `a == b`; C: `!(a < b)`; V: `nan(a) || nan(b)`.
+@cold
+priv fn flags_at_once(unique: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    let tests: Vec<sleigh.Var> = []
+    let at = code.ops.len()
+    let less = ~0u64
+    let equal = ~0u64
+    for i in first.to_u64()..code.ops.len() {
+        let o = code.ops[i]
+        if o.code == num.FLOAT_NAN { if tests.is_empty() { at = i }; tests.push(code.vars[o.first + 1]) }
+        if o.code == num.FLOAT_LESS && less == ~0u64 { less = i }
+        if o.code == num.FLOAT_EQUAL && equal == ~0u64 { equal = i }
+    }
+    // A constant is a number.
+    tests.retain { t => t.space != 0 }
+    // In front of the first test: 0, 0, 1 and 1 for the four flags.
+    if tests.is_empty() || less == ~0u64 || equal == ~0u64 || at < first.to_u64() + 4 { return false }
+    for i in at - 4..at { if code.ops[i].code != num.COPY { return false } }
+    let n = code.ops[less]
+    let z = code.ops[equal]
+    let c = code.vars[code.ops[at - 2].first]
+    let v = code.vars[code.ops[at - 1].first]
+    let sign = code.vars[n.first]
+    code.ops.truncate(at - 4)
+    code.ops.push(n)
+    code.ops.push(z)
+    push_op(mut code, num.BOOL_NEGATE, c, sign)
+    if tests.len() == 1 { push_op(mut code, num.FLOAT_NAN, v, tests[0]); return true }
+    let one = sleigh.Var { offset: ROUNDED, space: unique, size: 1 }
+    let two = sleigh.Var { offset: ROUNDED + 1, space: unique, size: 1 }
+    push_op(mut code, num.FLOAT_NAN, one, tests[0])
+    push_op(mut code, num.FLOAT_NAN, two, tests[1])
+    let k = code.vars.len().to_u32()
+    for x in [v, one, two] { code.vars.push(x) }
+    code.ops.push(sleigh.Op { first: k, ins: 2, outs: 1, code: num.BOOL_OR })
+    true
+}
+/// Which op FRINTM and its like are, FLOAT_TRUNC for FRINTZ, or 0. FRINTA goes away from 0 where two are equally near, which no op says.
+priv fn whole_number(w: u32) -> u8 {
+    if w & 0xff20_7c00 == 0x1e20_4000 { return match (w >> 15) & 0x3f { 8 | 12 | 14 | 15 => num.FLOAT_ROUND, 9 => num.FLOAT_CEIL, 10 => num.FLOAT_FLOOR, 11 => num.FLOAT_TRUNC, _ => 0 } }
+    if w & 0x9f3f_ec00 == 0x0e21_8800 {
+        let upper = w & 0x80_0000 != 0
+        let other = w & 0x2000_0000 != 0
+        if w & 0x1000 == 0 { return if upper { if other { 0 } else { num.FLOAT_CEIL } } else { num.FLOAT_ROUND } }
+        return if other { num.FLOAT_ROUND } else if upper { num.FLOAT_TRUNC } else { num.FLOAT_FLOOR }
+    }
+    0
+}
+@cold
+priv fn to_whole(kind: u8, unique: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    let any = false
+    let old: Vec<sleigh.Op> = []
+    for i in first.to_u64()..code.ops.len() { old.push(code.ops[i]) }
+    code.ops.truncate(first.to_u64())
+    for o in old {
+        if o.code != num.FLOAT_TRUNC || code.vars[o.first].size != code.vars[o.first + 1].size { code.ops.push(o); continue }
+        any = true
+        if kind != num.FLOAT_TRUNC { code.ops.push(sleigh.Op { code: kind, ..o }); continue }
+        let t = sleigh.Var { offset: ROUNDED, space: unique, size: 8 }
+        let (out, from) = (code.vars[o.first], code.vars[o.first + 1])
+        push_op(mut code, num.FLOAT_TRUNC, t, from)
+        push_op(mut code, num.FLOAT_INT2FLOAT, out, t)
+    }
+    any
+}
+/// How a conversion to a whole number rounds: the op for it, or 0 if it is none or cuts off. FCVTAS goes away from 0 where two are equally near, which no op says.
+priv fn way_of(w: u32) -> u8 {
+    if w & 0x5f20_fc00 == 0x1e20_0000 {
+        let kind = (w >> 16) & 7
+        if kind < 2 { return match (w >> 19) & 3 { 0 => num.FLOAT_ROUND, 1 => num.FLOAT_CEIL, 2 => num.FLOAT_FLOOR, _ => 0 } }
+        return if kind == 4 || kind == 5 { num.FLOAT_ROUND } else { 0 }
+    }
+    if w & 0x8f3f_0c00 == 0x0e21_0800 {
+        let upper = w & 0x80_0000 != 0
+        return match (w >> 12) & 15 { 10 => if upper { num.FLOAT_CEIL } else { num.FLOAT_ROUND }, 11 => if upper { 0 } else { num.FLOAT_FLOOR }, 12 => if upper { 0 } else { num.FLOAT_ROUND }, _ => 0 }
+    }
+    0
+}
+@cold
+priv fn extend_less(rt: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    let i = code.ops.len()
+    while i > first.to_u64() {
+        i -= 1
+        let o = code.ops[i]
+        if o.code != num.INT_SEXT { continue }
+        let v = code.vars[o.first]
+        if v.size != 8 || rt == 31 || v.space == 0 { return false }
+        let half = sleigh.Var { size: 4, ..v }
+        code.vars[o.first.to_u64()] = half
+        push_op(mut code, num.INT_ZEXT, v, half)
+        return true
+    }
+    false
+}
+
+/// Correct the ops from `first` on, which are those of the instruction with these bytes. True if something was changed.
+@inline
+pub fn right_ops(b0: u64, unique: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    // Behind any prefixes there is 87, or 0F with 5B or E6.
+    let b = b0
+    while (b & 0xff) == 0x66 || (b & 0xfe) == 0xf2 || (b & 0xff) == 0xf0 || (b & 0xfe) == 0x64 { b >>= 8 }
+    if (b & 0xf0) == 0x40 { b >>= 8 }
+    let op = b & 0xff
+    if op == 0x87 { return clear_upper((b >> 8) & 0xff, mut code, first) }
+    if (op & 0xfe) == 0xc4 { return right_vex(b, unique, mut code, first) }
+    if op != 0x0f { return false }
+    let two = (b >> 8) & 0xff
+    let last = prefix(b0)
+    if two == 0x5b && last == 0x66 || two == 0xe6 && last == 0xf2 { return round_first(unique, mut code, first, num.FLOAT_ROUND) }
+    false
+}
+/// The last of the prefixes that belong to an opcode, or 0.
+priv fn prefix(b0: u64) -> u64 { let b = b0; let r: u64 = 0; while (b & 0xff) == 0x66 || (b & 0xfe) == 0xf2 || (b & 0xff) == 0xf0 || (b & 0xfe) == 0x64 { if (b & 0xff) == 0x66 || (b & 0xfe) == 0xf2 { r = b & 0xff }; b >>= 8 }; r }
+@cold
+priv fn clear_upper(mode: u64, mut code: sleigh.Pcode, first: u32) -> bool {
+    if mode >= 0xc0 { return false }
+    // The register is what the last op writes that is no store: 4 bytes of it, or this is another width.
+    let i = code.ops.len()
+    while i > first.to_u64() {
+        i -= 1
+        let o = code.ops[i]
+        if o.outs == 0 { continue }
+        let v = code.vars[o.first]
+        if v.size == 4 && v.offset & 7 == 0 && o.code == num.COPY && v.space != 0 {
+            let at = code.vars.len().to_u32()
+            code.vars.push(sleigh.Var { size: 8, ..v })
+            code.vars.push(v)
+            code.ops.push(sleigh.Op { first: at, ins: 1, outs: 1, code: num.INT_ZEXT })
+            return true
+        }
+        return false
+    }
+    false
+}
+/// `how`, such as FLOAT_ROUND, in front of every FLOAT_TRUNC.
+@cold
+priv fn round_first(unique: u32, mut code: sleigh.Pcode, first: u32, how: u8) -> bool {
+    let old: Vec<sleigh.Op> = []
+    for i in first.to_u64()..code.ops.len() { old.push(code.ops[i]) }
+    let any = false
+    code.ops.truncate(first.to_u64())
+    for k in 0..old.len() {
+        let o = old[k]
+        if o.code == num.FLOAT_TRUNC {
+            // Into the place of the operand's lane in a temporary of its own.
+            let from = code.vars[o.first + o.outs.to_u32()]
+            let to = sleigh.Var { offset: ROUNDED + 16 * k, space: unique, size: from.size }
+            let at = code.vars.len().to_u32()
+            code.vars.push(to)
+            code.vars.push(from)
+            code.ops.push(sleigh.Op { first: at, ins: 1, outs: 1, code: how })
+            let next = code.vars.len().to_u32()
+            code.vars.push(code.vars[o.first])
+            code.vars.push(to)
+            code.ops.push(sleigh.Op { first: next, ins: 1, outs: 1, code: num.FLOAT_TRUNC })
+            any = true
+        } else { code.ops.push(o) }
+    }
+    any
+}
+@cold
+priv fn right_vex(b: u64, unique: u32, mut code: sleigh.Pcode, first: u32) -> bool {
+    let long = b & 1 == 0
+    let last = if long { (b >> 16) & 0xff } else { (b >> 8) & 0xff }
+    let map = if long { (b >> 8) & 31 } else { 1 }
+    let op = if long { (b >> 24) & 0xff } else { (b >> 16) & 0xff }
+    let mode = if long { (b >> 32) & 0xff } else { (b >> 24) & 0xff }
+    let wide = long && last & 0x80 != 0
+    let which = last & 3
+    let end = code.ops.len()
+    if end <= first.to_u64() { return false }
+    let o = code.ops[end - 1]
+    if o.outs == 0 { return false }
+    let out = code.vars[o.first]
+    if map == 1 && which == 1 && op >= 0x71 && op <= 0x73 {
+        if out.size != 16 && out.size != 32 { return false }
+        push_op(mut code, num.INT_ZEXT, sleigh.Var { size: 64, ..out }, out)
+        return true
+    }
+    if map == 1 && op == 0x2c && !wide || map == 3 && op == 0x17 && mode >= 0xc0 {
+        if out.size != 4 || out.space == unique { return false }
+        push_op(mut code, num.INT_ZEXT, sleigh.Var { size: 8, ..out }, out)
+        return true
+    }
+    if map == 1 && op == 0x2d && wide && o.code == num.FLOAT_ROUND {
+        let from = code.vars[o.first + 1]
+        let t = sleigh.Var { offset: ROUNDED, space: unique, size: from.size }
+        code.ops.truncate(end - 1)
+        push_op(mut code, num.FLOAT_ROUND, t, from)
+        push_op(mut code, num.FLOAT_TRUNC, out, t)
+        return true
+    }
+    // The register that gets the result, whole, and the first source: they are 64 bytes apart.
+    let r = ((mode >> 3) & 7) + (if b & 0x8000 == 0 { 8 } else { 0 })
+    let third = (~(last >> 3)) & 15
+    if o.code != num.INT_ZEXT || out.size != 64 { return false }
+    let low = sleigh.Var { offset: out.offset.wrapping_sub(64 * r).wrapping_add(64 * third), space: out.space, size: 16 }
+    let kept = sleigh.Var { offset: ROUNDED, space: unique, size: 16 }
+    if map == 1 && which >= 2 && (op == 0x58 || op == 0x59 || op == 0x5c) {
+        let size: u32 = if which == 2 { 4 } else { 8 }
+        let from = code.vars[o.first + 1]
+        if from.size != size { return false }
+        code.ops.truncate(end - 1)
+        push_op(mut code, num.COPY, kept, low)
+        push_op(mut code, num.INT_ZEXT, out, from)
+        push_op(mut code, num.COPY, sleigh.Var { offset: out.offset + size.to_u64(), space: out.space, size: 16 - size }, sleigh.Var { offset: ROUNDED + size.to_u64(), space: unique, size: 16 - size })
+        return true
+    }
+    if map == 1 && which >= 2 && op == 0x51 {
+        for i in first.to_u64()..end - 1 {
+            let p = code.ops[i]
+            let q = code.ops[i + 1]
+            if p.code != num.FLOAT_SQRT || q.code != num.COPY { continue }
+            let x = p.first.to_u64() + 1
+            let y = q.first.to_u64() + 1
+            let root = code.vars[x]
+            let rest = code.vars[y]
+            if root.space == unique || rest.space != unique || rest.size != 16 - root.size { return false }
+            code.vars[x] = sleigh.Var { offset: rest.offset - root.size.to_u64(), space: unique, size: root.size }
+            code.vars[y] = sleigh.Var { offset: root.offset + root.size.to_u64(), space: root.space, size: rest.size }
+            return true
+        }
+        return false
+    }
+    if map == 3 && op == 0x22 && !wide {
+        // What goes into the lane, and which one it is.
+        let value = sleigh.Var {}
+        let lane: u64 = 99
+        let kept_ops: u64 = 0
+        for i in first.to_u64()..end {
+            let p = code.ops[i]
+            if value.size == 0 && p.code == num.COPY && p.outs != 0 && code.vars[p.first].size == 4 && code.vars[p.first].space == unique { value = code.vars[p.first]; kept_ops = i + 1 }
+            if lane == 99 && p.code == num.INT_AND && p.ins == 2 && code.vars[p.first + 2].offset == 3 && code.vars[p.first + 1].space != unique { lane = code.vars[p.first + 1].offset & 3 }
+        }
+        if value.size == 0 || lane == 99 { return false }
+        code.ops.truncate(kept_ops)
+        push_op(mut code, num.COPY, kept, low)
+        push_op(mut code, num.INT_ZEXT, out, kept)
+        push_op(mut code, num.COPY, sleigh.Var { offset: out.offset + 4 * lane, space: out.space, size: 4 }, value)
+        return true
+    }
+    false
+}
+priv fn push_op(mut code: sleigh.Pcode, op: u8, out: sleigh.Var, a: sleigh.Var) {
+    let at = code.vars.len().to_u32()
+    code.vars.push(out)
+    code.vars.push(a)
+    code.ops.push(sleigh.Op { first: at, ins: 1, outs: 1, code: op })
+}
+/// For the instruction at an address. Only if all of it is in one zone of the program.
+pub fn Tools.correct(w: Tools, env: ir.Env, a: ir.Addr, mut code: sleigh.Pcode, first: u32) -> bool {
+    let off = a.offset.wrapping_sub(w.zone.first)
+    if env.facts.words { return a.space == w.zone.space && off < w.zone.len && w.zone.len - off >= 4 && w.zones.len() == 0 && right_word(std.bytes.load_u32_le(env.memory.data, w.zone.at + off), env.arch.machine.unique, mut code, first) }
+    if !env.arch.id.starts_with("x86:LE:64") || a.space != w.zone.space || off >= w.zone.len || w.zone.len - off < 8 || w.zones.len() != 0 { return false }
+    right_ops(std.bytes.load_u64_le(env.memory.data, w.zone.at + off), env.arch.machine.unique, mut code, first)
+}
+/// Temporaries that no instruction has.
+priv const ROUNDED: u64 = 0x0fff_f000

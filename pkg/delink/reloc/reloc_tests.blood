@@ -1,0 +1,166 @@
+namespace delink.reloc
+
+// Bytes, addresses and references are those of default.xbe, unless a test says otherwise. Each program is only the part that the rule needs.
+
+/// A program with these bytes at `at`, all of it in one function without instructions.
+priv fn program_at(at: u64, hex: str) -> delink.Input fails { std.Malformed } {
+    let data = std.enc.hex_decode_vec(hex)?
+    let last = at + data.len() - 1
+    delink.Input {
+        memory: listing.Image { sections: [listing.Section { name: ".text", start: at, size: data.len(), data: move data }] },
+        functions: [delink.Function { entry: at, name: "f", body: [program.Span { first: at, last }] }],
+    }
+}
+priv fn refer(mut p: delink.Input, from: u64, to: u64, primary: bool) {
+    p.references.push(analysis.Reference { from, to: .Memory(to), operand: .Some(0), kind: .Data, source: .Default, primary })
+}
+/// One instruction with primary references to `to`.
+priv fn instruction(at: u64, hex: str, to: Vec<u64>) -> delink.Input fails { std.Malformed } {
+    let p = program_at(at, hex)?
+    p.instructions.push(delink.Instruction { at, length: (hex.len() / 2).to_u32() })
+    for t in to { refer(mut p, at, t, true) }
+    move p
+}
+/// Data at the start of a program without instructions.
+priv fn datum(at: u64, hex: str, move ty: delink.Type) -> delink.Input fails { std.Malformed } {
+    let p = program_at(at, hex)?
+    p.data.push(delink.Data { at, size: (hex.len() / 2).to_u32(), ty: move ty })
+    move p
+}
+/// The rows of relocs.tsv for the whole section, with " " for tabs and ", " between rows.
+priv fn rows(p: delink.Input) -> str fails { Clash } {
+    let s = p.memory.sections[0]
+    let all: Vec<str> = []
+    for r in relocations(p, program.Span { first: s.start, last: s.start + s.size - 1 })? {
+        let out = std.bytes.Bytes.new()
+        r.push_row(mut out)
+        all.push(std.text.from_utf8_lossy(out).trim().replace("\t", " "))
+    }
+    std.text.join(all, ", ")
+}
+
+test "a branch is relative, with one byte or four" {
+    for (at, code, to, want) in [
+        (0x1114cu64, "e8afcd2000", 0x21df00u64, "0001114D R 4 FFFFFFFF 0021DF00 -4 T:0021DF00"),
+        (0x11020, "e9ab260000", 0x136d0, "00011021 R 4 FFFFFFFF 000136D0 -4 T:000136D0"),
+        (0x11450, "0f8ee8000000", 0x1153e, "00011452 R 4 FFFFFFFF 0001153E -4 T:0001153E"),
+        (0x110ba, "7723", 0x110df, "000110BB R 1 FF 000110DF -1 T:000110DF"),
+        (0x21ef29, "e327", 0x21ef52, "0021EF2A R 1 FF 0021EF52 -1 T:0021EF52"),
+        // Made up: a jump back, and a call and a jump with a distance of two bytes.
+        (0x11000, "ebfe", 0x11000, "00011001 R 1 FF 00011000 -1 T:00011000"),
+        (0x11000, "66e8fc0f", 0x12000, "00011002 R 2 FFFF 00012000 -2 T:00012000"),
+        (0x11000, "660f84fb0f", 0x12000, "00011003 R 2 FFFF 00012000 -2 T:00012000"),
+    ] { assert rows(instruction(at, code, [to])?)? == want }
+}
+
+test "four bytes that are the target are absolute" {
+    for (at, code, to, want) in [
+        (0x192d3u64, "ff24bd50940100", 0x19450u64, "000192D6 A 4 FFFFFFFF 00019450 0 -"),
+        (0x1fbff, "8b0d280c3100", 0x310c28, "0001FC01 A 4 FFFFFFFF 00310C28 0 -"),
+        (0x1fc05, "68a4292e00", 0x2e29a4, "0001FC06 A 4 FFFFFFFF 002E29A4 0 -"),
+    ] { assert rows(instruction(at, code, [to])?)? == want }
+    // Two operands with an address each.
+    assert rows(instruction(0x24095f, "c705a000310018362e00", [0x2e3618, 0x3100a0])?)? ==
+        "00240961 A 4 FFFFFFFF 003100A0 0 -, 00240965 A 4 FFFFFFFF 002E3618 0 -"
+}
+
+test "what gets no relocation" {
+    // An address without a reference.
+    assert rows(instruction(0x11e85, "b9980b3100", [])?)? == ""
+    // A reference to an address that the bytes do not have.
+    assert rows(instruction(0x11d83, "8901", [0x30ff58])?)? == ""
+    // A far jump.
+    assert rows(instruction(0x1070ad, "eab47010000800", [0x1070b4])?)? == ""
+    // The last byte of the table's address is 0, which looks like a jump to the next instruction. The table has no reference here.
+    assert rows(instruction(0x192d3, "ff24bd50940100", [0x192da])?)? == ""
+}
+
+test "only a primary reference of an instruction counts" {
+    let p = instruction(0x84160, "8b3c85400c3100", [])?
+    refer(mut p, 0x84160, 0x310c40, false)
+    refer(mut p, 0x84160, 0x310c44, true)
+    assert rows(p)? == ""
+    p.references[0].primary = true
+    assert rows(p)? == "00084163 A 4 FFFFFFFF 00310C40 0 -"
+}
+
+test "a relative relocation names all primary targets of its instruction" {
+    // Made up: the second and the third reference.
+    let p = instruction(0x1114c, "e8afcd2000", [0x21df00, 0x310b98])?
+    refer(mut p, 0x1114c, 0x310b9c, false)
+    assert rows(p)? == "0001114D R 4 FFFFFFFF 0021DF00 -4 T:0021DF00,00310B98"
+}
+
+test "only instructions of functions that begin in the section count" {
+    let p = instruction(0x1fc05, "68a4292e00", [0x2e29a4])?
+    p.functions[0].body = [program.Span { first: 0x1fc06, last: 0x1fc09 }]
+    assert rows(p)? == ""
+    p.functions[0].body = [program.Span { first: 0x1fc05, last: 0x1fc05 }]
+    assert rows(p)? == "0001FC06 A 4 FFFFFFFF 002E29A4 0 -"
+    p.functions[0].entry = 0x243d00
+    assert rows(p)? == ""
+    // Made up: a function of the section that goes on in another one.
+    let q = instruction(0x1fc05, "68a4292e00", [0x2e29a4])?
+    q.functions[0].entry = 0x1fc00
+    let section = program.Span { first: 0x1fc00, last: 0x1fc04 }
+    assert relocations(q, section)?.is_empty()
+}
+
+test "the target is the start of the data or the instruction, if that has a symbol" {
+    let p = instruction(0x12005, "668b0c4d9e0b3100", [0x310b9e])?
+    p.data.push(delink.Data { at: 0x310b9c, size: 4, ty: .Plain("undefined4") })
+    assert rows(p)? == ""
+    p.labels.push(delink.Label { at: 0x310b9c, name: "x" })
+    assert rows(p)? == "00012009 A 4 FFFFFFFF 00310B9C 2 -"
+    p.labels.clear()
+    refer(mut p, 0x12010, 0x310b9c, false)
+    assert rows(p)? == "00012009 A 4 FFFFFFFF 00310B9C 2 -"
+    // Made up: the reference says that it means what is two bytes before.
+    let q = instruction(0x12005, "668b0c4d9e0b3100", [0x310b9e])?
+    q.references[0].offset = .Some(2)
+    q.labels.push(delink.Label { at: 0x310b9c, name: "x" })
+    assert rows(q)? == "00012009 A 4 FFFFFFFF 00310B9E 0 -"
+    q.memory.sections.push(listing.Section { start: 0x310b98, size: 16, data: [] })
+    assert rows(q)? == "00012009 A 4 FFFFFFFF 00310B9C 2 -"
+}
+
+test "a pointer is absolute, also with a reference that is not primary" {
+    let p = datum(0x110e8, "d8100100", .Pointer)?
+    assert rows(p)? == ""
+    refer(mut p, 0x110e8, 0x110d8, false)
+    assert rows(p)? == "000110E8 A 4 FFFFFFFF 000110D8 0 -"
+    p.data[0].ty = .Plain("undefined4")
+    assert rows(p)? == ""
+    // 0x4c200 lies in the instruction at 0x4c1ff, where nothing has a name.
+    let q = datum(0x6f5e0, "00c20400", .Pointer)?
+    refer(mut q, 0x6f5e0, 0x4c200, true)
+    q.instructions.push(delink.Instruction { at: 0x4c1ff, length: 4 })
+    assert rows(q)? == ""
+}
+
+test "pointers in arrays and structures" {
+    // The bytes of the table at 0x110e8. In default.xbe its pointers are data of their own.
+    let p = datum(0x110e8, "d8100100d1100100", .Array { count: 2, of: Box.new(delink.Type.Pointer) })?
+    refer(mut p, 0x110e8, 0x110d8, true)
+    refer(mut p, 0x110ec, 0x110d1, true)
+    let want = "000110E8 A 4 FFFFFFFF 000110D8 0 -, 000110EC A 4 FFFFFFFF 000110D1 0 -"
+    assert rows(p)? == want
+    p.data[0].ty = .Struct { name: "s", fields: [
+        delink.Field { name: "a", offset: 0, size: 4, ty: .Pointer },
+        delink.Field { name: "b", offset: 4, size: 4, ty: .Array { count: 1, of: Box.new(delink.Type.Pointer) } },
+    ] }
+    assert rows(p)? == want
+    p.data[0].ty = .Array { count: 8, of: Box.new(delink.Type.Plain("byte")) }
+    assert rows(p)? == ""
+}
+
+test "two different relocations at one address are refused" {
+    // Made up: a pointer in the middle of an instruction.
+    let p = instruction(0x1fc05, "68a4292e00", [0x2e29a4])?
+    refer(mut p, 0x1fc06, 0x2e29a4, true)
+    p.data.push(delink.Data { at: 0x1fc06, size: 4, ty: .Pointer })
+    assert rows(p)? == "0001FC06 A 4 FFFFFFFF 002E29A4 0 -"
+    p.data[0].size = 3
+    p.references[1].to = .Memory(0x2e29a4 & 0xffffff)
+    assert (try rows(p)) is .Err(_)
+}

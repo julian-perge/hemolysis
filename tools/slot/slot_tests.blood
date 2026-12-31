@@ -1,0 +1,283 @@
+namespace slot
+
+/// A slot that is built from the sources, with places of its own, and a file `log` for its commands.
+priv struct Bench { folder: str, program: str, bash: str }
+
+/// All tests share one build, because blood builds one program at a time and a test has 30 s. The content of the sources is in its name.
+priv fn built(set: settings.Settings) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem, std.sys.IoError } {
+    let blood = kit.compiler.path(kit.path.home(), std.os.target() is .Windows) ?? "blood"
+    let hash = std.hash.Xxh64.new(0)
+    let sources: Vec<str> = ["${set.root}/workspace.blood"]
+    for folder in ["tools/slot", "pkg/settings", "pkg/memory"] { sources.append_move(kit.files.below("${set.root}/$folder", ".blood")?) }
+    for source in sources { hash.update(kit.files.read(source)?.view_of()) }
+    let folder = "${set.root}/target/slot-tests"
+    let program = "$folder/${hash.finish()}.exe"
+    std.sys.Fs.make_dir_all(folder)?
+    let lock = std.sys.Fs.lock_path("$folder/lock")?
+    defer std.sys.Fs.Lock.release(move lock)
+    if kit.path.is_there(program) { return program }
+    for name in kit.files.names(folder)? { if name.ends_with(".exe") { std.sys.Fs.remove("$folder/$name") ?? () } }
+    let new = "$folder/new.exe"
+    let build = kit.run.command([blood, "build", "slot.main", "-o", new.clone()], set.root)
+    build.env = .Some(kit.compiler.environment([]))
+    let output = std.sys.Process.run_status(build)?
+    if !(output.status is .Code(0)) { fail kit.problem("slot does not build: ${output.stderr}") }
+    std.sys.Fs.rename(new, program)?
+    program
+}
+
+priv fn bench(folder: str) -> Bench needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem, std.sys.IoError } {
+    let set = settings.here()
+    // As in a checkout, where slot finds settings.json from its own place.
+    let program = std.path.join(folder, if std.os.target() is .Windows { "tools/bin/slot.exe" } else { "tools/bin/slot" })
+    std.sys.Fs.make_dir_all(kit.path.parent(program))?
+    kit.files.write_program(program, kit.files.read(built(set)?)?.view_of())?
+    std.sys.write_text(std.path.join(folder, "log"), "")?
+    Bench { folder: folder.clone(), program, bash: set.bash.value.clone() }
+}
+
+/// `slot heavy` with these words, on a computer with so many places, or with as many as its settings.json says when `places` is 0. A slot that waits without end fails its test after a minute.
+priv fn Bench.heavy(b: Bench, places: u64, words: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let slots = if places == 0 { "" } else { "$places" }
+    let all: Vec<str> = [b.program.clone(), "heavy"]
+    all.append_cloned(words)
+    let command = kit.run.command(all, "")
+    // The tests themselves can run inside a slot.
+    command.env = .Some(kit.run.environment([(HELD, ""), ("HEMO_SLOT_DIR", b.folder.clone()), ("HEMO_SLOT_BEAT", "0.5"), ("HEMO_SLOTS", slots), ("SLOT", b.program.clone())]))
+    command.timeout_ns = 60_000_000_000
+    command
+}
+
+priv fn Bench.shell(b: Bench, places: u64, script: str) -> std.sys.Command needs { std.sys.Env } {
+    b.heavy(places, [b.bash.clone(), "-c", script.clone()])
+}
+
+priv fn Bench.log(b: Bench) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(b.folder, "log"))?
+}
+
+priv fn Bench.log_with(b: Bench, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..200 {
+        let log = b.log()?
+        if log.contains(text) { return log }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.test.fail_msg("no \"$text\" in the log after 10 s: ${b.log()?}")
+    ""
+}
+
+/// Whether the commands write into the log in this time.
+priv fn Bench.writes_within(b: Bench, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let before = b.log()?
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    b.log()? != before
+}
+
+priv const QUIET: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+
+/// On Windows it is TerminateProcess, which slot cannot see. Elsewhere it is SIGTERM.
+priv fn end(child: std.sys.IoChild) needs { std.sys.Process } fails { std.os.Errno } {
+    std.sys.Process.kill(child.pid().to_u64(), if std.os.target() is .Windows { 9 } else { 15 })?
+}
+
+/// The most places in use at the same time, from lines such as `+2` and `-2`.
+priv fn most_used(log: str) -> i64 fails { std.Malformed, std.Overflow } {
+    let now: i64 = 0
+    let most: i64 = 0
+    for line in log.lines() {
+        now += std.num.parse_i64(line)?
+        most = std.num.max(most, now)
+    }
+    most
+}
+
+priv fn job(places: u64) -> str { "echo +$places >> \"$$HEMO_SLOT_DIR/log\"; sleep 0.5; echo -$places >> \"$$HEMO_SLOT_DIR/log\"" }
+
+priv fn working_lines(output: std.sys.Output) -> u64 { output.stderr.split("running for").len() - 1 }
+
+test "a waiting job says that it waits and for what" {
+    provide { std.sys.Host, kit.run.Together.Live } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let first = std.sys.spawn_io(b.shell(1, r#"echo in >> "$HEMO_SLOT_DIR/log"; sleep 3"#), QUIET)?
+        defer first.abort()
+        let _ = b.log_with("in")?
+        let second = std.sys.Process.run_status(b.shell(1, "true"))?
+        assert second.status is .Code(0)
+        assert second.stderr.contains("waiting for")
+        assert second.stderr.contains("the lock is held by process ${first.pid()}, ${b.bash} -c echo in")
+    }
+}
+
+test "a working command reports again and again" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        // The shell that works is a child of the command.
+        let output = std.sys.Process.run_status(b.shell(1, "(e=$$((SECONDS + 4)); while [ $$SECONDS -lt $$e ]; do :; done) & wait"))?
+        assert working_lines(output) > 1
+    }
+}
+
+test "a hanging command goes silent after at most the lines for its own start" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let output = std.sys.Process.run_status(b.shell(1, "sleep 5"))?
+        assert output.status is .Code(0)
+        assert working_lines(output) <= 2
+    }
+}
+
+test "the exit code of the command comes back" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        assert std.sys.Process.run_status(b.shell(1, "exit 7"))?.status is .Code(7)
+        assert std.sys.Process.run_status(b.shell(1, "sleep 30 > /dev/null 2>&1 & exit 5"))?.status is .Code(5)
+        assert std.sys.Process.run_status(b.heavy(1, ["no-such-program"]))?.status is .Code(127)
+    }
+}
+
+test "never more jobs than places" {
+    provide { std.sys.Host, kit.run.Together.Live } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let outputs = kit.run.outputs([b.shell(4, job(1)) for _ in 0..6])?
+        assert outputs.all({ output => output.status is .Code(0) })
+        assert b.log()?.lines().len() == 12
+        assert most_used(b.log()?)? == 4
+    }
+}
+
+test "settings.json of the checkout of slot says how many places there are" {
+    provide { std.sys.Host, kit.run.Together.Live } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let file = std.path.join(b.folder, settings.FILE)
+        std.sys.Fs.make_dir_all(std.path.join(b.folder, "pkg/settings"))?
+        std.sys.write_text(std.path.join(b.folder, "pkg/settings/package.blood"), "")?
+        // 3 is the default only with 48 GB of memory, so on most computers it can only come from the file.
+        std.sys.write_text(file, r#"{"slots": 3}"#)?
+        let outputs = kit.run.outputs([b.shell(0, job(1)) for _ in 0..6])?
+        assert outputs.all({ output => output.status is .Code(0) })
+        assert most_used(b.log()?)? == 3
+        for wrong in [r#"{"slots": 0}"#, "{"] {
+            std.sys.write_text(file, wrong)?
+            assert std.sys.Process.run_status(b.shell(0, "true"))?.status is .Code(1)
+        }
+    }
+}
+
+test "a job with --places 2 takes the place of two" {
+    provide { std.sys.Host, kit.run.Together.Live } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let two = b.heavy(3, ["--places", "2", b.bash.clone(), "-c", job(2)])
+        let _ = kit.run.outputs([two.clone(), b.shell(3, job(1)), b.shell(3, job(1)), two.clone(), b.shell(3, job(1))])?
+        assert b.log()?.lines().len() == 10
+        assert most_used(b.log()?)? == 3
+    }
+}
+
+/// All places are taken and come free one after the other, while more jobs wait that each want all of them. They look for places at different moments, or the same one would get each place.
+priv fn contend(b: Bench, places: u64, waiting: u64) -> bool needs { std.sys.Env, std.sys.Fs, kit.run.Together } fails { kit.Problem, std.sys.IoError } {
+    std.sys.write_text(std.path.join(b.folder, "log"), "")?
+    let all: Vec<std.sys.Command> = [b.shell(places, "echo in >> \"$$HEMO_SLOT_DIR/log\"; sleep 1.${i * 3}5") for i in 0..places]
+    for i in 0..waiting {
+        let late = b.shell(places, "")
+        late.program = b.bash.clone()
+        late.args = ["-c", "until [ $$(wc -l < \"$$HEMO_SLOT_DIR/log\") -ge $places ]; do sleep 0.05; done; sleep 0.${10 + i * 2}; exec \"$$SLOT\" heavy --places $places true"]
+        all.push(move late)
+    }
+    kit.run.outputs(all)?.all { output => output.status is .Code(0) && !output.timed_out }
+}
+
+test "jobs with more than one place do not wait for each other" {
+    provide { std.sys.Host, kit.run.Together.Live } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        // By chance one job can get all places, also without the gate.
+        for _ in 0..4 { assert contend(b, 3, 5)? }
+    }
+}
+
+test "a slot inside a slot runs at once" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let output = std.sys.Process.run_status(b.shell(1, r#""$SLOT" heavy --places 1 "$BASH" -c 'exit 6'"#))?
+        assert output.status is .Code(6)
+        assert !output.stderr.contains("waiting for")
+    }
+}
+
+test "a stopped slot leaves no process of the command" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let child = std.sys.spawn_io(b.shell(1, r#"(for i in $(seq 100); do echo tick >> "$HEMO_SLOT_DIR/log"; sleep 0.1; done) & wait"#), QUIET)?
+        defer child.abort()
+        let _ = b.log_with("tick\ntick\n")?
+        end(child)?
+        assert child.wait_within(5_000_000_000)?.is_some()
+        // Windows ends the processes of a job a moment after slot.
+        let _ = b.writes_within(500)?
+        assert !b.writes_within(1500)?
+    }
+}
+
+test "the place of a dead holder comes free" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let first = std.sys.spawn_io(b.shell(1, r#"echo first >> "$HEMO_SLOT_DIR/log"; sleep 50"#), QUIET)?
+        defer first.abort()
+        let _ = b.log_with("first\n")?
+        let second = std.sys.spawn_io(b.shell(1, r#"echo second >> "$HEMO_SLOT_DIR/log""#), QUIET)?
+        defer second.abort()
+        assert !b.writes_within(1000)?
+        end(first)?
+        assert b.log_with("second\n")? == "first\nsecond\n"
+    }
+}
+
+@target(os: "windows")
+test "a script runs in bash" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let script = folder.join("script")?
+        std.sys.write_text(script, "#!/usr/bin/env bash\nexit $$1\n")?
+        assert std.sys.Process.run_status(b.heavy(1, [script, "9"]))?.status is .Code(9)
+    }
+}
+
+@target(os: "macos")
+test "a stopped slot keeps the place until the command has ended" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("slot")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let first = std.sys.spawn_io(b.shell(1, r#"trap 'sleep 0.7; echo out >> "$HEMO_SLOT_DIR/log"; exit 3' TERM; echo in >> "$HEMO_SLOT_DIR/log"; while :; do sleep 0.1; done"#), QUIET)?
+        defer first.abort()
+        let _ = b.log_with("in\n")?
+        end(first)?
+        let second = std.sys.Process.run_status(b.shell(1, r#"echo next >> "$HEMO_SLOT_DIR/log""#))?
+        assert second.status is .Code(0)
+        assert first.wait_within(1_000_000_000)? == .Some(.Code(3))
+        assert b.log()? == "in\nout\nnext\n"
+    }
+}

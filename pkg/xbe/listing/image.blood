@@ -1,0 +1,8 @@
+namespace xbe.listing
+
+/// The memory of an XBE, for the decoder.
+pub fn image(x: xbe.Image) -> listing.Image {
+    listing.Image {
+        sections: [listing.Section { name: b.name.clone(), start: b.start.to_u64(), size: b.size.to_u64(), data: x.stored(b).to_vec(), write: b.write, execute: b.execute } for b in x.blocks]
+    }
+}

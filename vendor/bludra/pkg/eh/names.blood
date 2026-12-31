@@ -1,0 +1,90 @@
+namespace eh
+
+// How C++ writes the types that the tables name.
+
+/// The function that a `throw` calls.
+pub const THROWER: str = "_CxxThrowException"
+
+/// The demangler, made when it is needed for the first time.
+@derive(Default)
+pub struct Namer { pub made: Vec<dmang.Symbol> = [], pub itanium: Vec<itanium.Demangler> = [], pub out: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// The type that a descriptor names, as in C++, without `class` and `struct`. "" if there is no name.
+pub fn Namer.type(mut n: Namer, env: ir.Env, at: u64) -> str {
+    if env.facts.pads.len() > 0 { return n.itanium_type(env, at) }
+    let raw: Vec<u8> = []
+    // Behind two pointers. No name is longer than this.
+    for i in 0..4096u64 {
+        let b = env.memory.bytes(ir.Addr { space: env.arch.machine.code, offset: at + 16 + i }, 1)
+        if b.len() == 0 { return "" }
+        if b[0] == 0 { break }
+        if b[0] < 0x20 || b[0] > 0x7e { return "" }
+        raw.push(b[0])
+    }
+    if raw.len() < 2 || raw[0] != '.' { return "" }
+    if n.made.is_empty() { n.made.push(dmang.Symbol.new(dmang.Options {})) }
+    n.out.clear()
+    let ok = try { n.made[0].parse_type(raw)?; n.made[0].print(dmang.Style { anonymous_ids: true, tags: false }, mut n.out)?; true } catch { _ => false }
+    let t = if ok { n.out.to_str() ?? "" } else { "" }
+    let s = t.trim().replace(" __ptr64", "")
+    for tag in ["class ", "struct ", "enum ", "union "] { s = s.replace(tag, "") }
+    in_c(s)
+}
+/// The type as it stands in the C: its name as everywhere (`words.shown_type`), with `>>` as the names of classes have it, and the pointers and `const` around it.
+pub fn in_c(s: str) -> str {
+    let d: [u8] = s
+    if !(s.contains("<") || s.contains("`")) { return s.clone() }
+    // What stands behind the name begins outside of brackets and quotes.
+    let end = d.len()
+    while end > 0 && (d[end - 1] == '*' || d[end - 1] == '&' || d[end - 1] == ' ') { end -= 1 }
+    if end >= 6 && d[..end].ends_with(b" const") { end -= 6 }
+    let from: u64 = if s.starts_with("const ") { 6 } else { 0 }
+    let name = words.shown_type(s[from..end].clone().replace("> >", ">>").replace("> >", ">>").replace(" ", "_"))
+    let (a, b): (str, str) = (s[..from].clone(), s[end..].clone())
+    "$a$name$b"
+}
+/// The name that a `std::type_info` of GCC and clang holds: a pointer behind that to its table.
+priv fn Namer.itanium_type(mut n: Namer, env: ir.Env, at: u64) -> str {
+    let s = name_in(env, at)
+    if s.is_empty() { return "" }
+    if n.itanium.is_empty() { n.itanium.push(itanium.Demangler.new()) }
+    match n.itanium[0].of_type(s) { .Some(v) => std.text.from_utf8_lossy(v), .None => "" }
+}
+/// How many bytes a number or a pointer has whose `std::type_info` stands at `at`, or 0 for an object.
+pub fn plain_size(env: ir.Env, at: u64) -> u32 {
+    let s = name_in(env, at)
+    if s.is_empty() { return 0 }
+    if s[0] == 'P' { return 8 }
+    if s.len() > 1 { return 0 }
+    match s[0] { 'b' | 'c' | 'a' | 'h' => 1, 's' | 't' => 2, 'i' | 'j' | 'f' | 'w' => 4, 'l' | 'm' | 'x' | 'y' | 'd' => 8, _ => 0 }
+}
+/// The letters of that name, as they are in the program. On Apple's ARM64 the highest bit of the pointer says that only the name counts.
+pub fn name_in(env: ir.Env, at: u64) -> [u8] {
+    let none: [u8] = []
+    let .Some(to) = env.read_number(ir.Addr { space: env.arch.machine.code, offset: at + 8 }, 8) else { return none }
+    let z = stretch(env, to & (~0u64 >> 1))
+    if z.len == 0 { return none }
+    let b = env.memory.data[z.at + ((to & (~0u64 >> 1)) - z.first)..z.at + z.len]
+    let k: u64 = 0
+    while k < b.len() && k < 4096 && b[k] > 0x20 && b[k] < 0x7f { k += 1 }
+    if k == b.len() || k == 4096 || b[k] != 0 { return none }
+    b[..k]
+}
+/// What a `throw` is told about its object, by the address of that table: the type; how many bytes a number or pointer has, or 0 for an object; whether it has a
+/// fraction. Nothing if the table makes no sense or the type has no name.
+pub struct Throw { pub type: str = "", pub size: u32 = 0, pub real: bool = false }
+pub fn Namer.throw_of(mut n: Namer, env: ir.Env, info: u64) -> Option<Throw> {
+    let (type, size, how) = thrown(env, info)?
+    let name = n.type(env, type)
+    if name.len() == 0 { return .None }
+    if how != 0 && name.ends_with("*") { name = "${name[0..name.len() - 1].trim()}${if how & CONST != 0 { " const" } else { "" }}${if how & VOLATILE != 0 { " volatile" } else { "" }} *" }
+    let c = env.memory.bytes(ir.Addr { space: env.arch.machine.code, offset: type + 16 }, 3)
+    // Numbers and pointers have a letter; classes, structures and the like have others.
+    let plain = c.len() == 3 && !(c[1] == '?' || c[1] == 'V' || c[1] == 'U' || c[1] == 'T' || c[1] == 'W') && (size == 1 || size == 2 || size == 4 || size == 8)
+    .Some(Throw { type: move name, size: if plain { size } else { 0 }, real: c.len() == 3 && (c[1] == 'M' || c[1] == 'N') })
+}
+
+test "the type of a catch is one word" {
+    assert in_c("int") == "int" && in_c("std::exception &") == "std::exception &" && in_c("char const *") == "char const *"
+    assert in_c("`anonymous namespace'::X const &") == "anonymous_namespace::X const &" && in_c("A<B<C<int> > > *") == "A<B<C<int>>> *" && in_c("A<unsigned int>") == "A<unsigned_int>"
+}

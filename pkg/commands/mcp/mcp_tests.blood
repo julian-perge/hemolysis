@@ -1,0 +1,113 @@
+namespace commands.mcp
+
+priv fn nothing(_: commands.Game, _: commands.Args) -> commands.Answer { commands.Answer.refused("") }
+
+/// A command with a field of every kind.
+priv fn look() -> commands.Command {
+    commands.Command {
+        name: "look", help: "help", when: "when", answer: nothing
+        params: [
+            commands.Param { name: "what", kind: .Word([commands.Choice { word: "ins" }, commands.Choice { word: "bytes" }]), help: "w", positional: true, required: true }
+            commands.at()
+            commands.Param { name: "text", kind: .Text, help: "a \"text\"" }
+            commands.Param { name: "len", kind: .Number, help: "l" }
+            commands.Param { name: "as", kind: .Words(["hex", "float"]), help: "a" }
+            commands.Param { name: "deep", kind: .Flag, help: "d" }
+        ]
+    }
+}
+
+test "the schema has every field with its kind, and nothing else is allowed" {
+    let s = std.json.Value.parse(schema(look()))?
+    let .Some(p) = s.get_view("properties") else { fail commands.Refused { why: "no properties" } }
+    let .Object { keys, .. } = p.to_owned() else { fail commands.Refused { why: "no object" } }
+    assert keys.view_of().to_vec() == ["what", "at", "text", "len", "as", "deep"]
+    assert s.encode().ends_with("\"required\":[\"what\",\"at\"],\"additionalProperties\":false}")
+    for part in ["\"what\":{\"type\":\"string\",\"enum\":[\"ins\",\"bytes\"]", "\"at\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}", "\"len\":{\"type\":\"integer\"", "\"enum\":[\"hex\",\"float\"]", "\"deep\":{\"type\":\"boolean\"", "a \\\"text\\\""] { assert s.encode().contains(part) }
+}
+
+test "the fields of a call are the words of the command line" {
+    assert words(look(), r#"{"deep":true,"at":["0x10","A"],"len":16,"as":["hex","float"],"what":"ins","text":"a b"}"#)? == ["look", "--text=a b", "--len=16", "--as=hex,float", "--deep", "ins", "0x10", "A"]
+    // One text is a list too, null and false are nothing, and what begins with "-" is no option.
+    assert words(look(), r#"{"what":"ins","at":"--json","text":null,"deep":false}"#)? == ["look", "--", "ins", "--json"]
+    assert words(look(), r#"{"what":"ins","at":"A","text":"--json"}"#)? == ["look", "--text=--json", "ins", "A"]
+}
+
+priv fn why(fields: str) -> str { match try words(look(), fields) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "a wrong or missing field is refused with its name" {
+    assert why(r#"{"what":"ins","at":"A","lenn":1}"#).contains("'lenn'") && why(r#"{"what":"ins","at":"A","lenn":1}"#).contains("what, at, text, len, as, deep")
+    assert why(r#"{"what":"ins"}"#).contains("'at'") && why(r#"{"what":"ins","at":null}"#).contains("missing")
+    for (value, name) in [("\"at\":[]", "'at'"), ("\"at\":[1]", "'at'"), ("\"at\":16", "'at'"), ("\"at\":\"A\",\"len\":-1", "'len'"), ("\"at\":\"A\",\"len\":1.5", "'len'"), ("\"at\":\"A\",\"deep\":\"yes\"", "'deep'"), ("\"at\":\"A\",\"text\":[\"a\"]", "'text'"), ("\"at\":\"A\",\"as\":{}", "'as'")] {
+        assert why("{\"what\":\"ins\",$value}").contains("the field $name must be ")
+    }
+    assert (try check_length(["x".repeat(20_000)])) is .Ok(_) && (try check_length(["x".repeat(20_000), "x".repeat(20_000)])) is .Err(_)
+}
+
+priv fn ended(out: str, errors: str, status: std.sys.Exit) -> (Vec<str>, bool) {
+    let r = reply(["dec", "0x10", "+ 0x1"], .Output(std.sys.Output { status, stdout: out.clone(), stderr: errors.clone(), timed_out: false, elapsed_ms: 0 }))
+    ([if c is .Text(t) { t.clone() } else { "" } for c in r.content], r.is_error())
+}
+
+test "an answer is the text of the command, and its errors stand behind it" {
+    assert ended("a\n", "", .Code(0)) == (["a\n"], false) && ended("a\n", "hemo: b\n", .Code(1)) == (["a\n", "hemo: b"], false)
+    // Without an answer it is an error, and also when hemo failed or refused.
+    assert ended("", "hemo: b\n", .Code(1)) == (["hemo: b"], true) && ended("a\n", "hemo: b\n", .Code(3)).1 && ended("a\n", "hemo: b\n", .Code(2)).1
+    for end in [std.sys.Exit.Code(101), .Signal(11), .Unknown] {
+        let (texts, is_error) = ended("", "blood trap: x\n", end)
+        assert is_error && texts.len() == 2 && texts[0] == "blood trap: x" && texts[1].contains("crashed")
+    }
+}
+
+test "a long answer ends with a whole line and says how to get the rest" {
+    let line = "${"x".repeat(99)}\n"
+    assert ended(line.repeat(400), "", .Code(0)).0.len() == 1
+    let (texts, is_error) = ended("${line.repeat(400)}y\n", "", .Code(0))
+    assert !is_error && texts.len() == 2 && texts[0] == line.repeat(400)
+    assert texts[1].contains("401 lines and 40002 bytes") && texts[1].contains("first 400 lines") && texts[1].contains("hemo dec 0x10 '+ 0x1' > FILE")
+    // One line that is too long is cut between two letters.
+    let (one, _) = ended("x${"\u{e4}".repeat(30_000)}", "", .Code(0))
+    assert one[0].len() == LIMIT - 1 && one.len() == 2
+}
+
+// ---- The server, with a shell script in the place of hemo
+
+priv const SCRIPT: str = "case \"$$*\" in *bad*) echo 'blood trap: bounds_check' >&2; exit 101 ;; *slow*) sleep 20 ;; *) echo \"$$*\" ;; esac"
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+priv fn call(id: u64, at: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{\"what\":\"ins\",\"at\":\"$at\"}}}\n" }
+
+/// What the server writes for some input, one message in each line.
+priv fn served_lines(input: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.feed_text(input)
+    assert serve(settings.here().bash.value, ["-c", SCRIPT.clone(), "hemo"], [look()]) == commands.FOUND
+    std.sys.Stdio.Capture.stdout_text()?.lines()
+}
+priv fn answer_of(lines: Vec<str>, id: u64) -> str {
+    for l in lines { if l.contains("\"id\":$id}") || l.contains("\"id\":$id,") { return l.clone() } }
+    ""
+}
+
+test "a crash costs one answer, and calls that were sent before the end of stdin are answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Capture } {
+        let lines = served_lines("$HELLO${call(2, "one")}${call(3, "bad")}${call(4, "two")}")?
+        assert lines.len() == 4 && answer_of(lines, 1).contains("\"protocolVersion\":\"2025-06-18\"")
+        assert answer_of(lines, 2).contains("\"text\":\"look ins one\\n\"") && answer_of(lines, 4).contains("\"text\":\"look ins two\\n\"")
+        assert answer_of(lines, 3).contains("blood trap: bounds_check") && answer_of(lines, 3).contains("\"isError\":true")
+    } }
+}
+
+test "a call that is too slow for a client that left is stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Capture } {
+        let from = std.perf.now_ns()
+        let lines = served_lines("$HELLO${call(2, "slow")}${call(3, "one")}")?
+        assert answer_of(lines, 2).contains("the client is gone") && answer_of(lines, 3).contains("look ins one") && std.perf.now_ns() - from < 15_000_000_000
+    } }
+}
+
+test "a call that the client takes back gets no answer and stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Stdio.Capture } {
+        let from = std.perf.now_ns()
+        let lines = served_lines("$HELLO${call(2, "slow")}{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2}}\n${call(3, "one")}")?
+        assert answer_of(lines, 2).is_empty() && answer_of(lines, 3).contains("look ins one") && std.perf.now_ns() - from < 15_000_000_000
+    } }
+}

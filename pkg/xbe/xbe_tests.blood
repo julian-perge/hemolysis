@@ -1,0 +1,250 @@
+namespace xbe
+
+// A made-up program of 0x700 bytes: headers, .text, .data with a part that the file does not have, and .XTLID.
+//   0x10000 headers  0x178 certificate  0x380 four section headers  0x480 names  0x4C0 two libraries
+//   0x11000 .text    0x500 in the file, 0x80 bytes, not writable
+//   0x12000 .data    0x580 in the file, 0x80 of 0x1000 bytes: thunk table at 0x12000, TLS directory at 0x12040
+//   0x13000 .XTLID   0x600 in the file, 0x20 bytes
+//   0x13020 more     nothing in the file, 0x10 bytes. It begins where .XTLID ends
+
+priv const TEXT: u32 = 0x380
+priv const DATA: u32 = 0x3B8
+priv const NAMES: u32 = 0x3F0
+priv const MORE: u32 = 0x428
+
+priv fn set(mut d: Vec<u8>, at: u32, v: u32) { for i in 0u32..4 { d[(at + i).to_u64()] = (v >> (i * 8)).to_u8() } }
+priv fn set_text(mut d: Vec<u8>, at: u32, s: str) { for i in 0..s.len() { d[at.to_u64() + i] = s.byte(i) } }
+priv fn set_section(mut d: Vec<u8>, at: u32, values: [u32; 6]) { for i in 0u32..6 { set(mut d, at + i * 4, values[i]) } }
+
+priv fn sample() -> Vec<u8> {
+    let d = Vec.filled<u8>(0x700, 0)
+    set_text(mut d, 0, "XBEH")
+    set(mut d, 0x104, 0x10000)
+    set(mut d, 0x108, 0x500)
+    set(mut d, 0x10C, 0x4000)
+    set(mut d, 0x110, 0x178)
+    set(mut d, 0x118, 0x10178)
+    set(mut d, 0x11C, 4)
+    set(mut d, 0x120, 0x10380)
+    set(mut d, 0x128, 0x11010 ^ 0xA8FC_57AB)
+    set(mut d, 0x12C, 0x12040)
+    set(mut d, 0x158, 0x12000 ^ 0x5B6D_40B6)
+    set(mut d, 0x160, 2)
+    set(mut d, 0x164, 0x104C0)
+    set(mut d, 0x168, 0x104D0)
+    set(mut d, 0x178, 0x1D0)
+    set(mut d, 0x180, 0x4541_0042)
+    set_text(mut d, 0x184, "T\0o\0y\0")
+    set_section(mut d, TEXT, [0x16, 0x11000, 0x80, 0x500, 0x80, 0x10480])
+    set_section(mut d, DATA, [0x7, 0x12000, 0x1000, 0x580, 0x80, 0x10486])
+    set_section(mut d, NAMES, [0x2, 0x13000, 0x20, 0x600, 0x20, 0x1048C])
+    set_section(mut d, MORE, [0x3, 0x13020, 0x10, 0, 0, 0x10493])
+    set_text(mut d, 0x480, ".text\0.data\0.XTLID\0more\0")
+    set_text(mut d, 0x4C0, "XAPILIB\0")
+    set(mut d, 0x4C8, 1)
+    set(mut d, 0x4CC, 0x4001_16E2)
+    set_text(mut d, 0x4D0, "XBOXKRNL")
+    d[0x500] = 0xC3
+    set(mut d, 0x580, 0x8000_00BD)
+    set(mut d, 0x584, 0x8000_0000 | 367)
+    set(mut d, 0x5C0, 0x11000)
+    set(mut d, 0x5C8, 0x12100)
+    set(mut d, 0x608, 0x20089)
+    set(mut d, 0x60C, 0x11004)
+    set(mut d, 0x610, 0xFFFF_FFFF)
+    set(mut d, 0x614, 0x11008)
+    d
+}
+
+priv fn with(changes: Vec<(u32, u32)>) -> Vec<u8> {
+    let d = sample()
+    for (at, v) in changes { set(mut d, at, v) }
+    d
+}
+
+test "a small program has its entry, imports, names and libraries" {
+    let x = Image.parse(sample())?
+    assert x.key == Key.Retail
+    assert x.entry == 0x11010
+    assert x.thunks == 0x12000
+    assert x.imports.len() == 2
+    assert x.imports[0].address == 0x12000 && x.imports[0].ordinal == 189 && x.imports[0].name == "NtCreateEvent"
+    assert x.imports[1].ordinal == 367 && x.imports[1].name == ""
+    assert x.library_names.len() == 2
+    assert x.library_names[0].address == 0x13008 && x.library_names[0].target == 0x11004
+    assert (x.library_names[0].name ?? ("", "")).1 == "SetEvent"
+    assert x.library_names[1].name is .None
+    assert x.libraries.len() == 2 && x.features.is_empty()
+    assert (x.text(x.libraries[0], "LibraryName") ?? "") == "XAPILIB"
+    assert (x.text(x.libraries[1], "LibraryName") ?? "") == "XBOXKRNL"
+    assert (x.value(x.libraries[0], "BuildVersion") ?? 0) == 0x16E2
+    assert (x.text(x.certificate, "TitleName") ?? "") == "Toy"
+    assert (x.value(x.certificate, "TitleID") ?? 0) == 0x4541_0042
+    let .Some(tls) = x.tls else { fail wrong("tls", "missing") }
+    assert (x.value(tls, "AddressOfIndex") ?? 0) == 0x12100
+}
+
+test "memory has the flags of the sections, and zeros where the file has nothing" {
+    let x = Image.parse(sample())?
+    let map = ["${b.name} ${b.start} ${b.size} ${b.write} ${b.execute}" for b in x.blocks]
+    assert std.text.join(map, ", ") == "headers 65536 1280 false false, .text 69632 128 false true, .data 73728 4096 true true, .XTLID 77824 32 false false, more 77856 16 true false"
+    assert x.stored(x.blocks[2]).len() == 0x80
+    assert (x.dword(0x11000) ?? 1) == 0xC3
+    assert (x.dword(0x12080) ?? 1) == 0
+    assert (x.dword(0x12FFC) ?? 1) == 0
+    assert x.dword(0x12FFD) is .Some(0)
+    assert x.dword(0x1107D) is .None
+    assert x.read(0x13010, 0x20) is .Some(_)
+    assert (x.read(0x13010, 0x20) ?? []).len() == 0x20
+    assert x.read(0x13010, 0x21) is .None
+    assert x.read(0xFFFF_FFFF, 2) is .None
+    assert x.has(0x11000, std.u64.MAX) == false
+}
+
+test "the size of a structure in the file decides which fields it has" {
+    let old = Image.parse(sample())?
+    assert old.layout(.File).size == 0x178 && old.layout(.Certificate).size == 0x1D0
+    assert old.value(old.header, "DebugInfo") is .None
+    let new = Image.parse(with([(0x110, 0x184), (0x118, 0x10190), (0x190, 0x1EC)]))?
+    assert new.layout(.File).size == 0x184 && new.layout(.Certificate).size == 0x1EC
+}
+
+test "each key gives the same entry point and thunk table" {
+    let debug = Image.parse(with([(0x128, 0x11010 ^ 0x9485_9D4B), (0x158, 0x12000 ^ 0xEFB1_F152)]))?
+    assert debug.key == Key.Debug && debug.entry == 0x11010 && debug.imports.len() == 2
+    let chihiro = Image.parse(with([(0x128, 0x11010 ^ 0x40B5_C16E), (0x158, 0x12000 ^ 0x2290_059D)]))?
+    assert chihiro.key == Key.Chihiro && chihiro.entry == 0x11010 && chihiro.imports.len() == 2
+}
+
+test "a program without imports, TLS and libraries is whole" {
+    let x = Image.parse(with([(0x158, 0x5B6D_40B6), (0x12C, 0), (0x164, 0), (0x168, 0)]))?
+    assert x.imports.is_empty() && x.tls is .None && x.libraries.is_empty()
+    assert x.structures.len() == 6
+}
+
+test "where structures overlap, the first one of the loader stays" {
+    let x = Image.parse(with([(0x168, 0x104C8)]))?
+    let libraries = [p.address for p in x.structures if p.kind == Kind.Library]
+    assert libraries == [0x104C8]
+    assert x.libraries.len() == 2
+}
+
+priv fn refusal(move file: Vec<u8>) -> str {
+    let _ = Image.parse(move file) catch { Error { field, .. } => return field }
+    "nothing"
+}
+
+test "a damaged file is refused with the name of the field" {
+    let cases: Vec<((u32, u32), str)> = [
+        ((0, 0x4D5A), "XBE_FILE_HEADER magic"),
+        ((0x104, 0xFFFF_FFF0), "XBE_FILE_HEADER ImageBase"),
+        ((0x108, 0x701), "XBE_FILE_HEADER SizeOfHeaders"),
+        ((0x108, 0x100), "XBE_FILE_HEADER SizeOfHeaders"),
+        ((0x118, 0x9000), "XBE_FILE_HEADER CertificateHeader"),
+        ((0x118, 0x104F0), "XBE_FILE_HEADER CertificateHeader"),
+        ((0x11C, 9), "XBE_FILE_HEADER NumberOfSections"),
+        ((0x11C, 0xFFFF_FFFF), "XBE_FILE_HEADER NumberOfSections"),
+        ((0x120, 0x20000), "XBE_FILE_HEADER PointerToSectionTable"),
+        ((0x128, 0x90000 ^ 0xA8FC_57AB), "XBE_FILE_HEADER AddressOfEntryPoint"),
+        ((0x12C, 0x12FF0), "nothing"),
+        ((0x12C, 0x13028), "XBE_FILE_HEADER PointerToTlsDirectory"),
+        ((0x158, 0x20000 ^ 0x5B6D_40B6), "XBE_FILE_HEADER PointerToKernelThunkTable"),
+        ((0x160, 0x1000_0000), "XBE_FILE_HEADER NumberOfLibraries"),
+        ((0x160, 5), "XBE_FILE_HEADER NumberOfLibraries"),
+        ((0x168, 0x104F8), "XBE_FILE_HEADER PointerToKernelLibrary"),
+        ((0x16C, 1), "XBE_FILE_HEADER PointerToXapiLibrary"),
+        ((TEXT + 8, 0xFFFF_FFFF), "XBE_SECTION_HEADER 0 (.text) VirtualSize"),
+        ((TEXT + 8, 0x1001), "XBE_SECTION_HEADER VirtualAddress"),
+        ((TEXT + 4, 0x10100), "XBE_SECTION_HEADER VirtualAddress"),
+        ((DATA + 12, 0x701), "XBE_SECTION_HEADER 1 (.data) FileAddress"),
+        ((DATA + 16, 0x181), "XBE_SECTION_HEADER 1 (.data) FileSize"),
+        ((DATA + 16, 0xFFFF_FFFF), "XBE_SECTION_HEADER 1 (.data) FileSize"),
+        ((NAMES + 20, 0x20000), "XBE_SECTION_HEADER 2 SectionName"),
+        ((NAMES + 20, 0), "XBE_SECTION_HEADER 2 SectionName"),
+        ((0x580, 0xBD), "kernel thunk 0 at 0x12000"),
+        ((0x584, 0x8000_017B), "kernel thunk 1 at 0x12004"),
+    ]
+    for (change, field) in cases {
+        let found = refusal(with([change]))
+        assert "${change.0}: $found" == "${change.0}: $field"
+    }
+    // A name that runs into the end of the headers.
+    let run_on = with([(MORE + 20, 0x104FC)])
+    set(mut run_on, 0x4FC, 0x4141_4141)
+    assert refusal(move run_on) == "XBE_SECTION_HEADER 3 SectionName"
+}
+
+test "every cut of a file is refused or reads as before" {
+    let whole = sample()
+    for n in 0..whole.len() {
+        let found = refusal(whole.slice(0, n))
+        // The last bytes behind .XTLID belong to nothing.
+        assert (found == "nothing") == (n >= 0x620)
+    }
+}
+
+test "a thunk table without an end is refused" {
+    let d = sample()
+    d.resize_u8(0x8000, 0)
+    set(mut d, DATA + 8, 0x6000)
+    set(mut d, DATA + 12, 0x1000)
+    set(mut d, DATA + 16, 0x6000)
+    set(mut d, NAMES + 4, 0x23000)
+    set(mut d, MORE + 4, 0x23020)
+    for i in 0u32..0x1800 { set(mut d, 0x1000 + i * 4, 0x8000_0001) }
+    assert refusal(move d) == "XBE_FILE_HEADER PointerToKernelThunkTable"
+}
+
+test "the tables of names are in order" {
+    for i in 1..XTLID.len() { assert XTLID[i - 1].0 < XTLID[i].0 }
+    assert (library_name(XTLID[0].0) ?? ("", "")).1 == XTLID[0].2
+    assert (library_name(XTLID[1623].0) ?? ("", "")).1 == XTLID[1623].2
+    assert library_name(0) is .None
+}
+
+/// Use everything that an image has. A trap here fails the test.
+priv fn walk(x: Image) -> u64 {
+    let n: u64 = 0
+    for b in x.blocks {
+        n += x.stored(b).len()
+        if x.dword(b.start + (b.size - 1)) is .Some(_) { n += 1 }
+        if b.size < 0x10000 { n += (x.read(b.start, b.size.to_u64()) ?? []).len() }
+    }
+    for p in x.structures {
+        for f in x.layout(p.kind).fields {
+            n += (x.bytes(p, f.name) ?? []).len()
+            n += (x.text(p, f.name) ?? "").len()
+            if x.value(p, f.name) is .Some(v) { if x.has(v, 4) && x.dword(v) is .Some(_) { n += 1 } }
+        }
+    }
+    n + x.imports.len() + x.library_names.len()
+}
+
+test "no input traps" (seed: u64, mut t: std.Tape) {
+    let d = sample()
+    // Fields that say where something is and how much of it there is.
+    let fields: [u32; 32] = [
+        0x104, 0x108, 0x110, 0x118, 0x11C, 0x120, 0x128, 0x12C, 0x158, 0x160, 0x164, 0x168, 0x16C, 0x178, 0x178 + 0x1C0, 0x580,
+        TEXT + 4, TEXT + 8, TEXT + 12, TEXT + 16, TEXT + 20, DATA + 4, DATA + 8, DATA + 12, DATA + 16, NAMES + 4, NAMES + 8, NAMES + 12, NAMES + 16, MORE + 4, MORE + 8, MORE + 16,
+    ]
+    for _ in 0..t.pick(6) {
+        let at = fields[t.pick(32)]
+        let old = std.bytes.load_u32_le(d, at.to_u64())
+        let v = match t.pick(6) {
+            0 => t.pick(0x800).to_u32(),
+            1 => 0x10000 + t.pick(0x4000).to_u32(),
+            2 => std.u32.MAX - t.pick(0x40).to_u32(),
+            3 => old ^ (1u32 << t.pick(32).to_u32()),
+            4 => old.wrapping_add(t.pick(64).to_u32()).wrapping_sub(32),
+            _ => t.pick(0x1_0000_0000).to_u32(),
+        }
+        set(mut d, at, v)
+    }
+    for _ in 0..t.pick(4) { d[t.pick(d.len())] = t.pick(256).to_u8() }
+    if t.pick(4) == 0 { d.truncate(t.pick(d.len() + 1)) }
+    let size = d.len()
+    let x = Image.parse(move d) catch { e => { assert !e.field.is_empty() && !e.why.is_empty(); return } }
+    // What is read stays in proportion to the file, whatever the sizes in it say.
+    assert x.structures.len() + x.imports.len() + x.library_names.len() <= size + IMPORT_LIMIT
+    assert walk(x) > 0
+}

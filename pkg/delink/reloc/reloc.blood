@@ -1,0 +1,179 @@
+namespace delink.reloc
+
+// The relocations of a section: every place whose bytes are an address of the program. Ported from ghidra-delinker-extension v0.9.3, for x86:
+// RelocationTableSynthesizerAnalyzer, X86CodeRelocationSynthesizer, AbsoluteDataRelocationSynthesizer and RelocationTarget.
+//
+// The extension starts from the references, not from the bytes. So an operand that holds an address gets no relocation when Ghidra has no primary
+// reference for it, such as 0x310b98 in `MOV ECX,0x310b98`. This does the same.
+
+pub struct Relocation {
+    pub at: u64
+    pub kind: Kind
+    /// In bytes. All bits of the place belong to the value.
+    pub width: u32
+    /// The start of the instruction or the data that the place refers to, or the address itself where there is neither.
+    pub target: u64
+    /// The value is `target` + `addend`, and for a relative one minus `at`.
+    pub addend: i64
+}
+
+@derive(Eq)
+pub enum Kind {
+    Absolute
+    /// `targets` are all addresses to which the instruction has a primary reference. The exporter leaves the relocation out of a unit that holds them all.
+    Relative { targets: Vec<u64> }
+}
+
+/// Two different relocations at one address.
+@derive(Copy)
+pub struct Clash { pub at: u64 }
+
+/// The relocations of `section` in order of address: those of the instructions in functions that begin there, and those of its pointers.
+pub fn relocations(p: delink.Input, section: program.Span) -> Vec<Relocation> fails { Clash } {
+    let symbols = p.symbols()
+    let out: Vec<Relocation> = []
+    for f in p.functions {
+        if !holds(section, f.entry) { continue }
+        for s in f.body {
+            let i = program.position(p.instructions.len(), s.first) { k => p.instructions[k].at }
+            while i < p.instructions.len() && p.instructions[i].at <= s.last {
+                if holds(section, p.instructions[i].at) { of_instruction(p, symbols, p.instructions[i], mut out) }
+                i += 1
+            }
+        }
+    }
+    for d in p.data { if holds(section, d.at) { of_data(p, symbols, d.at, d.size, d.ty, mut out) } }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    without_doubles(move out)?
+}
+
+priv fn holds(s: program.Span, at: u64) -> bool { at >= s.first && at <= s.last }
+
+priv fn without_doubles(move all: Vec<Relocation>) -> Vec<Relocation> fails { Clash } {
+    let out: Vec<Relocation> = []
+    for r in move all {
+        if out.len() > 0 && out[out.len() - 1].at == r.at {
+            let last = out[out.len() - 1]
+            if last.kind != r.kind || last.width != r.width || last.target != r.target || last.addend != r.addend { fail Clash { at: r.at } }
+            continue
+        }
+        out.push(move r)
+    }
+    move out
+}
+
+/// The start of the thing that a reference means, if that has a symbol. Bytes that are neither code nor data are things of one byte. RelocationTarget.get.
+priv fn target_of(p: delink.Input, symbols: Vec<u64>, r: analysis.Reference, to: u64) -> Option<u64> {
+    let meant = to.wrapping_sub((r.offset ?? 0).to_u64())
+    let start = p.unit_at(meant) ?? if p.memory.count(meant, 1) == 1 { meant } else { to }
+    let i = program.position(symbols.len(), start) { k => symbols[k] }
+    if i < symbols.len() && symbols[i] == start { .Some(start) } else { .None }
+}
+
+/// `size` bytes in memory as a number.
+priv fn value(p: delink.Input, at: u64, size: u32) -> u64 { if size >= 8 { p.memory.word(at) } else { p.memory.word(at) & ((1 << (size.to_u64() * 8)) - 1) } }
+
+priv fn of_instruction(p: delink.Input, symbols: Vec<u64>, i: delink.Instruction, mut out: Vec<Relocation>) {
+    let (first, end) = p.references_from(i.at)
+    let targets: Vec<u64> = []
+    for k in first..end { if p.references[k].primary && p.references[k].to is .Memory(to) { targets.push(to) } }
+    if targets.is_empty() { return }
+    let next = i.at + i.length.to_u64()
+    let place = place_of(p, i)
+    for k in first..end {
+        let r = p.references[k]
+        let .Memory(to) = r.to else { continue }
+        if !r.primary { continue }
+        let .Some(target) = target_of(p, symbols, r, to) else { continue }
+        match place {
+            // The extension compares the bits of each operand with the shapes that an address can have, and also tries every number as a distance.
+            // Looking for the value, and for a distance only in a branch, gives the same places in all of default.xbe.
+            .Any => for at in i.at + 1..next - 3 {
+                if value(p, at, 4) == to { out.push(Relocation { at, kind: .Absolute, width: 4, target, addend: to.to_i64() - target.to_i64() }) }
+            }
+            .Relative(width) => {
+                let at = next - width.to_u64()
+                let unused: u64 = 64 - width.to_u64() * 8
+                let distance = (value(p, at, width) << unused).to_i64() >> unused.to_i64()
+                if next.to_i64() + distance == to.to_i64() {
+                    out.push(Relocation { at, kind: .Relative(targets.clone()), width, target, addend: at.to_i64() - target.to_i64() + distance })
+                }
+            }
+            .Far => {}
+        }
+    }
+}
+
+/// Where an instruction can hold an address.
+@derive(Copy)
+priv enum Place {
+    Any
+    /// The last bytes of a branch, as the distance from its end.
+    Relative { width: u32 }
+    /// A segment and an address in one operand, which none of the extension's shapes fits.
+    Far
+}
+
+priv fn place_of(p: delink.Input, i: delink.Instruction) -> Place {
+    let short = false
+    let at = i.at
+    while at < i.at + i.length.to_u64() {
+        match value(p, at, 1) {
+            0x66 => short = true,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67 | 0xf0 | 0xf2 | 0xf3 => {}
+            0xe8 | 0xe9 => return .Relative(if short { 2 } else { 4 }),
+            b if b & 0xf0 == 0x70 || b & 0xfc == 0xe0 || b == 0xeb => return .Relative(1),
+            0x9a | 0xea => return .Far,
+            0x0f => return if value(p, at + 1, 1) & 0xf0 == 0x80 { .Relative(if short { 2 } else { 4 }) } else { .Any },
+            _ => return .Any,
+        }
+        at += 1
+    }
+    .Any
+}
+
+/// The pointers in data, also in its arrays and structures.
+priv fn of_data(p: delink.Input, symbols: Vec<u64>, at: u64, size: u32, ty: delink.Type, mut out: Vec<Relocation>) {
+    match ty {
+        .Pointer => {
+            let to = value(p, at, size)
+            let (first, end) = p.references_from(at)
+            // The first reference to the value counts, primary or not.
+            for k in first..end {
+                if p.references[k].to != analysis.Reference.Target.Memory(to) { continue }
+                if target_of(p, symbols, p.references[k], to) is .Some(target) {
+                    out.push(Relocation { at, kind: .Absolute, width: size, target, addend: to.to_i64() - target.to_i64() })
+                }
+                return
+            }
+        }
+        .Array { count, of } => {
+            if count == 0 || of.view() is .Plain(_) { return }
+            for k in 0..count { of_data(p, symbols, at + (size / count * k).to_u64(), size / count, of.view(), mut out) }
+        }
+        .Struct { fields, .. } => for f in fields { of_data(p, symbols, at + f.offset.to_u64(), f.size, f.ty, mut out) }
+        .Plain(_) => {}
+    }
+}
+
+/// Append its line of relocs.tsv, as ExportDelinkTables.java of bustin-out-decomp writes it: address, A or R, width, mask, target, addend, and
+/// for a relative one "T:" with its targets.
+pub fn Relocation.push_row(r: Relocation, mut out: std.bytes.Bytes) {
+    out.push_hex(r.at, 8, .Upper)
+    out.push_str(if r.kind is .Absolute { "\tA\t" } else { "\tR\t" })
+    out.push_u64(r.width.to_u64())
+    out.push_byte('\t')
+    for _ in 0..r.width { out.push_str("FF") }
+    out.push_byte('\t')
+    out.push_hex(r.target, 8, .Upper)
+    out.push_byte('\t')
+    out.push_i64(r.addend)
+    match r.kind {
+        .Absolute => out.push_str("\t-"),
+        .Relative(targets) => for i in 0..targets.len() {
+            out.push_str(if i == 0 { "\tT:" } else { "," })
+            out.push_hex(targets[i], 8, .Upper)
+        }
+    }
+    out.push_byte('\n')
+}

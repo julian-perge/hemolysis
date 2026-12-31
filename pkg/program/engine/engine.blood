@@ -1,0 +1,207 @@
+namespace program.engine
+
+// From the facts about a program to the C of one function.
+//
+//   let e = program.engine.Engine.with_all(env, image, p)?         every fact is read once, for many functions
+//   e.c(0x11010)?
+//   let e = program.engine.OnDemand.new(env, image, records)?      each function reads only the records that it asks for
+//   e.c(records, 0x11010)?
+//
+// `env` has the processor and the compiler, for instance from `langs.Shelf`. A function that fails leaves the engine as it was. A trap in the engine ends the
+// process, so ask through `answers` (worker.blood) when the others must go on.
+
+/// Why there is no engine, or no C.
+pub struct Failed { pub why: str }
+
+/// `size` bytes of the program from `at`. Those that `bytes` does not have are 0.
+pub struct Section { pub at: u64, pub size: u64, pub bytes: Vec<u8> }
+
+pub struct Engine {
+    env: ir.Env
+    d: decomp.Decompiler<ir.Nobody>
+    /// All facts, or for `OnDemand` those that all functions share and the ones that the function at work asked for.
+    facts: program.Program
+}
+
+/// Where the facts come from when a function asks for them.
+pub trait Records {
+    /// What all functions share: options, core types, types, blocks and flows.
+    fn shared(r: Self) -> program.Program fails { Failed };
+    /// The name of the instruction at an address as a goto to it prints it, if it has one and no function begins there.
+    fn place(r: Self, at: u64) -> Option<str> fails { Failed };
+    /// The bodies of all functions.
+    fn bodies(r: Self) -> Vec<program.Span> fails { Failed };
+    /// Add the functions, data, labels, imports and undefined bytes that begin at `first` to `last` or cover `first`, but nothing that `read` has.
+    /// The answer is the last address of what covers `first`, or `first`.
+    fn take(r: Self, first: u64, last: u64, mut read: Read, mut p: program.Program) -> u64 fails { Failed };
+}
+
+/// The records that the function at work has.
+pub struct Read { priv all: Set<u64> = Set.new() }
+pub fn Read.new() -> Read { Read {} }
+@derive(Copy)
+pub enum Part { Function, Symbol, Undefined }
+/// Note a record by the address at which it begins. False when it is there already.
+pub fn Read.add(mut r: Read, part: Part, at: u64) -> bool { r.all.insert(at * 4 + match part { .Function => 0, .Symbol => 1, .Undefined => 2 }) }
+
+/// An engine that knows what all functions share, and asks for the rest.
+pub struct OnDemand {
+    engine: Engine
+    /// What each function starts from.
+    table: symbols.Table
+    types: types.Factory
+}
+
+pub fn Engine.with_all(move env: ir.Env, image: Vec<Section>, move p: program.Program) -> Engine fails { Failed } {
+    assert p.is_sorted()
+    let t = share(mut env, image, p)?
+    for f in p.functions { hold(mut env, mut t, f.body, p.blocks) }
+    fill(mut env, mut t, p)?
+    t.seal()
+    env.symbols = move t
+    let d = decomp.Decompiler.new(env)
+    Engine { env: move env, d: move d, facts: move p }
+}
+
+pub fn OnDemand.new<R: Records>(move env: ir.Env, image: Vec<Section>, records: R) -> OnDemand fails { Failed } {
+    let p = records.shared()?
+    let t = share(mut env, image, p)?
+    hold(mut env, mut t, records.bodies()?, p.blocks)
+    let d = decomp.Decompiler.new(env)
+    d.note_questions(true)
+    let types = env.types.clone()
+    OnDemand { engine: Engine { env: move env, d: move d, facts: move p }, table: move t, types: move types }
+}
+
+/// The C of the function at an address, as Ghidra's `DecompileResults.getDecompiledFunction().getC()` gives it.
+pub fn Engine.c(mut e: Engine, at: u64) -> str fails { Failed } {
+    run(mut e, at)?
+    e.text()
+}
+priv fn Engine.text(e: Engine) -> str {
+    let text = std.text.from_utf8_lossy(e.d.text())
+    text.push("\n")
+    text
+}
+
+// ---- Facts for all functions
+
+priv fn conventions(arch: view proto.Arch, move work: proto.Work) -> proto.Conventions { proto.Conventions { arch, work: move work } }
+
+/// The bytes, the options, the types, and which memory is constant. No symbols yet.
+priv fn share(mut env: ir.Env, image: Vec<Section>, p: program.Program) -> symbols.Table fails { Failed } {
+    if p.options.language != "c-language" { fail Failed { why: "no such language: ${p.options.language}" } }
+    let eval = env.arch.model(p.options.convention)
+    if eval == ir.NONE { fail Failed { why: "the compiler has no convention ${p.options.convention}" } }
+    env.arch.eval_current = eval
+    env.arch.machine.in_ghidra = true
+    env.options.readonlypropagate = p.options.constants
+    env.memory.clear()
+    // A read that starts inside a section gets 0 for what lies behind it.
+    env.memory.padded = true
+    for s in image {
+        env.memory.zones.push(ir.Zone { space: env.arch.machine.code, first: s.at, len: s.size, at: env.memory.data.len() })
+        let end = env.memory.data.len() + s.size + PAD
+        env.memory.data.push_bytes(s.bytes.view_of()[..std.num.min(s.bytes.len(), s.size)])
+        env.memory.data.resize_u8(end, 0)
+    }
+    let t = decomp.empty_program(env) catch { symbols.Bad { why } => fail Failed { why } }
+    t.sparse = true
+    // Types of functions have no convention.
+    know(mut env, .None)
+    read_types(mut env, p)?
+    let none = symbols.Table.new(false)
+    for b in p.blocks {
+        let bits = (if b.write { 0 } else { ir.vf.READONLY }) | (if b.volatile { ir.vf.VOLATIL } else { 0 })
+        if bits != 0 { t.set_property(none, env.arch.machine, bits, range(env, b.span.first, b.span.last), true) }
+    }
+    move t
+}
+/// Zeros behind each section, for reads that go past its end.
+priv const PAD: u64 = 64
+priv fn range(env: ir.Env, first: u64, last: u64) -> proto.Range { proto.Range { space: env.arch.machine.code, first, last } }
+
+/// Code is constant, also where memory can be written. Elsewhere it is so already, and each range more makes the next one slower.
+priv fn hold(mut env: ir.Env, mut t: symbols.Table, body: Vec<program.Span>, blocks: Vec<program.Block>) {
+    let none = symbols.Table.new(false)
+    for s in body {
+        if (blocks.any { b => !b.write && b.span.first <= s.first && s.last <= b.span.last }) { continue }
+        t.set_property(none, env.arch.machine, ir.vf.READONLY, range(env, s.first, s.last), true)
+    }
+}
+
+priv fn read_types(mut env: ir.Env, p: program.Program) fails { Failed } {
+    let f = std.mem.replace(mut env.types, types.Factory.new(types.Arch {}))
+    let c = conventions(env.arch, proto.Work.new(env.arch))
+    let o = std.bytes.Bytes.new()
+    program.put_core_types(mut o, p.core)
+    let r = try { let x = types.Decoder.xml(o, f.arch())?; f.read_core(mut c, mut x)? }
+    if r is .Err(e) { fail Failed { why: "core types: ${e.why}" } }
+    // Types refer to each other: go over them until all are there.
+    let left = [i for i in 0..p.types.len()]
+    while left.len() > 0 {
+        let again: Vec<u64> = []
+        let last = ""
+        for i in left { if (try read_type(mut f, mut c, p.types[i])) is .Err(e) { last = "type ${p.types[i].key().0}: ${e.why}"; again.push(i) } }
+        if again.len() == left.len() { fail Failed { why: last } }
+        left = move again
+    }
+    env.types = move f
+}
+priv fn read_type(mut f: types.Factory, mut c: proto.Conventions, t: program.Type) -> u32 fails { types.Bad } {
+    let o = std.bytes.Bytes.new()
+    program.put_type(mut o, t)
+    let x = types.Decoder.xml(o, f.arch())?
+    f.read_type(mut c, mut x)?
+}
+
+// ---- Facts for one function at a time
+
+/// The same as `Engine.c`. Do a function with what is known. Its questions show what was missing. Do it again until it asks for nothing new.
+pub fn OnDemand.c<R: Records>(mut o: OnDemand, records: R, at: u64) -> str fails { Failed } {
+    let code = o.engine.env.arch.machine.code
+    let places: Vec<symbols.AskedPlace> = []
+    let names: Vec<symbols.AskedName> = []
+    let read = Read.new()
+    o.engine.facts.data.clear()
+    o.engine.facts.labels.clear()
+    o.engine.facts.imports.clear()
+    o.engine.facts.undefined.clear()
+    o.engine.facts.functions.clear()
+    let _ = records.take(at, at, mut read, mut o.engine.facts)?
+    loop {
+        o.engine.facts.functions.sort_by { x, y => x.entry.cmp(y.entry) }
+        let t = o.table.duplicate()
+        o.engine.env.types = o.types.clone()
+        fill(mut o.engine.env, mut t, o.engine.facts)?
+        t.seal()
+        o.engine.env.symbols = move t
+        o.engine.d.move_to(o.engine.env)
+        let r = try {
+            let i = analyze(mut o.engine, at)?
+            o.engine.facts.places = places_of(o.engine, records)?
+            print(mut o.engine, i)?
+        }
+        let whole = o.engine.d.asked(mut places, mut names)
+        let before = read.all.len()
+        for p in places {
+            if p.space != code { continue }
+            if p.last - p.first < 4096 { let _ = records.take(p.first, p.last, mut read, mut o.engine.facts)?; continue }
+            // A question without an end is about the neighbour of an address, which Ghidra looks for only at the next multiple of 8.
+            if p.last == std.u64.MAX { let end = records.take(p.first, p.first, mut read, mut o.engine.facts)?; let next = (end & ~7u64) + 8; let _ = records.take(next, next, mut read, mut o.engine.facts)? }
+            if p.first == 0 { let _ = records.take(p.last, p.last, mut read, mut o.engine.facts)?; let low = if p.last & 7 == 0 && p.last > 0 { p.last - 8 } else { p.last & ~7u64 }; let _ = records.take(low, low, mut read, mut o.engine.facts)? }
+        }
+        if whole && read.all.len() == before {
+            if r is .Err(x) { fail Failed { why: x.why.clone() } }
+            return o.engine.text()
+        }
+    }
+}
+
+/// The p-code that the C of a function is printed from, in the form of the decompiler's own `print raw`.
+pub fn OnDemand.high<R: Records>(mut o: OnDemand, records: R, at: u64) -> str fails { Failed } {
+    let _ = o.c(records, at)?
+    let out = std.bytes.Bytes.new()
+    script.print_raw(o.engine.d.fd.now, o.engine.env, mut out) catch { ir.Lowlevel { why } => fail Failed { why } }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "commands.export"
+    caps: [.Fs, .Env, .Clock, .Process]
+    deps: [
+        Dep { name: "commands", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "commands.code", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "project", caps: [.Fs, .Env, .Clock, .Process] }
+        Dep { name: "program", caps: [] }, Dep { name: "xbe", caps: [] }, Dep { name: "xbe.listing", caps: [] }, Dep { name: "names", caps: [] }, Dep { name: "listing" }, Dep { name: "analysis" }
+        Dep { name: "labels", caps: [] }, Dep { name: "delink", caps: [] },Dep { name: "delink.reloc", caps: [] }, Dep { name: "delink.symbol", caps: [] }
+    ]
+    test_caps: [.Scheduler]
+}

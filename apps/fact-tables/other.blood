@@ -1,0 +1,8 @@
+/// The same program in a file with other bytes, which counts as another build. Only the check of the cache makes it.
+namespace fact_tables.other
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.is_empty() { std.sys.Stdio.eprintln("this is the other build of fact_tables") }
+    provide { std.tasks.PoolTasks, kit.run.Together.Live } { fact_tables.answer(a) }
+}

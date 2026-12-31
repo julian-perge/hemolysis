@@ -1,0 +1,168 @@
+namespace project
+
+// What was found out is kept between calls, in a folder with one file for each key.
+//
+// - A file is written beside its place and then renamed, so nobody sees half of one.
+// - It ends in the time, the key and a checksum of all bytes before. A file with another key or checksum counts as none, and is made again.
+// - Who makes one holds a lock, and the others wait. The system takes the lock away when a process ends, however it ends.
+// - Nothing here can fail. Where the folder is of no use, the bytes are made for this call alone, and `Kept.why` says so.
+
+pub struct Cache {
+    /// "" when nothing is kept. Then `why` has the reason.
+    pub folder: str
+    pub why: str = ""
+    /// Which program this is. It is a part of every key.
+    pub build: str = ""
+    /// The oldest files go when all together have more bytes.
+    pub limit: u64 = LIMIT
+    /// How long to wait for a process that makes the same.
+    pub patience: std.time.Duration = std.time.seconds(PATIENCE)
+}
+priv const LIMIT: u64 = 500_000_000
+priv const PATIENCE: i64 = 60
+
+pub struct Kept {
+    pub bytes: Vec<u8>
+    pub made: std.time.Timestamp
+    /// Made by this call.
+    pub is_new: bool = false
+    /// Its file, or "" when it has none. Then `why` has the reason.
+    pub path: str = ""
+    pub why: str = ""
+}
+
+pub fn Cache.off(why: str) -> Cache { Cache { folder: "", why: why.clone() } }
+
+/// The cache of the user, for the program that runs. Call this at the start of a program and not later: see `this_build`.
+pub fn Cache.here() -> Cache needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match folder() {
+        .Err(why) => Cache.off(why),
+        .Ok(at) => match this_build() { .Ok(build) => Cache { folder: at.clone(), build: build.clone() }, .Err(why) => Cache.off(why) },
+    }
+}
+
+priv fn folder() -> Result<str, str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HEMO_CACHE") is .Some(at) { return if at == "off" { .Err("HEMO_CACHE is off") } else { .Ok(at) } }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(at) && is_whole(at) { return .Ok(std.path.join(at, "hemo")) }
+    if home() is .Some(at) && is_whole(at) { return .Ok(std.path.join(at, ".cache/hemo")) }
+    .Err("HEMO_CACHE, XDG_CACHE_HOME and HOME name no folder")
+}
+priv fn is_whole(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+/// The folder of the user. Git Bash sets HOME on Windows too, other shells there only USERPROFILE.
+pub fn home() -> Option<str> needs { std.sys.Env } { if std.sys.Env.var_non_empty("HOME") is .Some(at) { .Some(at) } else { std.sys.Env.var_non_empty("USERPROFILE") } }
+
+/// The hash of the program's file. It is the file of the running program only if nobody has put another one in its place since the start. A change of the
+/// name counts as a change of the file too.
+priv fn this_build() -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    try {
+        let path = std.sys.Process.self_path()?
+        let bytes = std.sys.Fs.read(path)?
+        let changed = std.sys.Fs.stat(path)?.changed.ns
+        if changed > now - START_NS { return .Err("the file of this program, $path, is not 2 seconds old") }
+        .Ok(std.text.to_hex(std.crypto.sha256(bytes).to_vec()))
+    } catch { std.sys.IoError { path, kind } => .Err("cannot read this program, $path: ${kind.message()}") }
+}
+/// Longer than a program takes from its start to `this_build`.
+priv const START_NS: i64 = 2_000_000_000
+
+pub fn Cache.path(c: Cache, key: str) -> str { std.path.join(c.folder, "$key$ENDING") }
+priv const ENDING: str = ".facts"
+
+/// What is kept for a key.
+pub fn Cache.look(c: Cache, key: str) -> Option<Kept> needs { std.sys.Fs, std.sys.Clock } {
+    if c.folder.is_empty() { return .None }
+    let path = c.path(key)
+    let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let .Some(made) = open(key, mut file) else { return .None }
+    // The time of a file says when it was last used, within an hour.
+    let used = (try std.sys.Fs.stat(path)) is .Ok(s) && s.modified.ns > std.sys.Clock.wall().ns - HOUR_NS
+    if !used { let _ = try std.sys.Fs.set_times(path, .Omit, .Now) }
+    .Some(Kept { bytes: move file, made, path })
+}
+priv const HOUR_NS: i64 = 3_600_000_000_000
+
+/// What is kept for a key, or else what `make` gives. Of all processes that need the same, one makes it.
+pub fn Cache.get<E>(c: Cache, key: str, make: () -> Vec<u8> fails E) -> Kept needs { std.sys.Fs, std.sys.Clock } fails E {
+    if move c.look(key) is .Some(k) { return k }
+    if c.folder.is_empty() { return Kept { bytes: make()?, made: std.sys.Clock.wall(), is_new: true, why: c.why.clone() } }
+    let _ = try std.sys.Fs.make_dir_all(c.folder)
+    // 16 locks for all keys. So their files never have to go, and a file of a lock that goes is hard to get right.
+    let lock = try std.sys.Fs.lock_path_within(std.path.join(c.folder, key[..1].clone()), c.patience)
+    defer unlock(move lock)
+    if move c.look(key) is .Some(k) { return k }
+    let k = Kept { bytes: make()?, made: std.sys.Clock.wall(), is_new: true }
+    let path = c.path(key)
+    match try std.sys.Fs.write_atomic(path, close(key, k)) {
+        .Ok(_) => { k.path = path; c.tidy(k.path) }
+        .Err(e) => k.why = "cannot write $path: ${e.kind.message()}",
+    }
+    k
+}
+priv fn unlock(move lock: Result<std.sys.Fs.Lock, std.sys.IoError>) needs { std.sys.Fs } { match move lock { .Ok(l) => std.sys.Fs.Lock.release(move l), .Err(_) => {} } }
+
+/// The file for some bytes: the bytes, then the time, the key and the checksum.
+priv fn close(key: str, k: Kept) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(k.bytes.len() + key.len() + 16)
+    out.push_bytes(k.bytes)
+    out.push_u64_le(std.num.max(k.made.ns, 0).to_u64())
+    out.push_bytes(std.bytes.of_str(key))
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_le(sum)
+    out
+}
+
+/// The time when a file was made, if it is whole and has this key. Then only the bytes are left in `file`.
+priv fn open(key: str, mut file: Vec<u8>) -> Option<std.time.Timestamp> {
+    let rest = key.len() + 16
+    if file.len() < rest { return .None }
+    let (n, sum) = (file.len() - rest, file.len() - 8)
+    if std.hash.xxh64(file.view_of()[..sum], 0) != std.bytes.load_u64_le(file, sum) || !file.view_of()[n + 8..sum].eq(key) { return .None }
+    let made = std.bytes.load_u64_le(file, n).to_i64()
+    file.truncate(n)
+    .Some(std.time.Timestamp { ns: made })
+}
+
+priv struct Old { path: str, used: i64, bytes: u64 }
+
+/// The files of the cache, the one that was used last at the end. Nothing else in the folder belongs to it.
+priv fn Cache.files(c: Cache) -> Vec<Old> needs { std.sys.Fs } {
+    let out: Vec<Old> = []
+    if c.folder.is_empty() { return out }
+    for e in std.sys.Fs.list(c.folder) ?? [] {
+        if !(e.name.len() == KEY_LENGTH + ENDING.len() && e.name.ends_with(ENDING) && is_hex(e.name[..KEY_LENGTH])) { continue }
+        let path = std.path.join(c.folder, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(s) { out.push(Old { path, used: s.modified.ns, bytes: s.len }) }
+    }
+    out.sort_by { a, b => a.used.cmp(b.used) }
+    out
+}
+priv const KEY_LENGTH: u64 = 64
+priv fn is_hex(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    true
+}
+
+/// How many files there are, and their bytes.
+pub fn Cache.size(c: Cache) -> (u64, u64) needs { std.sys.Fs } {
+    let all = c.files()
+    let bytes: u64 = 0
+    for f in all { bytes += f.bytes }
+    (all.len(), bytes)
+}
+
+/// Remove the oldest files until the rest is within the limit, but not `newest`. And what is left of processes that ended while they wrote.
+priv fn Cache.tidy(c: Cache, newest: str) needs { std.sys.Fs, std.sys.Clock } {
+    let all = c.files()
+    let bytes: u64 = 0
+    for f in all { bytes += f.bytes }
+    for f in all {
+        if bytes <= c.limit { break }
+        if f.path != newest && (try std.sys.Fs.remove(f.path)).is_ok() { bytes -= f.bytes }
+    }
+    for e in std.sys.Fs.list(c.folder) ?? [] {
+        if !(e.name.starts_with(".") && e.name.contains("$ENDING.blood-tmp-")) { continue }
+        let path = std.path.join(c.folder, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(s) && s.modified.ns < std.sys.Clock.wall().ns - HOUR_NS { let _ = try std.sys.Fs.remove(path) }
+    }
+}

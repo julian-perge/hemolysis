@@ -1,0 +1,34 @@
+namespace delink_tables
+
+// delink-tables TABLES XBE OUT
+//   Write what bodecomp.unitsplit of bustin-out-decomp reads to OUT: relocs.tsv with the relocations in .text, symbols.tsv with all symbols, and
+//   text.obj, of which it reads only the comment. TABLES is a folder with the facts of the program, see pkg/delink/tables.
+
+priv fn write(a: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, delink.tables.Bad, xbe.Error, delink.reloc.Clash } {
+    let p = delink.tables.read(a[0], xbe.listing.image(xbe.Image.parse(std.sys.Fs.read(a[1])?)?))?
+    let i = p.memory.sections.find_index({ s => s.name == ".text" }) ?? fail xbe.Error { field: ".text", why: "there is no such section" }
+    let s = p.memory.sections[i]
+    let out = std.bytes.Bytes.new()
+    for r in delink.reloc.relocations(p, program.Span { first: s.start, last: s.start + s.size - 1 })? { r.push_row(mut out) }
+    std.sys.Fs.write("${a[2]}/relocs.tsv", out.into_vec())?
+    let table = std.bytes.Bytes.new()
+    for y in delink.symbol.symbols(p) { y.push_row(mut table) }
+    std.sys.Fs.write("${a[2]}/symbols.tsv", table.into_vec())?
+    std.sys.Fs.write("${a[2]}/text.obj", delink.symbol.comment_object())?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() != 3 { std.sys.Stdio.eprintln("usage: delink-tables TABLES XBE OUT"); return 2 }
+    try { write(a)?; 0 } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+        delink.tables.Bad { file, line } => { std.sys.Stdio.eprintln("${a[0]}/$file:$line: malformed"); 2 }
+        xbe.Error { field, why } => { std.sys.Stdio.eprintln("${a[1]}: $field: $why"); 2 }
+        delink.reloc.Clash { at } => {
+            let place = std.bytes.Bytes.new()
+            place.push_hex(at, 8, .Upper)
+            std.sys.Stdio.eprintln("two different relocations at ${std.text.from_utf8_lossy(place)}")
+            1
+        }
+    }
+}

@@ -1,0 +1,149 @@
+/// Where the things are that are not in this repo, for every program and test. An environment variable wins, then `settings.json` in the checkout or in the
+/// main checkout of a worktree (git ignores it), then the default of the system.
+namespace settings
+
+pub const FILE: str = "settings.json"
+
+/// `settings.json`. Every name may be missing, and an unknown one is ignored.
+@derive(std.Json)
+priv struct Kept {
+    @std.Json(rename: "ref")
+    reference: Option<str> = .None
+    ghidra: Option<str> = .None
+    decomp: Option<str> = .None
+    game: Option<str> = .None
+    clang: Option<str> = .None
+    bash: Option<str> = .None
+    backup: Option<str> = .None
+    java: Option<str> = .None
+    extensions: Option<str> = .None
+    mcp: Option<str> = .None
+    scratch: Option<str> = .None
+    slots: Option<u64> = .None
+}
+
+pub struct Setting {
+    pub name: str
+    pub variable: str
+    pub what: str
+    pub value: str
+    pub from: str
+}
+
+pub struct Settings {
+    /// The checkout, and the main checkout that it is a worktree of or the same folder.
+    pub root: str
+    pub main: str
+    /// The folder with Ghidra's output and the game file.
+    pub reference: Setting
+    pub ghidra: Setting
+    pub decomp: Setting
+    pub game: Setting
+    pub clang: Setting
+    pub bash: Setting
+    pub backup: Setting
+    pub java: Setting
+    pub extensions: Setting
+    pub mcp: Setting
+    pub scratch: Setting
+    pub slots: Setting
+    /// What is wrong with `settings.json`, or empty. The other values are then the ones without it.
+    pub problem: str = ""
+}
+
+/// The settings for the checkout that holds the folder of the caller.
+pub fn here() -> Settings needs { std.sys.Env, std.sys.Fs } { Settings.near(std.path.resolve(".") ?? ".") }
+
+/// Ghidra's language files. Without an installed Ghidra, the ones for x86 in vendor/ghidra.
+pub fn processors() -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = here()
+    let installed = "${set.ghidra.value}/Ghidra/Processors"
+    if std.sys.Fs.exists(installed) ?? false { installed } else { "${set.root}/vendor/ghidra" }
+}
+
+/// The settings for the checkout that holds `folder`, or for `folder` itself when it is in none.
+pub fn Settings.near(folder: str) -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let root = root_above(plain(folder))
+    let main = main_of(root)
+    let problem = ""
+    let kept = Kept {}
+    for place in [root.clone(), main.clone()] {
+        let text = std.sys.Fs.read_text("$place/$FILE") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        kept = std.json.decode<Kept>(text) catch { std.json.Bad { .. } => {
+            problem = "$place/$FILE is no JSON object with the names ref, ghidra, decomp, game, clang, bash, backup, java, extensions, mcp, scratch (texts) and slots (a number)"
+            Kept {}
+        } }
+        break
+    }
+    let is_windows = std.os.target() is .Windows
+    let home = plain(std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "~"))
+    let programs = plain(std.sys.Env.var_non_empty("ProgramFiles") ?? "C:/Program Files")
+    let reference = setting("ref", "HEMO_REF", "Ghidra's output and the game file", kept.reference, "$main/ref")
+    let game = setting("game", "HEMO_GAME", "default.xbe of the game", kept.game, "${reference.value}/default.xbe")
+    let in_reference = "${reference.value}/ghidra_12.2_PUBLIC"
+    let is_homebrew = !is_windows && !(std.sys.Fs.exists(in_reference) ?? false)
+    let temporary = std.sys.Env.var_non_empty(if is_windows { "TEMP" } else { "TMPDIR" }) ?? "/tmp"
+    let slots: Option<str> = if kept.slots is .Some(n) { .Some("$n") } else { .None }
+    Settings {
+        ghidra: setting("ghidra", "HEMO_GHIDRA", "the installed Ghidra 12.2", kept.ghidra, if is_homebrew { "/opt/homebrew/Cellar/ghidra/12.2/libexec" } else { in_reference })
+        decomp: setting("decomp", "HEMO_DECOMP", "the checkout of bustin-out-decomp", kept.decomp, "$home/code/bustin-out-decomp")
+        clang: setting("clang", "HEMO_CLANG", "the C++ compiler for the reference build", kept.clang, "clang++")
+        bash: setting("bash", "HEMO_BASH", "bash, for commands of slot that are scripts", kept.bash, if is_windows { "$programs/Git/bin/bash.exe" } else { "bash" })
+        backup: setting("backup", "HEMO_BACKUP", "the folder for the bundles of dev backup, which has no default", kept.backup, "")
+        java: setting("java", "HEMO_JAVA", "the JDK for Ghidra, 25 or newer", kept.java, "java")
+        extensions: setting("extensions", "HEMO_EXTENSIONS", "Ghidra's extensions: the XBE loader and the delinker", kept.extensions, "${reference.value}/ghidra-extensions")
+        mcp: setting("mcp", "HEMO_MCP_JAR", "the server of ghidra-mcp 7.0.0", kept.mcp, "${reference.value}/GhidraMCP-7.0.0.jar")
+        scratch: setting("scratch", "HEMO_SCRATCH", "for large files that a check makes and deletes", kept.scratch, plain(temporary))
+        slots: setting("slots", "HEMO_SLOTS", "heavy jobs at the same time, by default one for each 16 GB of memory", slots, "")
+        root, main, reference, game, problem
+    }
+}
+
+pub fn Settings.all(s: Settings) -> Vec<Setting> {
+    [s.reference.clone(), s.ghidra.clone(), s.decomp.clone(), s.game.clone(), s.clang.clone(), s.bash.clone(), s.backup.clone(), s.java.clone(), s.extensions.clone(), s.mcp.clone(), s.scratch.clone(), s.slots.clone()]
+}
+
+/// How many heavy jobs may run at the same time on a computer with that many bytes of memory, or `.None` when the setting is no number from 1 to 64.
+pub fn Settings.places(s: Settings, memory: u64) -> Option<u64> {
+    // A system keeps a part for itself, so a computer with 64 GB says a little less.
+    if s.slots.value == "" { return .Some(std.num.clamp((memory + 1_073_741_824) / 17_179_869_184, 1, 64)) }
+    let n = std.num.parse_u64(s.slots.value) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n >= 1 && n <= 64 { .Some(n) } else { .None }
+}
+
+priv fn setting(name: str, variable: str, what: str, kept: Option<str>, usual: str) -> Setting needs { std.sys.Env } {
+    let (value, from) = if std.sys.Env.var_non_empty(variable) is .Some(v) { (plain(v), variable.clone()) }
+        else if kept is .Some(v) { (plain(v), FILE.clone()) }
+        else { (usual.clone(), "default") }
+    Setting { name: name.clone(), variable: variable.clone(), what: what.clone(), value, from }
+}
+
+/// Windows takes `/` in a path too, so there is one spelling.
+priv fn plain(path: str) -> str { if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+
+priv fn above(folder: str) -> Option<str> {
+    let at = folder.len()
+    while at > 0 {
+        at -= 1
+        if folder.byte(at) == '/' { return if at == 0 { .None } else { .Some(folder[..at].clone()) } }
+    }
+    .None
+}
+
+priv fn root_above(folder: str) -> str needs { std.sys.Fs } {
+    let at = folder.clone()
+    loop {
+        if std.sys.Fs.exists("$at/pkg/settings/package.blood") ?? false { return at }
+        let .Some(next) = above(at) else { return folder.clone() }
+        at = next
+    }
+}
+
+/// In a worktree, `.git` is a file with the line `gitdir: MAIN/.git/worktrees/NAME`.
+priv fn main_of(root: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/.git") catch { std.sys.IoError { .. } | std.Malformed { .. } => return root.clone() }
+    let line = plain(text.trim())
+    if !line.starts_with("gitdir: ") { return root.clone() }
+    let end = line.find("/.git/worktrees/") catch { NotFound { .. } => return root.clone() }
+    line["gitdir: ".len()..end].clone()
+}

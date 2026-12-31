@@ -1,0 +1,83 @@
+namespace commands.code
+
+priv fn find_command() -> commands.Command {
+    commands.Command {
+        name: "find"
+        help: "instructions by their text, or bytes, in the whole game"
+        when: "Use it to find each place with an instruction or some bytes, such as all calls through one slot of a vtable."
+        params: [
+            commands.Param { name: "what", kind: .Word([commands.Choice { word: "ins", input: .Some(.Listing) }, commands.Choice { word: "bytes" }]), help: "what to look for", positional: true, required: true }
+            commands.Param { name: "pattern", kind: .Text, help: "ins: the mnemonic, such as CALL. bytes: hex digits, such as 558BEC", positional: true, required: true }
+            commands.Param { name: "operands", kind: .Text, help: "ins: a part of the operands, such as \"+ 0x1b8]\"", positional: true }
+            commands.limit()
+        ]
+        inputs: [.Facts, .Processor]
+        more: """
+            Capital letters and spaces do not matter. Each line has the address, the function that holds it or "-", and the instruction.
+
+              hemo find ins call "+ 0x1b8]" --limit 2
+              00038E69  FUN_00038d00  CALL dword ptr [EAX + 0x1b8]
+              00039E85  FUN_00039e30  CALL dword ptr [EDX + 0x1b8]
+              ... 152 more, use --limit 154
+
+            find ins looks at the known code, which includes code in no function. find bytes looks at all bytes that the game file has.
+            """
+        answer: find
+    }
+}
+
+@derive(std.Json)
+priv struct Hit { address: str, function: Option<str>, @std.Json(omit_empty) text: Option<str> }
+
+priv fn find(g: commands.Game, a: commands.Args) -> commands.Answer {
+    let out = commands.Answer.of(a)
+    let p: view project.Project = match g.facts { .Ok(p) => p, .Err(why) => { out.failed(NO_CODE, why); return out } }
+    let pattern = a.text("pattern") ?? ""
+    let hits: Vec<(u64, Option<str>)> = []
+    if a.text("what") == .Some("ins") {
+        if g.listing.len() != p.code.instructions.len() || g.listing.is_empty() { out.failed(NO_CODE, if g.processor is .Err(why) { why.clone() } else { "they have no instructions" }); return out }
+        let (mnemonic, operands) = (std.text.ascii_upper_str(pattern.trim()), plain(a.text("operands") ?? ""))
+        for i in 0..g.listing.len() {
+            let text: view str = g.listing[i]
+            if !text.starts_with(mnemonic) { continue }
+            let rest = text[mnemonic.len()..].clone()
+            if !rest.is_empty() && !rest.starts_with(" ") || !operands.is_empty() && !plain(rest).contains(operands) { continue }
+            hits.push((p.code.instructions.address(i), .Some(text.to_owned())))
+        }
+    } else {
+        if a.has("operands") { return commands.Answer.refused("write the bytes as one word, such as 558BEC") }
+        let .Some(bytes) = hex_bytes(pattern) else { return commands.Answer.refused("'$pattern' is no bytes. Write two hex digits for each, such as 558BEC") }
+        for at in places(g.sources.image, bytes) { hits.push((at, .None)) }
+    }
+    for h in hits {
+        let name = holder_name(p, h.0)
+        if a.json { out.line(std.json.encode(Hit { address: address(h.0), function: name, text: h.1.clone() })); continue }
+        out.line("${hex8(h.0)}  ${name ?? "-"}${if h.1 is .Some(t) { "  $t" } else { "" }}")
+    }
+    if hits.is_empty() { out.code = commands.NOT_FOUND; out.errors.push("nothing in the game is like this") }
+    out
+}
+priv fn plain(text: str) -> str { std.text.ascii_lower_str(text.replace(" ", "")) }
+
+priv fn hex_bytes(text: str) -> Option<Vec<u8>> {
+    let digits = text.replace(" ", "")
+    if digits.is_empty() || digits.len() % 2 != 0 { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_hexdigit(digits.byte(i)) { return .None } }
+    (try std.enc.hex_decode_vec(digits)).ok()
+}
+
+/// Where some bytes stand in what the file has of the memory, also over the end of a section when the next one follows at once.
+priv fn places(x: xbe.Image, bytes: Vec<u8>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (start, run): (u64, Vec<u8>) = (0, [])
+    for i in 0..x.blocks.len() {
+        let b = x.blocks[i]
+        if run.is_empty() { start = b.start.to_u64() }
+        run.push_bytes(x.stored(b))
+        if i + 1 < x.blocks.len() && start + run.len() == x.blocks[i + 1].start { continue }
+        let at = std.bytes.find(run, 0, run.len(), bytes)
+        while at < run.len() { out.push(start + at); at = std.bytes.find(run, at + 1, run.len(), bytes) }
+        run.clear()
+    }
+    out
+}

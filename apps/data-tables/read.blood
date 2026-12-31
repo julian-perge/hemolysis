@@ -1,0 +1,58 @@
+namespace data_tables
+
+// Ghidra's tables of functions, code and references.
+
+priv struct Tables { p: program.Program, code: Vec<(u64, u32)> = [], references: Vec<analysis.Reference> = [] }
+
+/// Each line of a table, which has at least so many cells.
+priv fn each_line<E>(path: str, least: u64, line: Vec<str> -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable, E } {
+    let d = std.sys.Fs.read(path)?
+    let (at, n) = (0u64, 0u64)
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let w = std.text.from_utf8_lossy(d[at..end]).split("\t")
+        n += 1
+        if w.len() < least { fail Unreadable { why: "$path:$n: ${w.len()} cells, but there must be $least" } }
+        line(w)?
+        at = end + 1
+    }
+}
+priv fn hex(s: str) -> u64 fails { Unreadable } { std.num.parse_u64_radix(s, 16) catch { _ => fail Unreadable { why: "'$s' is no address" } } }
+priv fn decimal(s: str) -> i64 fails { Unreadable } { std.num.parse_i64(s) catch { _ => fail Unreadable { why: "'$s' is no number" } } }
+/// What another reader made of a cell.
+priv fn known<T>(move r: Result<T, std.Malformed>, cell: str) -> T fails { Unreadable } { match move r { .Ok(x) => x, .Err(_) => fail Unreadable { why: "'$cell' cannot be read" } } }
+priv fn after(name: str, cell: str) -> str fails { Unreadable } { if cell.starts_with(name) { cell[name.len()..].clone() } else { fail Unreadable { why: "'$cell' does not begin with '$name'" } } }
+
+priv fn records(path: str) -> program.Program needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    program.read(std.sys.Fs.read(path)?) catch { program.Bad { line, why } => fail Unreadable { why: "$path:$line: $why" }, _ => ? }
+}
+
+priv fn tables(folder: str) -> Tables needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let t = Tables { p: records("$folder/program.txt")? }
+    let functions: Vec<program.Function> = []
+    each_line<Unreadable>("$folder/functions.tsv", 14) { w => if !w[0].contains(":") { functions.push(function_of(w, t.p)?) } }?
+    t.p.functions = move functions
+    t.p.flows = []
+    each_line<Unreadable>("$folder/instructions.tsv", 4) { w =>
+        t.code.push((hex(w[0])?, decimal(w[1])?.to_u32()))
+        let flow: Option<program.Flow> = match w[3] { "NONE" => .None, "BRANCH" => .Some(.Branch), "CALL" => .Some(.Call), "CALL_RETURN" => .Some(.CallReturn), "RETURN" => .Some(.Return), _ => fail Unreadable { why: "'${w[3]}' is no flow" } }
+        if flow is .Some(x) { t.p.flows.push((hex(w[0])?, x)) }
+    }?
+    t.p.sort()
+    let begins: Set<u64> = Set.new()
+    for x in t.code { let _ = begins.insert(x.0) }
+    each_line<Unreadable>("$folder/references.tsv", 7) { w => if begins.contains(hex(w[0])?) { t.references.push(known(try delink.tables.reference(w), w[1])?) } }?
+    t
+}
+
+/// The function that a line of functions.tsv is about, which has what program.txt leaves out.
+priv fn function_of(w: Vec<str>, p: program.Program) -> program.Function fails { Unreadable } {
+    let entry = hex(w[0])?
+    let f = if p.function_at(entry) is .Some(i) { p.functions[i].clone() } else { program.Function { entry, name: w[1].clone(), body: [] } }
+    let purge = decimal(after("purge=", w[13])?)?
+    f.body = known(try delink.tables.spans(w[4]), w[4])?
+    f.no_return = w[6] == "noreturn=true"
+    f.fixup = if w[8] == "fixup=null" { .None } else { .Some(after("fixup=", w[8])?) }
+    f.purge = if purge == std.i32.MAX.to_i64() { .None } else { .Some(purge.to_i32()) }
+    f
+}

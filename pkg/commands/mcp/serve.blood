@@ -1,0 +1,119 @@
+namespace commands.mcp
+
+// One thread reads stdin, some run the programs that answer, and the caller's thread writes. So a slow call holds nobody up.
+
+/// Programs at the same time.
+priv const WORKERS: u64 = 8
+/// The longest time for one call. The first one for a game has to make its facts.
+priv const LONGEST: u64 = 300_000_000_000
+/// How long the calls at work may go on when stdin is closed.
+priv const GRACE: u64 = 2_000_000_000
+/// How often a worker looks if it has to stop.
+priv const LOOK: u64 = 100_000_000
+
+priv struct Job { id: mcp.CallId, words: Vec<str> }
+priv struct Done { id: mcp.CallId, result: mcp.Tool.Result }
+/// `end` is the time at which all work stops.
+priv struct Stop { end: u64, cancelled: Set<mcp.CallId> }
+
+/// Serve until stdin closes. `program` with `first` and the words of a call answers it.
+pub fn serve(program: str, first: Vec<str>, tools: Vec<commands.Command>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let session = session(tools) catch { mcp.Error { message, .. } => { std.sys.Stdio.eprintln("hemo: $message"); return commands.FAILED } }
+    let inbox = mcp.stdio.Inbox.new() catch { mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("hemo: $message"); return commands.FAILED } }
+    let (jobs, done) = (std.sync.Channel.unbounded<Job>(), std.sync.Channel.unbounded<Done>())
+    let stop = std.sync.Mutex.new(Stop { end: std.u64.MAX, cancelled: Set.new() })
+    // A thread cannot take a linear value along, but it can receive one.
+    let hand_over = std.sync.Channel.unbounded<std.sync.Sink<mcp.stdio.Input>>()
+    match hand_over.send(inbox.sink()) { .Ok(_) => {}, .Err(.Full(item)) | .Err(.Closed(item)) => std.sync.Sink.release(move item) }
+    let waker = inbox.waker()
+    let code = commands.FOUND
+    scope {
+        let reader = fork { listen(hand_over) }
+        let workers = fork { std.tasks.for_n_unordered(WORKERS, WORKERS) { _ => work(jobs, done, stop, program, first, waker) } }
+        try { talk(mut session, inbox, jobs, done, stop, tools)? } catch {
+            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("hemo: $message"); code = commands.FAILED; stop.with { mut s => s.end = 0 } }
+        }
+        jobs.close()
+        workers.join_ok()
+        reader.join_ok()
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    let _ = std.sync.Mutex.into_inner(move stop)
+    waker.release()
+    std.sync.Channel.close_drain(move hand_over) { move s => std.sync.Sink.release(move s) }
+    inbox.release()
+    code
+}
+
+priv fn listen(hand_over: std.sync.Channel<std.sync.Sink<mcp.stdio.Input>>) needs { std.sys.Stdio } {
+    let sink = hand_over.recv() catch { std.sync.ChannelClosed {} => return }
+    mcp.stdio.pump_stdin(sink)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn talk(mut session: mcp.Session, inbox: mcp.stdio.Inbox, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, stop: std.sync.Mutex<Stop>, tools: Vec<commands.Command>) needs { std.sys.Stdio, std.sys.Clock } fails { mcp.stdio.Error } {
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        match runner.next_from(mut session, inbox)? {
+            .Event(.CallTool(call)) => match try asked(tools, call) {
+                .Ok(words) => { let _ = jobs.send(Job { id: call.id, words: words.clone() }) }
+                .Err(e) => { let _ = session.reply_tool(call.id, mcp.Tool.Result.error("hemo: ${e.why}")) }
+            },
+            .Event(.Cancelled { call: .Some(id), .. }) => stop.with { mut s => let _ = s.cancelled.insert(id) },
+            .Event(_) => {}
+            .Woken => while done.try_recv() is .Ok(d) { let _ = session.reply_tool(d.id, d.result.clone()) },
+            .Stopped(.BrokenPipe) => { stop.with { mut s => s.end = 0 }; return }
+            .Stopped(_) | .Cancelled => break,
+        }
+    }
+    let end = std.sys.Clock.now() + GRACE
+    stop.with { mut s => s.end = end }
+    while session.in_flight_len() > 0 {
+        let d = done.recv() catch { std.sync.ChannelClosed {} => return }
+        let _ = session.reply_tool(d.id, d.result.clone())
+        let _ = runner.flush(mut session)?
+    }
+}
+
+priv fn asked(tools: Vec<commands.Command>, call: mcp.Tool.Call) -> Vec<str> fails { commands.Refused } {
+    let .Some(k) = tools.find_index({ c => c.name == call.name }) else { fail commands.Refused { why: "there is no tool ${call.name}" } }
+    let out = words(tools[k], call.arguments_raw)?
+    check_length(out)?
+    out
+}
+
+priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, stop: std.sync.Mutex<Stop>, program: str, first: Vec<str>, waker: mcp.stdio.Waker) needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        let c = std.sys.command(program)
+        c.args = first.clone()
+        c.args.append_move(job.words.clone())
+        let ended = run(c, job.id, stop)
+        let _ = done.send(Done { id: job.id, result: reply(c.args, ended) })
+        waker.wake()
+    }
+}
+
+priv fn Stop.why(s: Stop, id: mcp.CallId, now: u64) -> Option<str> {
+    if now >= s.end { return .Some("the client is gone") }
+    if s.cancelled.contains(id) { return .Some("the client took the call back") }
+    .None
+}
+
+/// Run a program to its end, or until it has to stop. On Windows it also ends when this program does.
+priv fn run(c: std.sys.Command, id: mcp.CallId, stop: std.sync.Mutex<Stop>) -> Ended needs { std.sys.Process, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    if stop.with({ mut s => s.why(id, from) }) is .Some(why) { return .Not(why) }
+    try {
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, ..std.sys.SpawnOptions.piped() })?
+        loop {
+            let over = child.wait_within(LOOK) catch { e => { child.abort(); fail e } }
+            if over is .Some(_) { break }
+            let now = std.sys.Clock.now()
+            let why = if now - from > LONGEST { Option<str>.Some("this took more than ${LONGEST / 1_000_000_000} seconds and was stopped") } else { stop.with { mut s => s.why(id, now) } }
+            if why is .Some(w) { child.abort(); return .Not(w) }
+        }
+        .Output(child.close()?)
+    } catch { std.sys.IoError { path, kind, .. } => .Not("cannot run $path: ${kind.message()}") }
+}

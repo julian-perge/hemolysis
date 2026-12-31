@@ -1,0 +1,90 @@
+namespace commands.mcp
+
+// The fields of a tool: their schema, and the words of the command line that they stand for. Both come from the `Param`s of the command.
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+pub fn schema(c: commands.Command) -> str {
+    let fields = [("${quoted(p.name)}:{${kind_of(p)},\"description\":${quoted(p.help)}}") for p in c.params]
+    let required = [quoted(p.name) for p in c.params if p.required]
+    "{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}},\"required\":[${std.text.join(required, ",")}],\"additionalProperties\":false}"
+}
+priv fn kind_of(p: commands.Param) -> str {
+    match p.kind {
+        .At => "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1",
+        .Text => "\"type\":\"string\"",
+        .Number => "\"type\":\"integer\",\"minimum\":0",
+        .Flag => "\"type\":\"boolean\"",
+        .Words(known) => "\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[${std.text.join([quoted(w) for w in known], ",")}]}",
+        .Word(known) => "\"type\":\"string\",\"enum\":[${std.text.join([quoted(k.word) for k in known], ",")}]",
+    }
+}
+
+/// The words behind "hemo" for the fields of a call. What they say is checked by the command itself, as in the shell.
+pub fn words(c: commands.Command, fields: str) -> Vec<str> fails { commands.Refused } {
+    let given = std.json.Value.parse(fields) catch { std.json.Bad { .. } => fail commands.Refused { why: "the fields are no JSON" } }
+    let .Object { keys, .. } = given else { fail commands.Refused { why: "the fields are no JSON object" } }
+    let names = std.text.join([p.name.clone() for p in c.params], ", ")
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if !c.params.any({ p => p.name == k }) { fail commands.Refused { why: "${c.name} has no field '$k'. Its fields are $names" } }
+    }
+    let (options, places): (Vec<str>, Vec<str>) = ([c.name.clone()], [])
+    for p in c.params {
+        let value = given.get_view(p.name)
+        if value is .None || value is .Some(.Null) {
+            if p.required { fail commands.Refused { why: "the field '${p.name}' of ${c.name} is missing. It is ${p.help}" } }
+            continue
+        }
+        let .Some(v) = value else { continue }
+        let found = values(p, v)?
+        if p.kind is .Flag { options.append_move(move found) }
+        else if p.positional { places.append_move(move found) }
+        else { options.push("--${p.name}=${std.text.join(found, ",")}") }
+    }
+    // Behind "--" nothing is an option.
+    if places.any({ w => w.starts_with("-") }) { options.push("--") }
+    options.append_move(move places)
+    options
+}
+
+priv fn values(p: commands.Param, v: std.json.Value) -> Vec<str> fails { commands.Refused } {
+    let wanted = match p.kind {
+        .At => { if texts(v) is .Some(t) && !t.is_empty() { return t }; "a list of texts, each an address such as \"0x00012ABC\" or a name" }
+        .Words(known) => { if texts(v) is .Some(t) && !t.is_empty() { return t }; "a list of some of ${std.text.join(known, ", ")}" }
+        .Text => { if v is .Str(t) { return [t.clone()] }; "a text" }
+        .Word(known) => { if v is .Str(t) { return [t.clone()] }; std.text.join([k.word.clone() for k in known], " or ") }
+        .Number => { if v is .Str(t) { return [t.clone()] }; if v.as_u64() is .Some(n) { return ["$n"] }; "a whole number from 0 on" }
+        .Flag => { if v.as_bool() is .Some(on) { return if on { ["--${p.name}"] } else { [] } }; "true or false" }
+    }
+    fail commands.Refused { why: "the field '${p.name}' must be $wanted, and not ${v.encode()}" }
+}
+
+/// One text counts as a list too.
+priv fn texts(v: std.json.Value) -> Option<Vec<str>> {
+    if v is .Str(t) { return .Some([t.clone()]) }
+    let .List(items) = v else { return .None }
+    let out: Vec<str> = []
+    for x in items.view_of() { if x is .Str(t) { out.push(t.clone()) } else { return .None } }
+    .Some(out)
+}
+
+/// A command line of Windows holds 32,767 letters, with the path of the program.
+priv const LONGEST_LINE: u64 = 30_000
+
+pub fn check_length(words: Vec<str>) fails { commands.Refused } {
+    let n: u64 = 0
+    for w in words { n += w.len() + 3 }
+    if n > LONGEST_LINE { fail commands.Refused { why: "this is too much for one call: $n letters of at most $LONGEST_LINE. Ask for fewer addresses at once" } }
+}
+
+/// The words as somebody would write them in a shell.
+priv fn line(words: Vec<str>) -> str {
+    let out = "hemo"
+    for w in words {
+        let plain = !w.is_empty()
+        for i in 0..w.len() { let b = w.byte(i); plain = plain && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '=' || b == '.' || b == ',' || b == '/' || b == ':') }
+        out.push(if plain { " $w" } else { " '${w.replace("'", "'\\''")}'" })
+    }
+    out
+}

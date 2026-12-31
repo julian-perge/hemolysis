@@ -1,0 +1,64 @@
+namespace commands.dec
+
+pub fn all() -> Vec<commands.Command> {
+    [commands.Command {
+        name: "dec"
+        help: "the C of functions"
+        when: "Use it first to read what a function does. For the exact instructions, use dis."
+        params: [
+            commands.at()
+            commands.Param { name: "bare", kind: .Flag, help: "print only the C, without the line about the function" }
+        ]
+        inputs: [.Facts, .Processor]
+        more: """
+            The C is what the decompiler of Ghidra prints. An address inside a function gives that function. The line before the C has the size, the
+            number of lines of the C and the callers. A caller with (data) only names the function and does not call it.
+            The shell never cuts the answer.
+
+              hemo dec 0x000974E0
+              // 0x000974E0 SetLoadBarProgress 139 bytes, 32 lines, callers 0x000E6330 0x000E7210 0x000E7C00
+
+              void __thiscall SetLoadBarProgress(int param_1,float param_2)
+              ...
+
+            When the engine has no C for a function, its reason is printed and the exit code is 3. The first call for a game takes some
+            seconds: hemo info.
+            """
+        answer: dec
+    }]
+}
+
+@derive(std.Json)
+priv struct Code { at: str, function: str, name: str, size: u64, callers: Option<Vec<str>>, code: str }
+
+pub fn dec(g: commands.Game, a: commands.Args) -> commands.Answer {
+    let out = commands.Answer.whole(a)
+    let p: view project.Project = match g.facts { .Ok(p) => p, .Err(why) => { out.failed("the facts about the code", why); return out } }
+    let e = match try g.engine(p) { .Ok(e) => e, .Err(x) => { out.failed("the engine", x.why); return out } }
+    for at in a.texts("at") {
+        let v: u32 = match g.find(at) { .Ok(v) => v, .Err(why) => { out.nothing(at, why); continue } }
+        let .Some(entry) = p.code.holder(v.to_u64()) else { out.nothing(at, commands.no_function(p, v)); continue }
+        let .Some(f) = p.function(entry) else { out.nothing(at, commands.no_function(p, v)); continue }
+        let code = e.c(p, entry) catch { program.engine.Failed { why } => { out.failed(at, "the engine gives no C: $why"); continue } }
+        let callers = g.callers(entry)
+        let size: u64 = 0
+        for s in f.body { size += s.last - s.first + 1 }
+        if a.json {
+            let names: Option<Vec<str>> = if callers is .Some(list) { .Some([commands.address(c.function) for c in list]) } else { .None }
+            out.line(std.json.encode(Code { at: at.clone(), function: commands.address(entry.to_u32()), name: f.name.clone(), size, callers: names, code }))
+            continue
+        }
+        if !a.has("bare") {
+            let inside = if v.to_u64() == entry { "" } else { ", with ${commands.address(v)} in it" }
+            out.line("// ${commands.address(entry.to_u32())} ${f.name} $size bytes$inside, ${code.lines().len()} lines, ${callers_text(callers)}")
+        }
+        out.text(code)
+    }
+    out
+}
+
+priv fn callers_text(callers: Option<Vec<commands.Caller>>) -> str {
+    let .Some(list) = callers else { return "callers unknown" }
+    if list.is_empty() { return "no callers" }
+    "callers ${std.text.join(["${commands.address(c.function)}${if c.calls { "" } else { "(data)" }}" for c in list], " ")}"
+}

@@ -1,0 +1,34 @@
+/// The memory of this computer, which says how many heavy jobs it takes. std has no call for it.
+namespace memory
+
+/// MEMORYSTATUSEX, of which only the total counts.
+@repr(C)
+@derive(Copy)
+priv struct Status {
+    length: u32 = 64
+    load: u32 = 0
+    total: u64 = 0
+    others: [u64; 6] = [0; 6]
+}
+
+pub extern service Machine {
+    fn windows_memory(mut status: Status) -> i32 = "GlobalMemoryStatusEx"
+    fn mac_value(name: std.ffi.CStr, mut value: u64, mut length: u64, new: u64, new_length: u64) -> i32 = "sysctlbyname"
+    fn windows_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes"
+    fn mac_host() -> u32 = "mach_host_self"
+    fn mac_statistics(host: u32, kind: i32, @ptr mut ticks: [u32], mut count: u32) -> i32 = "host_statistics"
+}
+
+/// The bytes of memory of this computer, or 0 when the system does not say.
+pub fn bytes() -> u64 needs { Machine } {
+    if std.os.target() is .Windows {
+        let status = Status {}
+        return if Machine.windows_memory(mut status) != 0 { status.total } else { 0 }
+    }
+    if std.os.target() is .MacOs {
+        let total: u64 = 0
+        let length: u64 = 8
+        return if Machine.mac_value(c"hw.memsize", mut total, mut length, 0, 0) == 0 { total } else { 0 }
+    }
+    0
+}

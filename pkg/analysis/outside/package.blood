@@ -1,0 +1,10 @@
+Package {
+    name: "analysis.outside"
+    caps: [.Process]
+    deps: [
+        Dep { name: "analysis" }, Dep { name: "analysis.body" }, Dep { name: "analysis.constant" }, Dep { name: "analysis.data" }, Dep { name: "analysis.operand" }, Dep { name: "analysis.values" }
+        Dep { name: "analysis.switches", caps: [.Process] }, Dep { name: "listing" }, Dep { name: "sleigh" }, Dep { name: "ir" }, Dep { name: "program" }, Dep { name: "program.engine", caps: [.Process] }
+    ]
+    test_deps: [Dep { name: "builtin", caps: [.Fs] }]
+    test_caps: [.Fs, .Process, .Scheduler]
+}

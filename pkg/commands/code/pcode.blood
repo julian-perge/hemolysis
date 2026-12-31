@@ -1,0 +1,96 @@
+namespace commands.code
+
+priv fn pcode_command() -> commands.Command {
+    commands.Command {
+        name: "pcode"
+        help: "the p-code of functions, before or after the decompiler works on it"
+        when: "Use it only when the C of dec is in doubt. It is long."
+        params: [commands.at(), commands.Param { name: "high", kind: .Flag, help: "the p-code after all passes of the decompiler" }]
+        inputs: [.Facts, .Processor]
+        more: """
+            P-code is what the decompiler reads in place of instructions. An address inside a function gives that function. Code that is in no function
+            gives the one instruction at AT. The shell never cuts the answer.
+
+              hemo pcode 0x00011010
+              0x00011010 FUN_00011010 2 instructions
+              00011010  MOV EAX,dword ptr [ESP + 0x8]
+                unique:7600:4 = INT_ADD const:8:4 ESP
+                unique:17200:4 = LOAD ram unique:7600:4
+                EAX = COPY unique:17200:4
+              ...
+
+            A place is a register, or SPACE:OFFSET:BYTES. With --json each instruction has its p-code in the short form of the comparison tables: the
+            number of the operation, the output or "-" and the inputs, with the first letter of each space.
+            """
+        answer: pcode
+    }
+}
+
+@derive(std.Json)
+priv struct Raw { address: str, text: str, pcode: str }
+@derive(std.Json)
+priv struct Pcode { at: str, function: Option<str>, name: Option<str>, @std.Json(omit_empty) instructions: Option<Vec<Raw>>, @std.Json(omit_empty) high: Option<str> }
+
+priv fn pcode(g: commands.Game, a: commands.Args) -> commands.Answer {
+    let out = commands.Answer.whole(a)
+    let p: view project.Project = match g.facts { .Ok(p) => p, .Err(why) => { out.failed(NO_CODE, why); return out } }
+    let env: view ir.Env = match g.processor { .Ok(e) => e, .Err(why) => { out.failed("the processor", why); return out } }
+    if a.has("high") { high(g, p, a, mut out); return out }
+    let (memory, decoder, known) = (xbe.listing.image(g.sources.image), listing.Decoder.of(env), p.code.instructions.clone())
+    for at in a.texts("at") {
+        let v: u64 = match g.find(at) { .Ok(v) => v.to_u64(), .Err(why) => { out.nothing(at, why); continue } }
+        let places: Vec<u64> = []
+        let entry = p.code.holder(v)
+        if entry is .Some(e) { for s in body_of(p, e) { for i in known.position(s.first)..known.position(s.last + 1) { places.push(known.address(i)) } } } else if known.at(v) is .Some(_) { places.push(v) }
+        if places.is_empty() { out.nothing(at, commands.no_function(p, v.to_u32())); continue }
+        let (rows, text) = (Vec<Raw>.new(), "")
+        for x in places {
+            let i = decoder.at(env.code[0], memory, x) catch { b => { out.partly(at, b.text()); continue } }
+            if a.json {
+                let o = std.bytes.Bytes.new()
+                listing.push_pcode(env.code[0], i.pcode, mut o)
+                rows.push(Raw { address: address(x), text: i.text.clone(), pcode: std.text.from_utf8_lossy(o) })
+            } else { text.push("${hex8(x)}  ${i.text}\n"); push_operations(env, i.pcode, mut text) }
+        }
+        let function: Option<str> = if entry is .Some(e) { .Some(address(e)) } else { .None }
+        let name = holder_name(p, v)
+        if a.json { out.line(std.json.encode(Pcode { at: at.clone(), function, name, instructions: .Some(move rows), high: .None })); continue }
+        out.line("${function ?? address(v)} ${name ?? "in no function,"} ${places.len()} instruction${if places.len() == 1 { "" } else { "s" }}")
+        out.text(text)
+    }
+    out
+}
+
+priv fn push_operations(env: ir.Env, p: sleigh.Pcode, mut out: str) {
+    for op in p.ops {
+        out.push("  ")
+        let outs = op.outs.to_u32()
+        for k in 0..outs + op.ins.to_u32() {
+            let v = p.vars[op.first + k]
+            if k == outs { out.push("${num.op_name(op.code)}") }
+            if k >= outs { out.push(" ") }
+            // The first input of LOAD and STORE is a space.
+            if (op.code == num.LOAD || op.code == num.STORE) && k == outs { out.push(env.code[0].spaces[v.offset].name) } else { push_place(env, v, mut out) }
+            if k < outs { out.push(" = ") }
+        }
+        if op.ins == 0 { out.push(if op.code == 0 { "nothing" } else { num.op_name(op.code) }) }
+        out.push("\n")
+    }
+}
+priv fn push_place(env: ir.Env, v: sleigh.Var, mut out: str) {
+    if symbols.push_register(mut out, env.arch.machine, proto.Addr { space: v.space, offset: v.offset }, v.size.to_i32()) { return }
+    out.push("${env.code[0].spaces[v.space].name}:${std.text.fmt_hex_u64(v.offset, 1)}:${v.size}")
+}
+
+priv fn high(g: commands.Game, p: project.Project, a: commands.Args, mut out: commands.Answer) {
+    let e = match try g.engine(p) { .Ok(e) => e, .Err(x) => { out.failed("the engine", x.why); return } }
+    for at in a.texts("at") {
+        let v: u64 = match g.find(at) { .Ok(v) => v.to_u64(), .Err(why) => { out.nothing(at, why); continue } }
+        let .Some(entry) = p.code.holder(v) else { out.nothing(at, commands.no_function(p, v.to_u32())); continue }
+        let text = e.high(p, entry) catch { program.engine.Failed { why } => { out.failed(at, "the engine gives no p-code: $why"); continue } }
+        let name = p.function_name(entry)
+        if a.json { out.line(std.json.encode(Pcode { at: at.clone(), function: .Some(address(entry)), name: .Some(name), instructions: .None, high: .Some(text) })); continue }
+        out.line("${address(entry)} $name")
+        out.text(text)
+    }
+}

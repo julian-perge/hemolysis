@@ -1,0 +1,11 @@
+--- a/pkg/decomp/decompiler.blood
++++ b/pkg/decomp/decompiler.blood
+@@ -137,6 +137,8 @@
+ /// The first part of `run`: an empty function at an address, named as the program does, or `FUN_` and its address. Whoever wants to say
+ /// more about the function changes `fd` after this.
+ pub fn Decompiler.begin<W: ir.Watch>(mut d: Decompiler<W>, env: ir.Env, at: u64) fails { ir.Lowlevel } {
++    // hemo prints Ghidra's C, whichever way a switch was turned on.
++    if (env.options.better != ir.Better {}) { fail ir.Lowlevel { why: "an improvement over Ghidra is switched on" } }
+     d.fd.now.reset()
+     d.fd.now.roomy = env.options.better.long_blocks
+     d.fd.now.most_held = d.most_held

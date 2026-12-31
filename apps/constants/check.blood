@@ -1,0 +1,273 @@
+namespace constants
+
+pub struct Check { root: str, reference: str, check: str, list: str, out: str, planted: u64 = 0, passes: bool = true }
+
+pub fn Check.wrong(mut c: Check, text: str) needs { std.sys.Stdio } fails { kit.Problem } { c.passes = false; kit.say("NOT EQUAL: $text")? }
+pub fn Check.planted(mut c: Check, is_found: bool, what: str) needs { std.sys.Stdio } fails { kit.Problem } {
+    if is_found { c.planted += 1; kit.say("planted, found: $what")? } else { c.passes = false; kit.say("planted, NOT FOUND: $what")? }
+}
+pub fn Check.rows(c: Check, path: str) -> Vec<check.Listed> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    check.parse_list(path, kit.files.read_text(path)?) catch { check.Stop { why, .. } => fail kit.problem(why), _ => ? }
+}
+
+pub struct Part { set: str, folder: str, known: Known, evidence: Option<Evidence> = .None }
+pub fn Part.reasons(p: Part, rows: Vec<check.Listed>) -> Vec<check.Listed> fails { kit.Problem } {
+    try {
+        let out = with_reasons(p.known, p.set, rows)?
+        if p.evidence is .Some(e) { with_reasons_about_functions(e, out)? } else { out }
+    } catch { Wrong { why } => fail kit.problem(why) }
+}
+
+priv fn is_known_row(set: str, line: str) -> bool {
+    let w = line.split("\t")
+    set == OWN || !w[1].starts_with("Stack") && !(w[3] == "COMPUTED_JUMP" && w[2] == "-1" && !w[1].contains(":"))
+}
+priv fn text_lines(lines: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for l in lines { out.push_str(l); out.push_byte('\n') }
+    out
+}
+
+priv fn merged_ranges(files: Vec<str>) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let all: Vec<(str, str)> = []
+    for path in files { for l in kit.files.read_text(path)?.lines() {
+        let w = l.split("\t")
+        if w[0].contains(":") { continue }
+        for r in w[4].split(",") { let x = r.split("-"); if x.len() == 2 { all.push((x[0].clone(), x[1].clone())) } }
+    } }
+    all.sort()
+    let out: Vec<(str, str)> = []
+    for r in all {
+        let n = out.len()
+        if n > 0 && r.0 <= out[n - 1].1 { if r.1 > out[n - 1].1 { out[n - 1].1 = r.1.clone() } } else { out.push(r.clone()) }
+    }
+    out
+}
+priv fn is_inside(ranges: Vec<(str, str)>, at: str) -> bool {
+    let i = program.position(ranges.len(), 1) { k => if ranges[k].0 <= at { 0 } else { 1 } }
+    i > 0 && at <= ranges[i - 1].1
+}
+
+priv fn is_tested_here(set: str, ranges: Vec<(str, str)>, theirs: Vec<(str, str)>, d: check.Listed) -> bool {
+    if d.set != set { return false }
+    if set == INPUT { return true }
+    let at = d.key.split("|")[0].clone()
+    match d.table {
+        "c" | "program" | "data" | "strings" | "string-refs" | "variables" => false,
+        "references" => is_inside(ranges, at) && !d.key.contains("|Stack["),
+        "instructions" => is_inside(theirs, at),
+        _ => d.what != "frame",
+    }
+}
+
+pub fn Check.compared(c: Check, p: Part, rows: str, list: str, update: bool) -> std.sys.Output needs { std.sys.Process } fails { kit.Problem } {
+    let words: Vec<str> = [c.check.clone(), "table", "references", rows.clone(), "--reference", "${p.folder}/m0", "--rows", "inside", "--set", p.set.clone(), "--differences", list.clone()]
+    if p.set != OWN { words.append_move(["--where", "source=ANALYSIS"]) }
+    if update { words.push("--update") }
+    kit.run.output_in(words, c.root)?
+}
+
+pub fn Check.write_references(c: Check, facts: str, tables: str, out: str, more: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let words: Vec<str> = ["${c.reference}/default.xbe", facts.clone(), tables.clone(), "${c.reference}/c4/jumps.tsv", out.clone(), "numbers=$out.numbers"]
+    for w in more { words.push(w.clone()) }
+    write(words) catch { Wrong { why } => fail kit.problem(why), std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }
+}
+
+priv fn seconds_since(start: u64) -> str needs { std.sys.Clock } { std.text.fmt_f64_fixed((std.sys.Clock.now() - start).to_f64() / 1e9, 2) }
+
+pub fn Check.part(c: Check, set: str, facts: str, less: Option<str>) -> Part needs { std.sys.Host } fails { kit.Problem } {
+    let folder = "${c.out}/$set"
+    let (m0, functions) = ("${c.reference}/m0", "$facts/functions.tsv")
+    if set == OWN {
+        let body = std.text.join(["${r.0}-${r.1}," for r in merged_ranges(["$m0/functions.tsv", functions.clone()])?], "")
+        kit.files.write("$folder/m0/functions.tsv", std.bytes.of_str("00000000\tall\tGlobal\tDEFAULT\t$body${"\t-".repeat(12)}\n"))?
+    } else { kit.files.write("$folder/m0/functions.tsv", kit.files.read("$m0/functions.tsv")?)? }
+    for (from, to) in [("$m0/references.tsv", "$folder/m0/references.tsv"), ("$folder/ours", "$folder/rows")] {
+        kit.files.write(to, text_lines([l.clone() for l in kit.files.read_text(from)?.lines() if is_known_row(set, l)]))?
+    }
+    try {
+        Part { set: set.clone(), folder: folder.clone(), known: known(c.reference, functions, "$folder/ours.numbers", less)?, evidence: if set == OWN { .Some(evidence(c.reference, facts)?) } else { .None } }
+    } catch { Wrong { why } => fail kit.problem(why), std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }
+}
+
+pub fn Check.update(c: Check, p: Part) needs { std.sys.Host } fails { kit.Problem } {
+    let _ = c.compared(p, "${p.folder}/rows", c.list, true)?
+    kit.files.write(c.list, std.bytes.of_str(check.list_text(p.reasons(c.rows(c.list)?)?)))?
+}
+
+pub fn Check.reasons_hold(mut c: Check, p: Part, functions: str) needs { std.sys.Host } fails { kit.Problem } {
+    let theirs = "${c.reference}/m0/functions.tsv"
+    let (ranges, their_ranges) = (merged_ranges([theirs.clone(), functions.clone()])?, merged_ranges([theirs])?)
+    let listed = c.rows(c.list)?
+    let (wrong, tested): (Vec<check.Listed>, Vec<u64>) = (listed.clone(), [])
+    for i in 0..wrong.len() {
+        if !is_tested_here(p.set, ranges, their_ranges, wrong[i]) { continue }
+        wrong[i].reason = "wrong"
+        wrong[i].evidence = "a wrong reason"
+        tested.push(i)
+    }
+    let again = p.reasons(wrong)?
+    let bad = [i for i in 0..listed.len() if again[i].reason != listed[i].reason || again[i].evidence != listed[i].evidence]
+    for i in bad.slice(0, std.num.min(bad.len(), 8)) { c.wrong("the reason of ${listed[i].name()}, set ${p.set}, is '${listed[i].reason}: ${listed[i].evidence}' in the list, and the log and the runs say '${again[i].reason}: ${again[i].evidence}'")? }
+    if bad.len() > 8 { c.wrong("${bad.len() - 8} more reasons are not what the log and the runs say")? }
+    c.planted(bad.is_empty() && !tested.is_empty(), "a wrong reason in each of ${tested.len()} rows of set ${p.set}")?
+    let kinds: Map<str, u64> = Map.new()
+    for i in tested {
+        let kind = "${listed[i].table} ${listed[i].what}"
+        let count = (kinds.lookup(kind) ?? 0) + 1
+        kinds.insert(kind, count)
+    }
+    kit.say("tested in set ${p.set}: ${std.text.join(["$kind ${kinds.lookup(kind) ?? 0}" for kind in kinds.keys_view()], ", ")}")?
+}
+
+priv struct Marks { count: u64 = 0, wrong: Vec<str> = [] }
+priv fn marks(k: Known, numbers: Set<str>, rows: Vec<str>) -> Marks {
+    let m = Marks { count: numbers.len() }
+    for l in rows {
+        let w = l.split("\t")
+        if w[4] != "ANALYSIS" { continue }
+        let key = key_of(w)
+        let is_wrong = if numbers.contains(key) { !k.from_numbers.contains(key) && k.from_values.contains(key) } else { k.from_numbers.contains(key) }
+        if is_wrong { m.wrong.push(key) }
+    }
+    m
+}
+
+pub fn Check.marks_hold(mut c: Check, p: Part) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kit.Problem } {
+    let rows = kit.files.read_text("${p.folder}/rows")?.lines()
+    let numbers: Set<str> = Set.new()
+    for l in kit.files.read_text("${p.folder}/ours.numbers")?.lines() { let _ = numbers.insert(key_of(l.split("\t"))) }
+    let m = marks(p.known, numbers, rows)
+    kit.say("${m.count} plain numbers, ${m.wrong.len()} wrong marks")?
+    if m.count == 0 || !m.wrong.is_empty() { c.wrong("wrong marks: ${std.text.join(m.wrong.slice(0, std.num.min(m.wrong.len(), 8)), ", ")}")? }
+
+    let pointers: Set<str> = Set.new()
+    for l in rows { let w = l.split("\t"); if w[3] == "DATA" && w[4] == "ANALYSIS" { let _ = pointers.insert(key_of(w)) } }
+    let all_marked = marks(p.known, pointers, rows)
+    c.planted(!all_marked.wrong.is_empty(), "every pointer is a plain number, ${all_marked.count} plain numbers, ${all_marked.wrong.len()} wrong marks")?
+    let first = numbers.items_view()[0].clone()
+    let _ = numbers.remove(first)
+    let one_lost = marks(p.known, numbers, rows)
+    c.planted(one_lost.wrong == ([first.clone()]), "a lost mark at $first")?
+}
+
+pub fn Check.equal_rows_get_no_reason(mut c: Check, p: Part) needs { std.sys.Host } fails { kit.Problem } {
+    let (list, rows) = ("${p.folder}/taken.list", "${p.folder}/one-row")
+    kit.files.write(list, kit.files.read(c.list)?)?
+    kit.files.write(rows, text_lines([kit.files.read_text("${p.folder}/rows")?.lines()[0].clone()]))?
+    let _ = c.compared(p, rows, list, true)?
+    let known: Set<str> = Set.new()
+    for d in c.rows(c.list)? { if d.table == "references" && d.set == p.set && d.what != "extra" { let _ = known.insert(d.key.clone()) } }
+    let (count, bad): (u64, Vec<str>) = (0, [])
+    for d in p.reasons(c.rows(list)?)? {
+        if d.table != "references" || d.set != p.set || d.what == "extra" || known.contains(d.key) { continue }
+        count += 1
+        if d.reason != "" { bad.push("${d.name()} ${d.reason}: ${d.evidence}") }
+    }
+    for row in bad.slice(0, std.num.min(bad.len(), 8)) { kit.say("a reason for a row that was only taken away: $row")? }
+    c.planted(count > 0 && bad.is_empty(), "without $count rows of set ${p.set} that are equal, and ${bad.len()} of them get a reason")?
+}
+
+pub fn Check.wrong_call_is_named(mut c: Check, p: Part, what: str, difference: str, change: fn(Vec<str>) -> Vec<str>) needs { std.sys.Host } fails { kit.Problem } {
+    let rows = kit.files.read_text("${p.folder}/rows")?.lines()
+    let .Some(i) = rows.find_index({ l => l.split("\t")[3] == "UNCONDITIONAL_CALL" }) else { fail kit.problem("our references have no call") }
+    let key = key_of(rows[i].split("\t"))
+    let new = change(rows[i].split("\t"))
+    if new.is_empty() { let _ = rows.remove(i) ?? "" } else { rows[i] = std.text.join(new, "\t") }
+    kit.files.write("${p.folder}/planted", text_lines(rows))?
+    let said = c.compared(p, "${p.folder}/planted", c.list, false)?
+    let row = "not listed: references/$key $difference"
+    c.planted(said.status is .Code(1) && said.stdout.lines().contains(row), "$what, $row")?
+}
+
+pub fn Check.holds(mut c: Check, p: Part, functions: str, update: bool) needs { std.sys.Host } fails { kit.Problem } {
+    if update { c.update(p)? }
+    let said = c.compared(p, "${p.folder}/rows", c.list, false)?
+    kit.say("${said.stdout}${said.stderr}".trim())?
+    if !(said.status is .Code(0)) || !said.stdout.starts_with("references, set ${p.set}, rows inside functions") { c.wrong("the references of set ${p.set}, check ended with ${said.status}")? }
+    c.reasons_hold(p, functions)?
+    c.marks_hold(p)?
+    c.equal_rows_get_no_reason(p)?
+}
+
+priv struct Run { facts: str, tables: str, more: Vec<str> = [] }
+pub fn Check.changed_fact_is_seen(mut c: Check, what: str, from: str, clean: str, run: Run) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let planted = "${c.out}/planted"
+    c.write_references(run.facts, run.tables, planted, run.more)?
+    let (before, after) = (marked_rows(clean)?, marked_rows(planted)?)
+    let changed = [l.clone() for l in before.items_view() if !after.contains(l)]
+    for l in after.items_view() { if !before.contains(l) { changed.push(l.clone()) } }
+    c.planted(changed.any { l => l.starts_with("$from\t") }, "$what, ${changed.len()} rows with $from")?
+}
+priv fn marked_rows(path: str) -> Set<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let (numbers, out): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for l in kit.files.read_text("$path.numbers")?.lines() { let _ = numbers.insert(l.clone()) }
+    for l in kit.files.read_text(path)?.lines() { let _ = out.insert(if numbers.contains(l) { "$l\tplain" } else { l.clone() }) }
+    out
+}
+
+priv struct Edit { old: str, new: str }
+priv fn with_changed_line(text: str, start: str, edit: Edit) -> std.bytes.Bytes fails { kit.Problem } {
+    let lines = text.lines()
+    let .Some(i) = lines.find_index({ l => l.starts_with(start) && l.contains(edit.old) }) else { fail kit.problem("no line starts with '$start' and has '${edit.old}'") }
+    lines[i] = lines[i].replace(edit.old, edit.new)
+    text_lines(lines)
+}
+
+pub fn Check.wrong_facts_are_seen(mut c: Check, clean: str) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let (m0, tables) = ("${c.reference}/m0", "${c.out}/tables")
+    let facts = "$m0/program.txt"
+    kit.files.write("$tables/instructions.tsv", kit.files.read("$m0/instructions.tsv")?)?
+    let functions = kit.files.read_text("$m0/functions.tsv")?
+    kit.files.write("$tables/functions.tsv", with_changed_line(functions, "0012a7e0\t", Edit { old: "\tpurge=0\t", new: "\tpurge=4\t" })?)?
+    c.changed_fact_is_seen("purge of 0012a7e0", "0005ed8b", clean, Run { facts: facts.clone(), tables: tables.clone() })?
+    kit.files.write("$tables/functions.tsv", with_changed_line(functions, "0021e99b\t", Edit { old: "\tfixup=security_check_cookie\t", new: "\tfixup=null\t" })?)?
+    c.changed_fact_is_seen("no fixup for 0021e99b", "001db22d", clean, Run { facts: facts.clone(), tables: tables.clone() })?
+    let (untrusting, constant_data) = ("${c.out}/untrusting", "${c.out}/program.txt")
+    kit.files.write(constant_data, with_changed_line(kit.files.read_text(facts)?, "block\t003083a0\t", Edit { old: "rwx", new: "r-x" })?)?
+    c.write_references(facts, m0, untrusting, ["trust=no"])?
+    c.changed_fact_is_seen("constant .data, with trust=no", "000707c0", untrusting, Run { facts: constant_data, tables: m0, more: ["trust=no"] })?
+}
+
+pub fn Check.with_ghidras_facts(mut c: Check, update: bool) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let (m0, ours, one) = ("${c.reference}/m0", "${c.out}/$INPUT/ours", "${c.out}/one")
+    let facts = "$m0/program.txt"
+    std.sys.Fs.make_dir_all("${c.out}/$INPUT") catch { std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }
+    let start = std.sys.Clock.now()
+    c.write_references(facts, m0, ours, [])?
+    kit.say("default.xbe, all cores: ${seconds_since(start)} s")?
+    let start_of_one = std.sys.Clock.now()
+    provide { std.tasks.Tasks.Deterministic } { c.write_references(facts, m0, one, ["threads=1"])? }
+    kit.say("default.xbe, one thread: ${seconds_since(start_of_one)} s")?
+    if kit.files.read(ours)?.view_of() != kit.files.read(one)?.view_of() { c.wrong("one thread writes other references than all cores")? }
+    let less = "${c.out}/less"
+    c.write_references(facts, m0, ours, ["less=$less"])?
+    let p = c.part(INPUT, m0, .Some(less))?
+    c.holds(p, "$m0/functions.tsv", update)?
+    c.wrong_facts_are_seen(ours)?
+}
+
+pub fn Check.with_our_facts(mut c: Check, fact_tables: str, update: bool) needs { std.sys.Host } fails { kit.Problem } {
+    let (facts, folder) = ("${c.out}/facts", "${c.out}/$OWN")
+    let words: Vec<str> = [fact_tables.clone(), "tables", "${c.reference}/default.xbe", "${c.reference}/m0/symbols.txt", "games/bustinout", facts.clone()]
+    let made = kit.run.Start { words, folder: c.root.clone(), env: [("HEMO_CACHE", "off")] }.output()?
+    if !(made.status is .Code(0)) { fail kit.problem("fact_tables ended with ${made.status}: ${made.stderr.trim()}") }
+    kit.files.write("$folder/ours", kit.files.read("$facts/references.tsv")?)?
+    kit.files.write("$folder/ours.numbers", kit.files.read("$facts/numbers.tsv")?)?
+    let p = c.part(OWN, facts, .None)?
+    c.holds(p, "$facts/functions.tsv", update)?
+    c.wrong_call_is_named(p, "a lost reference", "lost", { _ => [] })?
+    c.wrong_call_is_named(p, "a wrong kind", "type", { cells => let new = cells.clone(); new[3] = "CONDITIONAL_CALL"; new })?
+}
+
+priv fn check_all(out: str, fact_tables: str, update: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let set = settings.here()
+    if set.problem != "" { fail kit.problem(set.problem) }
+    if kit.path.is_there(out) { fail kit.problem("$out is there already") }
+    let c = Check { root: set.root.clone(), reference: set.reference.value.clone(), check: "${set.root}/tools/bin/check", list: "${set.root}/docs/differences.tsv", out: out.replace("\\", "/") }
+    c.with_ghidras_facts(update)?
+    c.with_our_facts(fact_tables, update)?
+    if !c.passes { kit.say("NOT EQUAL, see above")?; return 1 }
+    kit.say("the references from values, and all about functions, symbols and imports, are Ghidra's or listed with a reason that holds, and ${c.planted} planted errors are found")?
+    0
+}

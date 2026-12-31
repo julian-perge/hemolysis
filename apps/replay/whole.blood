@@ -1,0 +1,351 @@
+namespace replay
+
+priv struct Pair { name: str, sides: Vec<Vec<Row>> = [], got: Vec<str> = [] }
+
+// CreateProcess of Windows takes 32,767 characters: https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw
+priv const ADDRESSES_IN_ONE_CALL: u64 = 3_500
+
+priv struct Hemo { path: str, jobs: u64, env: Vec<str> }
+
+priv fn Hemo.lines(h: Hemo, line: str, addresses: Vec<u64>) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let runs: Vec<std.sys.Command> = []
+    let at: u64 = 0
+    loop {
+        let c = std.sys.command(h.path)
+        c.args = words(line)
+        c.env = .Some(h.env.clone())
+        for i in at..std.num.min(at + ADDRESSES_IN_ONE_CALL, addresses.len()) { c.args.push("0x${std.text.fmt_hex_u64_upper(addresses[i], 1)}") }
+        c.args.push("--json")
+        runs.push(move c)
+        at += ADDRESSES_IN_ONE_CALL
+        if at >= addresses.len() { break }
+    }
+    let out: Vec<str> = []
+    for o in std.sys.run_batch(runs, h.jobs)? {
+        if o.status is .Code(2) { fail Unreadable { why: "hemo $line is refused: ${last_line(o.stderr)}" } }
+        if o.status is .Code(0) { out.append_move(o.stdout.lines()); continue }
+        std.sys.Stdio.eprintln("hemo $line does not answer everything: ${last_line(o.stderr)}")
+        out.append_move(answered(o.stdout.lines())?)
+    }
+    out
+}
+pub fn answered(lines: Vec<str>) -> Vec<str> fails { Unreadable } {
+    let out: Vec<str> = []
+    for l in lines {
+        let v = std.json.Value.parse(l) catch { std.json.Bad { .. } => fail Unreadable { why: "hemo prints no JSON: ${check.excerpt(l, 0)}" } }
+        if v.get_view("error") is .None || v.get_view("instructions") is .Some(_) { out.push(l.clone()) }
+    }
+    out
+}
+priv fn last_line(text: str) -> str { let all = text.trim().lines(); if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+@derive(std.Json)
+priv struct Line { address: str, text: str, bytes: Option<str> = .None, mark: Option<str> = .None, pcode: Option<str> = .None }
+@derive(std.Json)
+priv struct Lines { function: Option<str>, name: Option<str>, instructions: Vec<Line> }
+@derive(std.Json)
+priv struct Ref { from: Option<str> = .None, to: Option<str> = .None, r#type: str, function: Option<str> = .None, operand: Option<u64>, source: str, primary: bool, offset: Option<i64> = .None }
+@derive(std.Json)
+priv struct Refs { address: str, refs: Vec<Ref> }
+@derive(std.Json)
+priv struct FunctionLine { address: str, name: str, size: u64, target: Option<str>, tier: Option<str> }
+@derive(std.Json)
+priv struct Shown { address: str, text: str, r#type: Option<str> = .None, size: Option<u64> = .None, function: Option<str> = .None }
+@derive(std.Json)
+priv struct Hit { address: str, function: Option<str>, text: Option<str> = .None }
+
+priv fn decoded<T: std.Json>(line: str) -> T fails { Unreadable } { std.json.decode<T>(line) catch { bad => fail Unreadable { why: "hemo prints ${check.excerpt(line, 0)}: ${bad.format()}" } } }
+
+priv fn as_in_tables(place: str) -> str { if place.starts_with("0x") { std.text.ascii_lower_str(place[2..].clone()) } else { std.text.ascii_lower_str(place).replace("external:", "EXTERNAL:").replace("stack[", "Stack[") } }
+
+priv fn known_code(h: Hemo, first: u64) -> Lines needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let all = h.lines("dis --bytes --around ${std.u32.MAX}", [first])?
+    if all.len() != 1 { fail Unreadable { why: "hemo dis --around gives ${all.len()} answers for one address" } }
+    decoded(all[0])?
+}
+priv const NO_FUNCTION: str = "in no function"
+priv fn known_pair(known: Lines, all: Vec<Model>) -> Pair {
+    let p = Pair { name: "instructions.tsv and all code that hemo knows" }
+    for m in all { p.sides.push(m.instruction_rows { at => if m.holder(at) is .Some(_) { "in ${m.holder_name(at)}" } else { NO_FUNCTION.clone() } }) }
+    for i in known.instructions { p.got.push("${i.address}\t${(i.bytes ?? "").len() / 2}\t${i.text}\t${i.mark ?? "in ${known.name ?? ""}"}") }
+    p
+}
+
+priv const NOT_IN_GHIDRA: str = "p-code that Ghidra does not have"
+
+priv fn instructions_pair(h: Hemo, all: Vec<Model>, known: Lines, pcode: Option<Map<u64, str>>) -> Pair needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let is_pcode = pcode.is_some()
+    let operations = pcode ?? Map.new()
+    let p = Pair { name: if is_pcode { "pcode.tsv" } else { "instructions.tsv" } }
+    for m in all { p.sides.push(m.instruction_rows { at =>
+        let who = if m.holder(at) is .Some(k) { "${shown_address(m.functions[k].at)} ${m.functions[k].name}" } else { NO_FUNCTION.clone() }
+        if is_pcode { "$who\t${operations.lookup(at) ?? NOT_IN_GHIDRA}" } else { who }
+    }) }
+    let ours: view Model = all[all.len() - 1]
+    let lengths: Map<u64, str> = Map.new()
+    let outside: Set<u64> = Set.new()
+    for i in ours.instructions { lengths.insert(i.at, i.length.clone()); if i.function is .None { let _ = outside.insert(i.at) } }
+    for i in known.instructions { if i.mark == .Some(NO_FUNCTION.clone()) { let _ = outside.insert(number_of(i.address)?) } }
+    for (line, addresses) in [(if is_pcode { "pcode" } else { "dis --bytes" }, [f.at for f in ours.functions]), (if is_pcode { "pcode" } else { "dis --bytes --len 1" }, outside.items())] {
+        for l in h.lines(line, addresses)? {
+            let x: Lines = decoded(l)?
+            let who = if x.function is .Some(f) { "$f ${x.name ?? ""}" } else { NO_FUNCTION.clone() }
+            for i in x.instructions {
+                let at = number_of(i.address)?
+                let length = if i.bytes is .Some(b) { "${b.len() / 2}" } else { lengths.lookup(at) ?? "" }
+                let mark = if i.mark is .Some(m) && !(x.function is .None && m == NO_FUNCTION) { " ($m)" } else { "" }
+                let shown = if i.pcode is .Some(o) { "\t${if operations.contains(at) { o } else { NOT_IN_GHIDRA.clone() }}" } else { "" }
+                p.got.push("${i.address}\t$length\t${i.text}\t$who$mark$shown")
+            }
+        }
+    }
+    p
+}
+
+priv fn operations(folder: str, ghidra: Model) -> Map<u64, str> needs { std.sys.Fs } fails { Unreadable } {
+    let rows = rows_of(folder, "pcode")?
+    if rows.len() != ghidra.instructions.len() { fail Unreadable { why: "instructions.tsv and pcode.tsv have not the same instructions" } }
+    let out: Map<u64, str> = Map.new()
+    for i in 0..rows.len() {
+        let (c, x): (view Vec<str>, view Instruction) = (rows[i], ghidra.instructions[i])
+        if number_of(c[0])? != x.at || c[1] != x.length || c[2] != x.text { fail Unreadable { why: "instructions.tsv and pcode.tsv differ at ${c[0]}" } }
+        out.insert(x.at, c[3].clone())
+    }
+    out
+}
+
+priv fn refs_pairs(h: Hemo, all: Vec<Model>) -> Vec<Pair> needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let (out, to) = (Pair { name: "references.tsv by the place that refers" }, Pair { name: "references.tsv by the place that is referred to" })
+    let image: view xbe.Image = all[0].image
+    let asked: Vec<u64> = []
+    for b in image.blocks { for at in b.start.to_u64()..b.start.to_u64() + b.size.to_u64() { asked.push(at) } }
+    let beyond: Set<u64> = Set.new()
+    for m in all {
+        let (rows, back): (Vec<Row>, Vec<Row>) = ([], [])
+        for r in m.references {
+            let text = std.text.join(r.cells, "\t")
+            let from = number_of(r.cells[0])?
+            for place in [r.cells[0].clone(), r.cells[1].clone()] { if is_in_memory(place) { let at = number_of(place)?; if image.block_at(at.to_u32()).is_none() { let _ = beyond.insert(at) } } }
+            if is_in_memory(r.cells[1]) { back.push(Row { text: "$text\t${m.holder_name(from)}", lines: joined(r.lines, m.moves(from)) }) }
+            rows.push(Row { text, lines: r.lines.clone() })
+        }
+        out.sides.push(move rows)
+        to.sides.push(move back)
+    }
+    asked.append_move(beyond.items())
+    for (line, back) in [("refs --from --limit 0", false), ("refs --limit 0", true)] {
+        for l in h.lines(line, asked)? {
+            if l.ends_with("\"refs\":[]}") { continue }
+            let x: Refs = decoded(l)?
+            for y in x.refs {
+                let place = as_in_tables(x.address)
+                let other = as_in_tables(if (if back { y.from.clone() } else { y.to.clone() }) is .Some(o) { o } else { "" })
+                let (a, b) = if back { (other, place) } else { (place, other) }
+                let operand = if y.operand is .Some(n) { "$n" } else { "-1" }
+                let row = "$a\t$b\t$operand\t${y.r#type}\t${y.source}\t${if y.primary { "primary" } else { "-" }}\t${if y.offset is .Some(n) { "offset=$n" } else { "-" }}"
+                if back { to.got.push("$row\t${y.function ?? "-"}") } else { out.got.push(row) }
+            }
+        }
+    }
+    [move out, move to]
+}
+
+priv fn func_pair(h: Hemo, all: Vec<Model>) -> Pair needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let p = Pair { name: "functions.tsv with the callers, callees and refs by references.tsv" }
+    for m in all {
+        let rows: Vec<Row> = []
+        for k in 0..m.functions.len() { for d in m.func(k) { if !d.fact.is_count() { rows.push(Row { text: "${shown_address(m.functions[k].at)} ${d.fact.text()}", lines: d.lines.clone() }) } } }
+        p.sides.push(move rows)
+    }
+    for l in h.lines("func --limit 0", [f.at for f in all[0].functions])? {
+        let .Facts(facts) = said(.Func, l)?.1 else { continue }
+        for f in facts { if !f.is_count() { p.got.push("${facts[0].value} ${f.text()}") } }
+    }
+    p
+}
+
+priv fn funcs_pair(h: Hemo, all: Vec<Model>, folder: str) -> Pair needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let p = Pair { name: "functions.tsv and the tiers of symbols.txt" }
+    let tiers: Map<u64, str> = Map.new()
+    for l in read("$folder/symbols.txt")?.lines() { let c = l.split("\t"); if c[1] == "function" { tiers.insert(number_of(c[0])?, c[4].clone()) } }
+    for m in all {
+        let rows: Vec<Row> = []
+        for f in m.functions {
+            let target = if f.thunk.starts_with("EXTERNAL:") {
+                let counted_from_1 = number_of(f.thunk[9..].clone())?
+                if counted_from_1 == 0 || counted_from_1 > m.image.imports.len() { fail Unreadable { why: "there is no import ${f.thunk}" } }
+                shown_address(m.image.imports[counted_from_1 - 1].address.to_u64())
+            } else if f.thunk == "-" { "-" } else { shown_address(number_of(f.thunk)?) }
+            rows.push(Row { text: "${shown_address(f.at)}\t${f.name}\t${f.size}\t$target\t${tiers.lookup(f.at) ?? "-"}", lines: f.lines.clone() })
+        }
+        p.sides.push(move rows)
+    }
+    for l in h.lines("funcs --limit 0", [])? {
+        let x: FunctionLine = decoded(l)?
+        p.got.push("${x.address}\t${x.name}\t${x.size}\t${x.target ?? "-"}\t${x.tier ?? "-"}")
+    }
+    p
+}
+
+priv fn cell_of(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        match c {
+            '\\' => out.push("\\\\"), '\n' => out.push("\\n"), '\t' => out.push("\\t"), '\r' => out.push("\\r"),
+            _ => if c >= ' ' && c < 127 { out.push_char(c) } else { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") },
+        }
+    }
+    out
+}
+priv fn strings_pairs(h: Hemo, models: Vec<Model>) -> Vec<Pair> needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let (all, used) = (Pair { name: "strings.tsv" }, Pair { name: "build/strings.tsv" })
+    for m in models {
+        all.sides.push([Row { text: std.text.join(r.cells, "\t"), lines: r.lines.clone() } for r in m.strings])
+        used.sides.push([Row { text: std.text.join(r.cells, "\t"), lines: r.lines.clone() } for r in m.used_strings])
+    }
+    for l in h.lines("strings --limit 0", [])? {
+        let x: Shown = decoded(l)?
+        all.got.push("${as_in_tables(x.address)}\t${x.size ?? 0}\t${x.r#type ?? ""}\t${cell_of(x.text)}")
+    }
+    for l in h.lines("strings --by-func --limit 0", [])? {
+        let x: Shown = decoded(l)?
+        used.got.push("${(x.function ?? "0x")[2..]}\t${x.address[2..]}\t${cell_of(x.text)}")
+    }
+    [move all, move used]
+}
+
+priv const INSTRUCTIONS: [(str, str); 5] = [("CALL", "+ 0x1b8]"), ("push", "EBP"), ("MOV", "FS:[0x0]"), ("RET", ""), ("JMP", "dword ptr [EAX*0x4")]
+priv const BYTES: [str; 5] = ["558BEC", "CC", "00000000", "48554400", OVER_THE_END_OF_THE_HEADERS]
+priv const OVER_THE_END_OF_THE_HEADERS: str = "0042C3CC"
+
+priv fn find_pairs(h: Hemo, all: Vec<Model>) -> Vec<Pair> needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let out: Vec<Pair> = []
+    for (mnemonic, operands) in INSTRUCTIONS {
+        let p = Pair { name: "find ins $mnemonic $operands" }
+        for m in all { p.sides.push([Row { text: d.fact.text(), lines: d.lines.clone() } for d in m.found(mnemonic, operands)]) }
+        for l in h.lines("find ins $mnemonic ${if operands.is_empty() { "" } else { "\"$operands\"" }} --limit 0", [])? {
+            let y: Hit = decoded(l)?
+            p.got.push("${y.address}: ${y.function ?? "-"} ${y.text ?? ""}")
+        }
+        out.push(move p)
+    }
+    let x: view xbe.Image = all[0].image
+    for hex in BYTES {
+        let p = Pair { name: "find bytes $hex" }
+        let bytes = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => fail Unreadable { why: "$hex is no bytes" } }
+        let places: Vec<u64> = []
+        for b in x.blocks { for at in b.start.to_u64()..b.start.to_u64() + x.stored(b).len() {
+            let k: u64 = 0
+            while k < bytes.len() && stored(x, at + k) == .Some(bytes[k]) { k += 1 }
+            if k == bytes.len() { places.push(at) }
+        } }
+        for m in all { p.sides.push([Row { text: "${shown_address(at)}\t${m.holder_name(at)}", lines: m.moves(at) } for at in places]) }
+        for l in h.lines("find bytes $hex --limit 0", [])? {
+            let y: Hit = decoded(l)?
+            p.got.push("${y.address}\t${y.function ?? "-"}")
+        }
+        out.push(move p)
+    }
+    out
+}
+priv fn stored(x: xbe.Image, at: u64) -> Option<u8> {
+    let .Some(b) = x.block_at(at.to_u32()) else { return .None }
+    let d = x.stored(b)
+    let i = at - b.start.to_u64()
+    if i < d.len() { .Some(d[i]) } else { .None }
+}
+
+/// The rows that only one side has, those of the reference with "<" in front of them and hemo's with ">".
+pub fn differences(move wanted: Vec<str>, move got: Vec<str>) -> Vec<str> {
+    wanted.sort()
+    got.sort()
+    let out: Vec<str> = []
+    let (i, k) = (0u64, 0u64)
+    while i < wanted.len() || k < got.len() {
+        if i < wanted.len() && k < got.len() && wanted[i] == got[k] { i += 1; k += 1; continue }
+        if k == got.len() || i < wanted.len() && wanted[i] < got[k] { out.push("< ${wanted[i]}"); i += 1 } else { out.push("> ${got[k]}"); k += 1 }
+    }
+    out
+}
+
+priv const ONLY_HEMO: str = "only hemo: "
+priv const ONLY_GHIDRA: str = "only Ghidra: "
+
+pub fn plant_in(mut got: Vec<str>, listed: Row, planted: Planted) {
+    let is_extra = listed.text.starts_with(ONLY_HEMO)
+    let row = listed.text[if is_extra { ONLY_HEMO.len() } else { ONLY_GHIDRA.len() }..].clone()
+    if is_extra { if got.find_index({ g => g == row }) is .Some(i) { let _ = try got.remove(i) } }
+    if planted == .ListedFact { got.push("${row}x") } else { if !is_extra { got.push(row) } }
+}
+
+priv fn compare_whole(r: Request, folder: str, list: Listed) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Unreadable, std.sys.IoError } {
+    let h = Hemo { path: r.hemo.clone(), jobs: r.jobs, env: environment(r) }
+    let all: view Vec<Model> = list.models
+    let good = true
+    for c in r.only {
+        let pairs: Vec<Pair> = match c.command {
+            .Dis => { let known = known_code(h, all[0].functions[0].at)?; [instructions_pair(h, all, known, .None)?, known_pair(known, all)] }
+            .Pcode => [instructions_pair(h, all, known_code(h, all[0].functions[0].at)?, .Some(operations(folder, all[0])?))?],
+            .Refs => refs_pairs(h, all)?,
+            .Func => [func_pair(h, all)?],
+            .Funcs => [funcs_pair(h, all, folder)?],
+            .Strings => strings_pairs(h, all)?,
+            .Find => find_pairs(h, all)?,
+            _ => fail Unreadable { why: "there is no comparison of ${c.name} with a whole table" },
+        }
+        let planted = if r.plant == c.name { r.planted } else { Planted.Nowhere }
+        for i in 0..pairs.len() {
+            let name = pairs[i].name.clone()
+            if planted == .FirstFact && i == 0 && pairs[i].got.len() > 0 { let k = pairs[i].got.len() / 2; pairs[i].got[k].push("x") }
+            if pairs[i].sides.len() == 1 {
+                let count = pairs[i].sides[0].len()
+                let rows = differences([w.text.clone() for w in pairs[i].sides[0]], pairs[i].got.clone())
+                if rows.is_empty() && count > 0 { say("${c.name}: $name, $count rows equal")?; continue }
+                good = false
+                say("${c.name}: $name, ${rows.len()} rows of one side only, of $count")?
+                for k in 0..std.num.min(rows.len(), if r.all { rows.len() } else { SHOWN }) { say("  ${check.excerpt(rows[k], 0)}")? }
+                continue
+            }
+            let found = judged(pairs[i].sides[0].clone(), pairs[i].sides[1].clone(), pairs[i].got.clone())
+            if (planted == .ListedFact || planted == .NoLongerDifferent) && !found.listed.is_empty() {
+                plant_in(mut pairs[i].got, found.listed[0], planted)
+                planted = .Nowhere
+                found = judged(pairs[i].sides[0].clone(), pairs[i].sides[1].clone(), pairs[i].got.clone())
+            }
+            let lines: Set<u64> = Set.new()
+            for x in found.listed { for n in x.lines { let _ = lines.insert(n) } }
+            say("${c.name}: $name, ${found.equal} rows equal, ${found.listed.len()} differ as ${lines.len()} rows of the list say, ${found.wrong.len()} different")?
+            for k in 0..std.num.min(found.wrong.len(), if r.all { found.wrong.len() } else { SHOWN }) { say("  ${check.excerpt(found.wrong[k], 0)}")? }
+            for k in 0..std.num.min(found.listed.len(), if r.all { found.listed.len() } else { SHOWN }) { say("  listed: ${list.with_names(found.listed[k])}")? }
+            if !found.wrong.is_empty() { good = false }
+            if r.set == OWN && r.plant.is_empty() {
+                let .Some(k) = OWN_ROWS[..].find_index({ x => x.0 == name }) else { say("  no count is fixed for this comparison")?; good = false; continue }
+                if (found.equal, found.listed.len()) != (OWN_ROWS[k].1, OWN_ROWS[k].2) { say("  the program has ${OWN_ROWS[k].1} equal and ${OWN_ROWS[k].2} listed rows for it")?; good = false }
+            }
+        }
+        if planted == .ListedFact || planted == .NoLongerDifferent { fail Unreadable { why: "no row of ${c.name} is listed, so there is nothing to plant" } }
+    }
+    if good { 0 } else { 1 }
+}
+
+priv const OWN_ROWS: [(str, u64, u64); 19] = [
+    ("instructions.tsv", 743_650, 3_096)
+    ("instructions.tsv and all code that hemo knows", 743_650, 3_096)
+    ("pcode.tsv", 743_650, 3_096)
+    ("references.tsv by the place that refers", 245_965, 8_920)
+    ("references.tsv by the place that is referred to", 173_522, 8_259)
+    ("functions.tsv with the callers, callees and refs by references.tsv", 304_226, 2_606)
+    ("functions.tsv and the tiers of symbols.txt", 21_731, 20)
+    ("strings.tsv", 1_982, 54)
+    ("build/strings.tsv", 3_560, 78)
+    ("find ins CALL + 0x1b8]", 154, 0)
+    ("find ins push EBP", 6_945, 1)
+    ("find ins MOV FS:[0x0]", 4_290, 0)
+    ("find ins RET ", 24_910, 31)
+    ("find ins JMP dword ptr [EAX*0x4", 202, 0)
+    ("find bytes 558BEC", 1_131, 0)
+    ("find bytes CC", 169_221, 0)
+    ("find bytes 00000000", 50_102, 0)
+    ("find bytes 48554400", 3, 0)
+    ("find bytes 0042C3CC", 1, 0)
+]

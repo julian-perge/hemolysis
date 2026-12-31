@@ -1,0 +1,5 @@
+Package {
+    name: "datatests"
+    entry: "datatests.main"
+    deps: [Dep { name: "ir" }, Dep { name: "script" }, Dep { name: "langs", caps: [.Fs] }]
+}

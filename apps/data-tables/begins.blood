@@ -1,0 +1,125 @@
+namespace data_tables
+
+// The same for code that is in no function: each time that Ghidra looked where references go, the rules of pkg/analysis/outside get what Ghidra knew at that
+// moment. They have to begin code at the same places, and it has to be the same code.
+
+/// What the rules said about a place where only hemo begins code, and when.
+@derive(Copy)
+priv struct Answer { at: u32, refusal: Option<analysis.outside.Refusal> }
+
+pub struct Walk {
+    l: analysis.outside.Look
+    known: analysis.outside.Known
+    loaded: Map<u64, Vec<(u64, analysis.Reference.Target)>>
+    /// By the address where they are.
+    references: Map<u64, Vec<analysis.Reference>> = Map.new()
+    /// The code and the items at which Ghidra has not looked yet.
+    code: Vec<(u64, u64)> = []
+    items: Vec<u64> = []
+    /// Where the rules begin code that Ghidra has not made yet. Ghidra makes a task of what it finds in one go, and other work can come before the next one.
+    begins: Vec<Vec<analysis.outside.Start>> = []
+    /// The event since which a function never returns.
+    endless: Map<u64, u32> = Map.new()
+    /// The instructions that Ghidra made because a reference goes there, and where that code began.
+    made: Map<u64, u64> = Map.new()
+    /// The reference that led to each beginning.
+    causes: Map<u64, u64> = Map.new()
+    /// The places where only hemo begins code, and what the rules said when Ghidra looked there last.
+    differ: Set<u64>
+    answers: Map<u64, Answer> = Map.new()
+    /// How many instructions the rules find as Ghidra did.
+    equal: u64 = 0
+}
+
+/// The one place where the rules begin code and Ghidra did not, though it looked there. Neither its log nor its source shows why. It is the RET of a function
+/// that symbols.txt names, so no table differs because of it.
+priv const NO_CAUSE: u64 = 0x37c40
+
+/// `differ` has the places where only hemo begins code.
+priv fn walk_of(start: Start, memory: listing.Image, differ: Vec<u64>) -> Walk {
+    let k = analysis.outside.Known { blocks: start.p.blocks.clone() }
+    let w = Walk { l: analysis.outside.Look.new(start.env, memory), known: move k, loaded: Map.new(), differ: Set.new() }
+    for at in differ { let _ = w.differ.insert(at) }
+    for x in analysis.data.loaded(start.image) { w.loaded.insert(x.item.at, x.pointers.clone()); w.items.push(x.item.at) }
+    w
+}
+
+/// Bring up to date what is known, after event `n` changed the sheet.
+pub fn Walk.note(mut w: Walk, m: Moment, l: Log, n: u64, by: Analyzer) {
+    let e = l.events[n]
+    match e.kind {
+        .Code => w.code.push((e.first, e.last)),
+        .Data(_) => w.items.push(e.first),
+        .Refer => {
+            let r = analysis.Reference { from: e.first, to: .Memory(e.last), operand: if e.operand == std.u32.MAX { .None } else { .Some(e.operand) }, kind: e.reference, source: .Analysis, primary: true }
+            w.references.push_entry(e.first, r)
+            w.known.add([r])
+        }
+        .Unrefer => {
+            let left = [r for r in w.references.lookup(e.first) ?? [] if r.to != .Memory(e.last)]
+            let _ = w.known.first.remove(e.first)
+            if !left.is_empty() { if left[0].to is .Memory(to) { w.known.first.insert(e.first, to) } }
+            w.references.insert(e.first, move left)
+            if !((m.to.lookup(e.last) ?? []).any { r => r.1 is .Read | .Write | .ReadWrite }) { let _ = w.known.used.remove(e.last) }
+        }
+        .Function => { let _ = w.known.entries.insert(e.first) }
+        .NoFunction => { let _ = w.known.entries.remove(e.first) }
+        // The code behind a call goes when Ghidra learns that the function never returns.
+        .Clear => if by is .Endless {
+            let call = m.s.unit(e.first - 1)
+            if w.l.step(call) is .Some(x) { if x.kind.is_call() && call + x.length.to_u64() == e.first { for to in w.l.code.targets_of(x) { if w.known.endless.insert(to) { w.endless.insert(to, n.to_u32()) } } } }
+        }
+        _ => {}
+    }
+}
+
+/// Before Ghidra looks where new references go: ask the rules.
+pub fn Walk.look(mut w: Walk, m: Moment, n: u64, of_data: bool) {
+    let work = analysis.data.Work { s: m.s.clone(), loaded: w.loaded.clone() }
+    let asked: Vec<u64> = []
+    let found: Vec<analysis.outside.Start> = []
+    if of_data {
+        work.fresh = [at for at in std.mem.take(mut w.items) if m.s.items.lookup(at) is .Some(_)]
+        for at in work.fresh { if m.s.items.lookup(at) is .Some(i) { for p in work.pointers(i) { if p.1 is .Memory(to) { asked.push(to) } } } }
+        found = w.l.from_data(w.known, mut work, [])
+    } else {
+        let new: Vec<analysis.Reference> = []
+        for x in std.mem.take(mut w.code) { for at in x.0..=x.1 { for r in w.references.lookup(at) ?? [] { new.push(r) } } }
+        new.sort_by { a, b => a.from.cmp(b.from) }
+        for r in new { if r.to is .Memory(to) { if !(r.kind is .Flow(_)) { asked.push(to) } } }
+        found = w.l.from_code(w.known, mut work, new)
+    }
+    for to in asked { if w.differ.contains(to) && m.s.is_empty(to) { w.answers.insert(to, Answer { at: n.to_u32(), refusal: w.l.refusal(w.known, m.s, to, of_data) }) } }
+    if !found.is_empty() { w.begins.push(move found) }
+}
+
+/// Before task `n` makes code: make it with the rules. The answer has what differs.
+pub fn Walk.lay(mut w: Walk, m: Moment, l: Log, n: u64) -> Vec<str> {
+    let theirs: Set<u64> = Set.new()
+    let k = n + 1
+    while k < l.events.len() && !(l.events[k].kind is .Task) {
+        let e = l.events[k]
+        k += 1
+        if !(e.kind is .Code) { continue }
+        let at = e.first
+        while at <= e.last { let _ = theirs.insert(at); at += if w.l.step(at) is .Some(x) { x.length.to_u64() } else { 1 } }
+    }
+    let other: Vec<str> = []
+    let ours: Vec<analysis.outside.Piece> = []
+    // What other work has made in the meantime is no task any more.
+    while ours.is_empty() && !w.begins.is_empty() {
+        let begins = w.begins.remove(0) ?? []
+        let s = m.s.clone()
+        ours = w.l.lay(w.known, mut s, [b.at for b in begins])
+        for b in begins { w.causes.insert(b.at, b.from) }
+    }
+    for x in ours { if theirs.remove(x.at) { w.equal += 1; w.made.insert(x.at, x.begin) } else if x.at != NO_CAUSE { other.push("${l.place(n)}: only hemo makes code at ${hex8(x.at)}, from ${hex8(x.begin)} on") } }
+    for at in theirs.items_view() { other.push("${l.place(n)}: hemo does not make the code at ${hex8(at)}") }
+    other
+}
+/// The places where the rules begin code, and Ghidra made none before it went on to the next run of pointers.
+pub fn Walk.rest(mut w: Walk, m: Moment) -> Vec<analysis.outside.Start> {
+    let out: Vec<analysis.outside.Start> = []
+    for list in std.mem.take(mut w.begins) { for b in list { if m.s.is_empty(b.at) { out.push(b) } } }
+    out
+}

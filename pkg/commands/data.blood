@@ -1,0 +1,53 @@
+namespace commands
+
+priv fn data_command() -> Command {
+    Command {
+        name: "data"
+        help: "the named data, with the tier of each name"
+        when: "Use it to find a global by a part of its name. For the value there, use mem."
+        params: [
+            Param { name: "text", kind: .Text, help: "only names that hold TEXT, in capital or small letters", positional: true }
+            Param { name: "labels", kind: .Flag, help: "also the names of the library tables that have no row in symbols.txt" }
+            limit()
+        ]
+        more: """
+            Each line has the address, the tier and the name. The rows are the data rows of symbols.txt, and the kernel imports of the game.
+
+              hemo data NtCreate
+              002E1C00  sdk  NtCreateEvent
+
+            The library tables name more places. Those without a row in symbols.txt can be code or data, so they come only with --labels.
+            The library stands behind the name there.
+            """
+        answer: data
+    }
+}
+
+@derive(std.Json)
+priv struct DataRow { address: str, name: str, tier: str, @std.Json(omit_empty) library: Option<str> }
+
+pub fn tier_name(t: names.Tier) -> str { match t { .Auto => "auto", .Sdk => "sdk", .String => "string", .Gc => "gc", .Matched => "matched" } }
+
+pub fn data(g: Game, a: Args) -> Answer {
+    let out = Answer.of(a)
+    let text = a.text("text") ?? ""
+    let rows: Vec<(u32, str, str, Option<str>)> = [(e.at, e.name.clone(), tier_name(e.tier), Option<str>.None) for e in g.sources.tables.symbols.entries if e.kind == .Data && holds_text(e.name, text)]
+    let labels: u64 = 0
+    for s in g.sources.names.symbols {
+        if !s.primary || s.kind != .Label || g.sources.tables.symbols.at(s.at) is .Some(_) || !holds_text(s.name, text) { continue }
+        // The slot of a kernel import is data for sure. What the library tables name can be code.
+        let import = s.source == .Imported
+        if !import { labels += 1 }
+        if import || a.has("labels") { rows.push((s.at, s.name.clone(), "sdk", if import { .None } else { .Some(s.within.clone()) })) }
+    }
+    rows.sort_by { x, y => x.0.cmp(y.0) }
+    for r in rows {
+        if a.json { out.line(std.json.encode(DataRow { address: address(r.0), name: r.1.clone(), tier: r.2.clone(), library: r.3.clone() })) }
+        else { out.line("${hex8(r.0)}  ${r.2}  ${r.1}${if r.3 is .Some(l) { "  $l" } else { "" }}") }
+    }
+    if rows.is_empty() {
+        out.code = NOT_FOUND
+        out.errors.push(if labels > 0 { "no data has '$text' in its name, but $labels names of the library tables have: add --labels" } else { "no data has '$text' in its name" })
+    }
+    out
+}

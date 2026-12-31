@@ -1,0 +1,125 @@
+namespace facts_to_c
+
+priv const USAGE: str = """
+    facts-to-c copy FACTS                  read a facts file and write it again
+    facts-to-c c PROCESSORS FACTS IMAGE    the C of the functions whose addresses come on standard input, in hex, one per line
+
+    PROCESSORS is Ghidra's folder of processors, or one with .ldefs files, or built-in for the language files in hemo. FACTS has the records of pkg/program. IMAGE is a flat file: lines of text about the memory, and then its bytes.
+    all            read all facts at the start, not only those that a function asks for
+    without=KIND   leave one kind of fact out, see without.blood
+
+    The answers go to standard output, as pkg/program/engine/worker.blood says. Exit status: 0 when every function has its C, 1 when one has none,
+    2 when nothing could be loaded.
+
+    """
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() == 2 && a[0] == "copy" { return copy(a[1]) }
+    let known = true
+    for i in 4..std.num.max(a.len(), 4) { known = known && (a[i] == "all" || a[i].starts_with("without=")) }
+    if a.len() < 4 || !known || !(a[0] == "c" || a[0] == "worker") { std.sys.Stdio.eprintln(USAGE); return 2 }
+    if a[0] == "worker" { work(a) catch { program.engine.Failed { why } => { std.sys.Stdio.eprintln(why); return 2 } }; return 0 }
+    let input = (std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => return 2 }).to_str() ?? ""
+    let addresses = input.lines().filter { l => !l.is_empty() }
+    let command = std.sys.command(std.sys.Process.self_path() ?? "facts-to-c")
+    command.args.push("worker")
+    for i in 1..a.len() { command.args.push(a[i].clone()) }
+    let missing: u64 = 0
+    program.engine.answers(command, addresses) { address, x =>
+        if !(x is .C(_)) { missing += 1 }
+        let o = std.bytes.Bytes.new()
+        program.engine.put_answer(mut o, address, x)
+        let written = (try std.sys.Stdio.write_out(o)).is_ok()
+        if !written { missing += 1 }
+        written
+    } catch { program.engine.Failed { why } => { std.sys.Stdio.eprintln(why); return 2 } }
+    if missing > 0 { 1 } else { 0 }
+}
+
+priv fn copy(path: str) -> u8 needs { std.sys.Host } {
+    let p = facts(path) catch { program.engine.Failed { why } => { std.sys.Stdio.eprintln(why); return 2 } }
+    std.sys.Stdio.write_out(program.write(p)) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write"); return 2 } }
+    0
+}
+
+priv fn work(a: Vec<str>) needs { std.sys.Host } fails { program.engine.Failed } {
+    let flat = read(a[3])?
+    let (language, image) = sections(flat)?
+    if a[1] == "built-in" && language != "${builtin.LANGUAGE}:${builtin.COMPILER}" { fail program.engine.Failed { why: "$language is not built in" } }
+    let env = try { if a[1] == "built-in" { builtin.env()? } else { langs.make(a[1], language, mut [])? } } catch { ir.BadEnv { why } => fail program.engine.Failed { why } }
+    let without = value(a, "without=")
+    if !a.contains("all") && without is .None {
+        let text = read(a[2])?
+        let index = program.Index.open(move text) catch { program.Bad { line, why } => fail program.engine.Failed { why: "${a[2]}:$line: $why" } }
+        let e = program.engine.OnDemand.new(move env, image, index)?
+        serve { at => answer(try e.c(index, at)) }?
+        return
+    }
+    let p = facts(a[2])?
+    if without is .Some(kind) { if !leave_out(mut p, kind) { fail program.engine.Failed { why: "no such kind of fact: $kind" } } }
+    let e = program.engine.Engine.with_all(move env, image, move p)?
+    serve { at => answer(try e.c(at)) }?
+}
+
+priv fn answer(r: Result<str, program.engine.Failed>) -> program.engine.Answer { match r { .Ok(c) => .C(c.clone()), .Err(e) => .Failed(e.why.clone()) } }
+/// Answer each line of standard input.
+priv fn serve(c: u64 -> program.engine.Answer) needs { std.sys.Host } fails { program.engine.Failed } {
+    let seen = std.bytes.Bytes.new()
+    loop {
+        let n = std.bytes.find_byte(seen, 0, seen.len(), '\n')
+        if n == seen.len() { if (std.sys.Stdio.read_in(mut seen) ?? 0) == 0 { return }; continue }
+        let line = std.text.from_utf8_lossy(seen.view_of()[0..n])
+        seen.consume(n + 1)
+        let o = std.bytes.Bytes.new()
+        program.engine.put_answer(mut o, line, match try hex(line) { .Ok(at) => c(at), .Err(_) => .Failed("no address in hex: $line") })
+        std.sys.Stdio.write_out(o) catch { std.sys.IoError { .. } => fail program.engine.Failed { why: "nobody reads the answers" } }
+    }
+}
+
+priv fn facts(path: str) -> program.Program needs { std.sys.Fs } fails { program.engine.Failed } {
+    let text = read(path)?
+    program.read(move text) catch { program.Bad { line, why } => fail program.engine.Failed { why: "$path:$line: $why" } }
+}
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { program.engine.Failed } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail program.engine.Failed { why: "cannot read $path" } }
+}
+priv fn hex(s: str) -> u64 fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    let digits = if s.len() % 2 == 1 { "0$s" } else { s.clone() }
+    if s.is_empty() || b.push_hex_decoded(digits)? > 8 { fail std.Malformed { at: 0 } }
+    let v: u64 = 0
+    for x in b.view_of() { v = (v << 8) | x.to_u64() }
+    v
+}
+priv fn value(a: Vec<str>, name: str) -> Option<str> {
+    for x in a { if x.starts_with(name) { return .Some(x[name.len()..].clone()) } }
+    .None
+}
+
+/// The language and the bytes of a flat file: lines of text, `lang ID`, `base ADDRESS` and `zone OFFSET SIZE AT STORED FLAGS`, then the bytes.
+priv fn sections(d: [u8]) -> (str, Vec<program.engine.Section>) fails { program.engine.Failed } {
+    let out: Vec<program.engine.Section> = []
+    let language = ""
+    let base: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let w = std.text.from_utf8_lossy(d[at..end]).split(" ")
+        at = end + 1
+        match w[0] {
+            "gbflat1" if out.is_empty() => {}
+            "lang" if w.len() == 2 => language = w[1].clone(),
+            "base" if w.len() == 2 => base = hex(w[1]) ?? 0,
+            "zone" if w.len() >= 6 => {
+                let (offset, size, from, stored) = (hex(w[1]) ?? 0, hex(w[2]) ?? 0, hex(w[3]) ?? 0, hex(w[4]) ?? 0)
+                if from > d.len() || stored > d.len() - from { fail program.engine.Failed { why: "the image is cut off" } }
+                out.push(program.engine.Section { at: base + offset, size, bytes: d[from..from + stored].to_vec() })
+            }
+            _ => break,
+        }
+        if at >= d.len() { break }
+    }
+    if language.is_empty() || out.is_empty() { fail program.engine.Failed { why: "the image is no flat file" } }
+    (language, out)
+}

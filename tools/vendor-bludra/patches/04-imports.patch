@@ -1,0 +1,15 @@
+--- a/pkg/calls/protos.blood
++++ b/pkg/calls/protos.blood
+@@ -176,6 +176,12 @@
+         if v.is_persist() && v.is_external_ref() {
+             fd.ask(symbols.ask.EXTERNAL, fd.syms.global_scope(), v.at(fd).to_proto(), 1)
+             y = fd.syms.query_external_function(fd.base, fd.syms.global_scope(), v.at(fd).to_proto())
++            // ScopeGhidra::resolveExternalRefFunction asks Ghidra for the function only here. Until then nobody finds it at the address of the reference.
++            let e = if y == ir.NONE { fd.syms.find_external(fd.base, fd.syms.global_scope(), v.at(fd).to_proto()) } else { ir.NONE }
++            if e != ir.NONE {
++                let g = fd.known_function(env, ir.addr_of(fd.syms.symbol(fd.base, e).target()))
++                if g != ir.NONE { make_direct(mut fd, env, mut w, k, env.function(g))?; count += 1; continue }
++            }
+         } else {
+             if v.is_constant() {
+                 let space = fd.addr.space

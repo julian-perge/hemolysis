@@ -1,0 +1,49 @@
+namespace labels.records
+
+// What the decompiler gets for each place, with the names that follow from `labels.Facts`. HemoProgram.java and DecompileCallback of Ghidra 12.2 say which.
+
+/// The label at an address that is in no function and no data. The decompiler gets none that is in a namespace, and one byte of data where nothing stands.
+pub fn label<F: labels.Facts>(f: F, at: u64) -> Option<program.Label> {
+    let given = f.given(at)
+    if given is .None && f.used(at) == .None || given is .Some(g) && !g.within.is_empty() { return .None }
+    if f.holder(at) is .Some(_) || f.data(at) is .Some(_) || f.unit(at) is .None && f.is_memory(at) { return .None }
+    .Some(program.Label { at, name: if given is .Some(g) { g.name.clone() } else { labels.default_name(f, at) }, constant: f.is_constant(at) })
+}
+
+/// The name of an instruction as a goto to it prints it, if it has a symbol. The entry of a function has none.
+pub fn place<F: labels.Facts>(f: F, at: u64) -> Option<str> {
+    if f.unit(at) != .Some(at) || f.data(at) is .Some(_) { return .None }
+    let holder = f.holder(at)
+    if holder is .Some(h) && h.entry == at { return .None }
+    if f.given(at) is .Some(g) { return .Some(labels.in_code(g.within, g.name, if holder is .Some(h) { h.path.clone() } else { "" })) }
+    if f.used(at) == .None { .None } else { .Some(labels.default_name(f, at)) }
+}
+
+/// Give data its name.
+pub fn name_data<F: labels.Facts>(f: F, mut d: program.Data) {
+    if f.given(d.at) is .Some(g) { d.name = g.name.clone(); d.within = g.within.clone(); d.named_by = .Symbol } else { d.name = labels.default_name(f, d.at) }
+}
+
+/// Give a program the names of its data, and all labels and names of instructions. `symbols` has every address that something names or refers to, in order.
+pub fn put_names<F: labels.Facts>(f: F, symbols: Vec<u64>, mut p: program.Program) {
+    for d in mut p.data { name_data(f, mut d) }
+    p.labels = []
+    p.places = []
+    for at in symbols {
+        if label(f, at) is .Some(l) { p.labels.push(l.clone()) }
+        if place(f, at) is .Some(name) { p.places.push((at, name.clone())) }
+    }
+}
+
+/// An instruction that is in no function, and what it does in place of what it looks like.
+pub struct Piece { pub at: u64, pub over: Option<program.Flow> }
+
+/// Put this code and data into `p`, in place of what it says about everything outside functions, and all names that follow. `t` has the same code and data.
+pub fn put(code: Vec<Piece>, data: analysis.data.Found, t: delink.Input, mut p: program.Program) {
+    let f = labels.Tables.of(t)
+    data.put_records(t.references, [analysis.data.Code { at: i.at, length: i.length, falls: false } for i in t.instructions], [l.at for l in t.labels], mut p)
+    p.flows.retain { x => labels.Facts.holder(f, x.0) is .Some(_) }
+    for x in code { if x.over is .Some(over) && labels.Facts.holder(f, x.at) is .None { p.flows.push((x.at, over)) } }
+    p.flows.sort_by { a, b => a.0.cmp(b.0) }
+    put_names(f, t.symbols(), mut p)
+}

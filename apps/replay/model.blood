@@ -1,0 +1,385 @@
+namespace replay
+
+priv struct Rec { cells: Vec<str>, lines: Vec<u64> = [] }
+priv struct Sides { ghidra: Vec<Rec> = [], ours: Vec<Rec> = [] }
+
+priv const NO_COMMAND_SHOWS: [(str, str); 5] = [("functions", "purge"), ("functions", "frame"), ("functions", "source"), ("functions", "namespace"), ("instructions", "flow")]
+priv const DATA_KINDS: [str; 5] = ["DATA", "READ", "WRITE", "READ_WRITE", "INDIRECTION"]
+priv const COUNTED: [str; 5] = ["instructions", "callers", "callees", "refs", "found"]
+
+priv fn number_of(cell: str) -> u64 fails { Unreadable } { std.num.parse_u64_radix(if cell.starts_with("0x") { cell[2..].clone() } else { cell.clone() }, 16) catch { std.Malformed { .. } | std.Overflow { .. } => fail Unreadable { why: "'$cell' is no address" } } }
+priv fn shown_address(at: u64) -> str { "0x${std.text.fmt_hex_u64_upper(at, 8)}" }
+priv fn is_in_memory(cell: str) -> bool { cell.len() == 8 }
+priv fn joined(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let all = a.clone()
+    all.append_copy(b)
+    all.sort()
+    all.dedup()
+    all
+}
+
+priv fn layout(table: str) -> check.Layout fails { Unreadable } { check.layout_of(table) catch { check.Stop { why, .. } => fail Unreadable { why } } }
+
+priv fn rows_of(folder: str, table: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { Unreadable } {
+    let l = layout(table)?
+    let out: Vec<Vec<str>> = []
+    for line in read("$folder/${l.file}")?.lines() {
+        let c = line.split("\t")
+        if c.len() != l.columns.len() { fail Unreadable { why: "a row of $folder/${l.file} has ${c.len()} columns and not ${l.columns.len()}: $line" } }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn sides(table: str, rows: Vec<Vec<str>>, list: Listed) -> Sides fails { Unreadable } {
+    let l = layout(table)?
+    let s = Sides {}
+    let used: u64 = 0
+    for cells in rows {
+        let key = check.join_cells([check.key_cell(c) for c in cells.view_of()[..l.key]])
+        let (mine, lines, is_lost) = (cells.clone(), Vec<u64>.new(), false)
+        for i in list.of_key(table, key) {
+            let d: view check.Listed = list.rows[i]
+            let k = l.columns.find_index({ c => c == d.what })
+            let was = if k is .Some(n) { check.short(cells[n]) } else { check.join_cells([check.short(c) for c in cells.view_of()[l.key..]]) }
+            if d.what == "extra" || was != d.reference || k is .Some(_) && d.ours.starts_with("sha256:") { fail Unreadable { why: "line ${d.line} of the list does not fit to the row of $table: ${d.name()}" } }
+            if k is .Some(n) { mine[n] = d.ours.clone() } else { is_lost = true }
+            if !NO_COMMAND_SHOWS[..].any({ x => x.0 == table && x.1 == d.what }) { lines.push(d.line) }
+            used += 1
+        }
+        s.ghidra.push(Rec { cells: cells.clone(), lines: lines.clone() })
+        if !is_lost { s.ours.push(Rec { cells: move mine, lines: move lines }) }
+    }
+    let total: u64 = 0
+    for d in list.rows {
+        if d.table != table { continue }
+        total += 1
+        if d.what != "extra" { continue }
+        let cells = check.split_cells(d.key)
+        cells.append_move(check.split_cells(d.ours))
+        if cells.len() != l.columns.len() || cells.any({ c => c.starts_with("sha256:") }) { fail Unreadable { why: "line ${d.line} of the list is no whole row of $table: ${d.name()}" } }
+        s.ours.push(Rec { cells: move cells, lines: [d.line] })
+        used += 1
+    }
+    if used != total { fail Unreadable { why: "the list has ${total - used} rows about $table for which Ghidra has no row" } }
+    s.ours.sort_by { a, b => a.cells[0].cmp(b.cells[0]) }
+    s
+}
+
+@derive(Copy)
+priv struct Piece { first: u64, last: u64, function: u64 }
+priv struct Function { at: u64, name: str, size: u64, start: u64, end: u64, thunk: str, prototype: str, pieces: Vec<Piece>, lines: Vec<u64> }
+priv struct Instruction { at: u64, text: str, length: str, function: Option<u64>, lines: Vec<u64> }
+
+pub struct Model {
+    priv image: xbe.Image
+    priv functions: Vec<Function> = []
+    priv pieces: Vec<Piece> = []
+    priv starts: Map<u64, u64> = Map.new()
+    priv instructions: Vec<Instruction> = []
+    priv references: Vec<Rec> = []
+    priv by_from: Map<u64, Vec<u64>> = Map.new()
+    priv by_to: Map<u64, Vec<u64>> = Map.new()
+    priv by_holder: Map<u64, Vec<u64>> = Map.new()
+    priv strings: Vec<Rec> = []
+    priv used_strings: Vec<Rec> = []
+    priv names: Map<str, u64> = Map.new()
+    priv moved: Map<u64, u64> = Map.new()
+}
+
+priv fn spans_of(body: str) -> Vec<(u64, u64)> fails { Unreadable } {
+    let out: Vec<(u64, u64)> = []
+    for span in body.split(",") {
+        if span.is_empty() { continue }
+        let ends = span.split("-")
+        out.push((number_of(ends[0])?, number_of(ends[1])?))
+    }
+    out
+}
+
+priv fn bytes_that_move(ghidra: Vec<Rec>, ours: Vec<Rec>, list: Listed) -> Map<u64, u64> fails { Unreadable } {
+    let bodies: Map<str, str> = Map.new()
+    for f in ours { if !f.lines.is_empty() { bodies.insert(f.cells[0].clone(), f.cells[4].clone()) } }
+    let out: Map<u64, u64> = Map.new()
+    for f in ghidra {
+        let .Some(body) = bodies.get_view(f.cells[0]) else { continue }
+        if body == f.cells[4] { continue }
+        let .Some(i) = list.of_key("functions", f.cells[0]).find_index({ i => list.rows[i].what == "body" }) else { continue }
+        let line = list.rows[list.of_key("functions", f.cells[0])[i]].line
+        let bytes: Set<u64> = Set.new()
+        for s in spans_of(f.cells[4])? { for at in s.0..=s.1 { let _ = bytes.insert(at) } }
+        for s in spans_of(body)? { for at in s.0..=s.1 { if !bytes.remove(at) { out.insert(at, line) } } }
+        for at in bytes.items() { out.insert(at, line) }
+    }
+    out
+}
+
+pub fn Model.of(image: xbe.Image, functions: Vec<Rec>, instructions: Vec<Rec>, move references: Vec<Rec>, move strings: Vec<Rec>, move used_strings: Vec<Rec>, symbols: Vec<(str, u64)>, moved: Map<u64, u64>) -> Model fails { Unreadable } {
+    let m = Model { image: image.clone(), strings: move strings, used_strings: move used_strings, moved: moved.clone() }
+    for s in symbols { m.names.insert(s.0.clone(), s.1) }
+    for r in functions {
+        let c = r.cells
+        if c[0].starts_with("EXTERNAL:") { continue }
+        let f = Function { at: number_of(c[0])?, name: c[1].clone(), size: 0, start: std.u64.MAX, end: 0, thunk: c[5].clone(), prototype: c[15].clone(), pieces: [], lines: r.lines.clone() }
+        for (first, last) in spans_of(c[4])? {
+            f.pieces.push(Piece { first, last, function: m.functions.len() })
+            f.size += last - first + 1
+            f.start = std.num.min(f.start, first)
+            f.end = std.num.max(f.end, last)
+        }
+        m.pieces.append_copy(f.pieces)
+        m.starts.insert(f.at, m.functions.len())
+        m.names.insert(f.name.clone(), f.at)
+        m.functions.push(move f)
+    }
+    m.pieces.sort_by { a, b => a.first.cmp(b.first) }
+    for r in instructions {
+        let at = number_of(r.cells[0])?
+        let function = m.holder(at)
+        m.instructions.push(Instruction { at, length: r.cells[1].clone(), text: r.cells[2].clone(), function, lines: r.lines.clone() })
+    }
+    for i in 0..references.len() {
+        let c = references[i].cells
+        let from = number_of(c[0])?
+        m.by_from.push_entry(from, i)
+        if is_in_memory(c[1]) { m.by_to.push_entry(number_of(c[1])?, i) }
+        if m.holder(from) is .Some(k) { m.by_holder.push_entry(k, i) }
+    }
+    m.references = move references
+    m
+}
+
+pub fn models(folder: str, game: str, list: Listed) -> Vec<Model> needs { std.sys.Fs } fails { Unreadable } {
+    let image = try { xbe.Image.parse(std.sys.Fs.read(game)?)? } catch { xbe.Error { why, .. } => fail Unreadable { why: "$game: $why" }, std.sys.IoError { kind, .. } => fail Unreadable { why: "$game: ${kind.message()}" } }
+    let functions = sides("functions", rows_of(folder, "functions")?, list)?
+    let instructions = sides("instructions", rows_of(folder, "instructions")?, list)?
+    let references = sides("references", rows_of(folder, "references")?, list)?
+    let strings = sides("strings", rows_of(folder, "strings")?, list)?
+    let used = sides("string-refs", rows_of(folder, "string-refs")?, list)?
+    let symbols: Vec<(str, u64)> = []
+    for line in read("$folder/symbols.txt")?.lines() { let c = line.split("\t"); if c[0] != "address" { symbols.push((c[3].clone(), number_of(c[0])?)) } }
+    let moved = bytes_that_move(functions.ghidra, functions.ours, list)?
+    let ghidra = Model.of(image, functions.ghidra, instructions.ghidra, references.ghidra.clone(), strings.ghidra.clone(), used.ghidra.clone(), symbols, moved)?
+    if list.rows.is_empty() { return [move ghidra] }
+    [move ghidra, Model.of(image, functions.ours, instructions.ours, references.ours.clone(), strings.ours.clone(), used.ours.clone(), symbols, moved)?]
+}
+
+pub fn Model.instruction_rows(m: Model, last_cell: u64 -> str) -> Vec<Row> {
+    [Row { text: "${shown_address(i.at)}\t${i.length}\t${i.text}\t${last_cell(i.at)}", lines: joined(i.lines, m.moves(i.at)) } for i in m.instructions]
+}
+pub fn Model.holder(m: Model, at: u64) -> Option<u64> {
+    let i = std.slice.partition_point(m.pieces, { p => p.first <= at })
+    if i > 0 && m.pieces[i - 1].last >= at { .Some(m.pieces[i - 1].function) } else { .None }
+}
+pub fn Model.holder_name(m: Model, at: u64) -> str { if m.holder(at) is .Some(i) { m.functions[i].name.clone() } else { "-" } }
+pub fn Model.moves(m: Model, at: u64) -> Vec<u64> { if m.moved.lookup(at) is .Some(line) { [line] } else { [] } }
+priv fn Model.place(m: Model, at: str) -> Option<u64> { if at.starts_with("0x") { (try number_of(at)).ok() } else { m.names.lookup(at) } }
+priv fn Model.position(m: Model, at: u64) -> u64 { std.slice.partition_point(m.instructions, { i => i.at < at }) }
+
+pub struct Due { pub fact: Fact, pub lines: Vec<u64> = [] }
+
+priv fn due(name: str, value: str, lines: Vec<u64>) -> Due { Due { fact: Fact { name: name.clone(), value: value.clone() }, lines: lines.clone() } }
+
+priv fn listing_of(name: str, move rows: Vec<Due>) -> Vec<Due> {
+    let out = [due("$name ${r.fact.name}", r.fact.value, r.lines) for r in rows]
+    out.push(due(name, "${rows.len()}", []))
+    out
+}
+priv fn in_any_order(name: str, move rows: Vec<Due>) -> Vec<Due> {
+    rows.sort_by { a, b => if a.fact.name == b.fact.name { a.fact.value.cmp(b.fact.value) } else { a.fact.name.cmp(b.fact.name) } }
+    listing_of(name, move rows)
+}
+
+pub enum Expected { NotFromTables, Nothing(Vec<u64>), Dues(Vec<Due>) }
+
+pub fn Expected.said(t: Expected) -> Said { match t { .Dues(all) => .Facts([d.fact.clone() for d in all]), _ => .Nothing } }
+
+pub fn Expected.rows(t: Expected, lists: Vec<str>) -> Vec<Row> {
+    match t {
+        .Dues(all) => [Row { text: d.fact.text(), lines: d.lines.clone() } for d in all if lists.contains(d.fact.list()) && !d.fact.is_count()],
+        .Nothing(lines) => [Row { text: NO_ANSWER.clone(), lines: lines.clone() }],
+        .NotFromTables => [],
+    }
+}
+priv const NO_ANSWER: str = "no answer"
+pub fn Said.rows(s: Said, lists: Vec<str>) -> Vec<str> { if s is .Facts(all) { [f.text() for f in all if lists.contains(f.list()) && !f.is_count()] } else { [NO_ANSWER.clone()] } }
+pub fn Fact.text(f: Fact) -> str { if f.value.is_empty() { f.name.clone() } else { "${f.name}: ${f.value}" } }
+pub fn Fact.is_count(f: Fact) -> bool { COUNTED[..].any({ c => c == f.name }) }
+
+pub struct Row { pub text: str, pub lines: Vec<u64> = [] }
+pub struct Judged { pub equal: u64 = 0, pub listed: Vec<Row> = [], pub wrong: Vec<str> = [] }
+
+pub fn judged(move ghidra: Vec<Row>, move ours: Vec<Row>, move got: Vec<str>) -> Judged {
+    ghidra.sort_by { a, b => a.text.cmp(b.text) }
+    ours.sort_by { a, b => a.text.cmp(b.text) }
+    got.sort()
+    let out = Judged {}
+    let (i, j, k) = (0u64, 0u64, 0u64)
+    while i < ghidra.len() || j < ours.len() || k < got.len() {
+        let heads: Vec<str> = []
+        if i < ghidra.len() { heads.push(ghidra[i].text.clone()) }
+        if j < ours.len() { heads.push(ours[j].text.clone()) }
+        if k < got.len() { heads.push(got[k].clone()) }
+        heads.sort()
+        let t = heads[0].clone()
+        let (with_ghidra, listed, with_hemo, lines) = (0u64, 0u64, 0u64, Vec<u64>.new())
+        while i < ghidra.len() && ghidra[i].text == t { with_ghidra += 1; lines = joined(lines, ghidra[i].lines); i += 1 }
+        while j < ours.len() && ours[j].text == t { listed += 1; lines = joined(lines, ours[j].lines); j += 1 }
+        while k < got.len() && got[k] == t { with_hemo += 1; k += 1 }
+        if with_hemo == listed {
+            if with_ghidra == listed { out.equal += listed } else { if lines.is_empty() { out.wrong.push("the tables differ, and no row of the list says why: $t") } else { out.listed.push(Row { text: "${if with_hemo > with_ghidra { "only hemo" } else { "only Ghidra" }}: $t", lines }) } }
+            continue
+        }
+        let who = if with_hemo > listed { "hemo says, and should not" } else { "hemo does not say" }
+        out.wrong.push("$who: $t${if with_ghidra == listed { ". Ghidra ${if with_ghidra > 0 { "does" } else { "does not either" }}, and no row of the list is about it" } else { ". It is as with Ghidra, but the list says that it differs, line ${std.text.join(["$n" for n in lines], ", ")}" }}")
+    }
+    out
+}
+
+priv fn option(line: Vec<str>, name: str) -> Option<str> { if line.find_index({ w => w == name }) is .Some(i) { line.get_cloned(i + 1) } else { .None } }
+
+pub fn Model.expected(m: Model, c: Command, line: str, at: str) -> Expected {
+    let w = words(line)
+    if c is .Dec | .Mem | .Pcode || w.contains("--len") { return .NotFromTables }
+    match c {
+        .Find => return .Dues(in_any_order("found", m.found(w[2], w.get_cloned(3) ?? ""))),
+        .Strings => return .Dues(in_any_order("found", m.texts(w.get_cloned(1) ?? ""))),
+        .Funcs => return .Dues(in_any_order("found", if w.contains("--gaps") { m.gaps() } else { m.named(w.get_cloned(1) ?? "") })),
+        _ => {}
+    }
+    let .Some(v) = m.place(at) else { return .Nothing([]) }
+    if c is .Refs { return .Dues(in_any_order("refs", if w.contains("--from") { m.refs_from(v) } else { m.refs_to(v) })) }
+    let around = option(w, "--around")
+    if around is .Some(n) { return m.around(v, std.num.parse_u64(n) ?? 0) }
+    let .Some(k) = m.holder(v) else { return .Nothing(m.moves(v)) }
+    .Dues(if c is .Func { m.func(k) } else { m.dis(v, k) })
+}
+
+priv fn Model.instruction(m: Model, i: u64) -> Due {
+    let x: view Instruction = m.instructions[i]
+    due(shown_address(x.at), x.text, joined(x.lines, m.moves(x.at)))
+}
+priv fn Model.whose(m: Model, at: u64) -> Vec<Due> {
+    let lines = m.moves(at)
+    let (function, name) = if m.holder(at) is .Some(k) { (shown_address(m.functions[k].at), m.functions[k].name.clone()) } else { ("-", "-") }
+    [due("function", function, lines), due("name", name, lines)]
+}
+priv fn Model.dis(m: Model, at: u64, k: u64) -> Vec<Due> {
+    let rows: Vec<Due> = []
+    for p in m.functions[k].pieces { for i in m.position(p.first)..m.position(p.last + 1) { rows.push(m.instruction(i)) } }
+    let out = m.whose(at)
+    out.append_move(listing_of("instructions", move rows))
+    out
+}
+priv fn Model.around(m: Model, at: u64, n: u64) -> Expected {
+    let i = m.position(at)
+    if i == m.instructions.len() || m.instructions[i].at != at { return .Nothing([]) }
+    let out = m.whose(at)
+    out.append_move(listing_of("instructions", [m.instruction(k) for k in std.num.max(i, n) - n..std.num.min(i + n + 1, m.instructions.len())]))
+    .Dues(out)
+}
+
+priv fn Model.refs_to(m: Model, at: u64) -> Vec<Due> {
+    let out: Vec<Due> = []
+    for i in m.by_to.lookup(at) ?? [] {
+        let r: view Rec = m.references[i]
+        let from = number_of(r.cells[0]) ?? 0
+        out.push(due("${shown_address(from)} ${r.cells[3]}", m.holder_name(from), joined(r.lines, m.moves(from))))
+    }
+    out
+}
+priv fn Model.refs_from(m: Model, at: u64) -> Vec<Due> {
+    [due("${address(m.references[i].cells[1])} ${m.references[i].cells[3]}", "", m.references[i].lines) for i in m.by_from.lookup(at) ?? []]
+}
+
+priv struct Uses { places: Map<u64, (Vec<u64>, Vec<u64>)> = Map.new() }
+priv fn Uses.add(mut u: Uses, at: u64, word: Option<u64>, lines: Vec<u64>) {
+    let (words, old) = u.places.lookup(at) ?? (Vec<u64>.new(), Vec<u64>.new())
+    u.places.insert(at, (joined(words, if word is .Some(w) { [w] } else { [] }), joined(old, lines)))
+}
+priv fn Uses.dues(u: Uses) -> Vec<Due> {
+    [due("${shown_address(p.0)}${std.text.join(["<${shown_address(w)}" for w in p.1.0], "")}", "", p.1.1) for p in u.places.entries()]
+}
+
+pub fn Model.func(m: Model, k: u64) -> Vec<Due> {
+    let f: view Function = m.functions[k]
+    let (callers, callees, refs) = (Uses {}, Uses {}, Uses {})
+    for i in m.by_to.lookup(f.at) ?? [] {
+        let r: view Rec = m.references[i]
+        let from = number_of(r.cells[0]) ?? 0
+        if m.holder(from) is .Some(c) { callers.add(m.functions[c].at, .None, joined(r.lines, m.moves(from))) }
+    }
+    for i in m.by_holder.lookup(k) ?? [] {
+        let r: view Rec = m.references[i]
+        if !is_in_memory(r.cells[1]) { continue }
+        let (from, to) = (number_of(r.cells[0]) ?? 0, number_of(r.cells[1]) ?? 0)
+        let lines = joined(r.lines, m.moves(from))
+        refs.add(to, .None, lines)
+        if r.cells[3].contains("CALL") && m.starts.contains(to) { callees.add(to, .None, lines) }
+        if !DATA_KINDS[..].any({ d => d == r.cells[3] }) { continue }
+        if m.image.dword(to.to_u32()) is .Some(word) && m.image.block_at(word) is .Some(_) { refs.add(word.to_u64(), .Some(to), lines) }
+    }
+    let out = [due(x.0, x.1, f.lines) for x in [
+        ("function", shown_address(f.at)), ("name", f.name.clone()), ("start", shown_address(f.start)), ("end", shown_address(f.end)), ("signature", f.prototype.replace("()", "(void)")), ("size", "${f.size}")
+    ]]
+    out.append_move(in_any_order("callers", callers.dues()))
+    out.append_move(in_any_order("callees", callees.dues()))
+    out.append_move(in_any_order("refs", refs.dues()))
+    out
+}
+
+priv fn squeezed(text: str) -> str { std.text.ascii_lower_str(text.replace(" ", "")) }
+pub fn Model.found(m: Model, mnemonic: str, operands: str) -> Vec<Due> {
+    let (head, part) = (squeezed(mnemonic), squeezed(operands))
+    let out: Vec<Due> = []
+    for x in m.instructions {
+        let end = x.text.find(" ") ?? x.text.len()
+        if squeezed(x.text[..end].clone()) != head || !squeezed(x.text[end..].clone()).contains(part) { continue }
+        out.push(due(shown_address(x.at), "${m.holder_name(x.at)} ${x.text}", joined(x.lines, m.moves(x.at))))
+    }
+    out
+}
+priv fn holds(text: str, part: str) -> bool { std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(part)) }
+priv fn Model.texts(m: Model, part: str) -> Vec<Due> {
+    let out: Vec<Due> = []
+    for r in m.strings {
+        let text = names.unescaped(r.cells[3]) ?? r.cells[3].clone()
+        if holds(text, part) { out.push(due(address(r.cells[0]), text, r.lines)) }
+    }
+    out
+}
+priv fn Model.is_thunk(m: Model, f: Function) -> bool {
+    if f.thunk != "-" { return true }
+    let i = m.position(f.at)
+    i < m.instructions.len() && m.instructions[i].at == f.at && m.instructions[i].length == "${f.size}" && m.instructions[i].text.starts_with("JMP")
+}
+priv fn Model.named(m: Model, part: str) -> Vec<Due> { [due(shown_address(f.at), "${f.name}${if m.is_thunk(f) { " thunk" } else { "" }}", f.lines) for f in m.functions if holds(f.name, part)] }
+
+priv fn Model.gaps(m: Model) -> Vec<Due> {
+    let out: Vec<Due> = []
+    let start: Option<u64> = .None
+    for i in 0..m.image.blocks.len() {
+        let b = m.image.blocks[i]
+        if !b.execute { continue }
+        let (at, end) = (b.start.to_u64(), b.start.to_u64() + b.size.to_u64())
+        let goes_on = m.image.blocks.any({ n => n.execute && n.start.to_u64() == end })
+        while at < end {
+            if m.holder(at) is .Some(k) {
+                let i = std.slice.partition_point(m.pieces, { p => p.first <= at }) - 1
+                if start is .Some(from) { out.push(m.gap(from, at - 1)); start = .None }
+                at = m.pieces[i].last + 1
+                continue
+            }
+            if start is .None { start = .Some(at) }
+            let i = std.slice.partition_point(m.pieces, { p => p.first <= at })
+            at = if i < m.pieces.len() { std.num.min(m.pieces[i].first, end) } else { end }
+        }
+        if !goes_on && start is .Some(from) { out.push(m.gap(from, end - 1)); start = .None }
+    }
+    out
+}
+priv fn Model.gap(m: Model, first: u64, last: u64) -> Due {
+    let lines: Vec<u64> = []
+    for at in [first - 1, first, last, last + 1] { lines.append_move(m.moves(at)) }
+    due(shown_address(first), shown_address(last), joined(lines, []))
+}

@@ -1,0 +1,63 @@
+/// Regular expressions that answer with text. Compile one as a `const`. The build stops when it does not compile, or when it is too big for that:
+///
+///     const NUMBER: Option<regex.Matcher> = kit.re.compiled(r"\d+")
+namespace kit.re
+
+pub fn compiled(pattern: str) -> Option<regex.Matcher> {
+    let matcher = (try regex.Matcher.compile(pattern, regex.CompileOptions {})).ok()
+    assert matcher.is_some()
+    matcher
+}
+
+/// A pattern that is known only when the program runs, of any size.
+pub fn compiled_now(pattern: str) -> Option<regex.Matcher> {
+    (try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })).ok()
+}
+
+pub fn matches(matcher: Option<regex.Matcher>, text: str) -> bool {
+    let .Some(m) = matcher else { return false }
+    regex.is_match(m, text)
+}
+
+/// Every match in `text`, in order.
+pub fn all(matcher: Option<regex.Matcher>, text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(m) = matcher else { return found }
+    for span in regex.find_all(m, text).view_of() { found.push(text[span.lo..span.hi].clone()) }
+    found
+}
+
+/// The groups of the first match, with the whole match as group 0. A group that did not take part is empty.
+pub fn groups(matcher: Option<regex.Matcher>, text: str) -> Option<Vec<str>> {
+    let .Some(m) = matcher else { return .None }
+    let .Some(found) = m.captures(text) else { return .None }
+    .Some(Vec.from_fn(found.len()) { i => found.text(text, i) ?? "" })
+}
+
+/// `text` with each match replaced by `by`, word for word.
+pub fn replaced(matcher: Option<regex.Matcher>, text: str, by: str) -> str {
+    let .Some(m) = matcher else { return text.clone() }
+    let rest = ""
+    let from: u64 = 0
+    for span in regex.find_all(m, text).view_of() {
+        rest.push(text[from..span.lo])
+        rest.push(by)
+        from = span.hi
+    }
+    rest.push(text[from..])
+    rest
+}
+
+const PAIR: Option<regex.Matcher> = compiled(r"(\w+)=(\d+)?")
+
+test "a long pattern compiles when the program runs" {
+    let long = "^[+-].*(_WIN32|__APPLE__|__linux__|arm|aarch|neon|NEON|pthread|smmintrin|Same|memcmp|NameThread|#else|#endif|#if)"
+    assert matches(compiled_now(long), "+#if defined(NEON)") && !matches(compiled_now(long), "#if")
+    assert compiled_now("(open").is_none()
+}
+
+test "groups and replacements" {
+    assert (groups(PAIR, "x a=12 b=") ?? []) == (["a=12", "a", "12"])
+    assert all(PAIR, "a=12 b=").len() == 2
+    assert replaced(PAIR, "a=12 b=", "-") == "- -"
+}

@@ -1,0 +1,310 @@
+namespace slot
+
+priv const USAGE: str = """
+    usage: slot heavy [--places N] <command...>
+
+    Runs heavy commands (Ghidra, a full comparison, a large build), at most as many at a time as
+    the setting "slots" says (see dev settings). All agents and worktrees of this user share the
+    places. A command that needs much memory takes more than one with --places. Inside a slot,
+    slot only runs the command. Every 5 minutes it writes one line to stderr:
+    - while it waits: how long, and which jobs hold the places
+    - while the command runs: how long, but only if the command used CPU time since the last
+      line. A command that hangs stays silent, and job-watch then marks it as stalled.
+    When slot is stopped, so is the whole process tree of the command. On Windows that holds however
+    slot ends, elsewhere not for kill -9. The exit code is that of the command, 128 and the number
+    when a signal ended it, 127 when it did not start, and 1 for wrong arguments or settings.
+
+    The command is a program: a name on PATH, or a path. On Windows, .exe may be left out, a script
+    that starts with #! and names sh or bash runs in the bash of the settings, and a .bat file
+    needs cmd: slot heavy cmd /c FILE.bat (cmd //c in Git Bash).
+    """
+
+priv const WORKING_CPU_SHARE: f64 = 0.01
+
+priv const CHECK_NS: u64 = 100_000_000
+
+/// The command gets this variable, so a slot that it starts knows that it holds a place already.
+priv const HELD: str = "HEMO_SLOT_HELD"
+
+@derive(std.Json)
+priv struct Holder {
+    pid: u64
+    start: f64
+    command: str
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe("slot: $text\n") ?? ()
+}
+
+priv fn whole(x: f64) -> str {
+    let s: str = ""
+    s.push_f64_ties_even(x, 0)
+    s
+}
+
+priv fn span(seconds: f64) -> str {
+    if seconds < 120.0 { "${whole(seconds)} s" } else { "${whole(seconds / 60.0)} min" }
+}
+
+priv fn since(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1e9
+}
+
+priv fn wall() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1e9 }
+
+priv fn seconds_from_ps(text: str) -> f64 fails { std.Malformed } {
+    let days: f64 = 0.0
+    let rest = text.clone()
+    if (try text.split_once("-")) is .Ok(cut) {
+        days = std.num.parse_f64(cut.before)?
+        rest = cut.after.clone()
+    }
+    let seconds: f64 = 0.0
+    for part in rest.split(":") { seconds = seconds * 60.0 + std.num.parse_f64(part)? }
+    seconds + days * 86400.0
+}
+
+priv fn cpu_of_tree(root: u64) -> Map<u64, f64> needs { std.sys.Process, std.sys.Stdio } {
+    let used: Map<u64, f64> = Map.new()
+    let children: Map<u64, Vec<u64>> = Map.new()
+    let ps = std.sys.argv_command(["ps", "-axo", "pid=,ppid=,time="])
+    ps.stdout = .Capture
+    let rows = try { std.sys.Process.run_status(ps)?.stdout.lines() } catch {
+        error => {
+            say("no CPU times: $error")
+            []
+        },
+    }
+    for row in rows {
+        let cells = row.split_whitespace()
+        if cells.len() != 3 { continue }
+        try {
+            let pid = std.num.parse_u64(cells[0])?
+            children.push_entry(std.num.parse_u64(cells[1])?, pid)
+            used.insert(pid, seconds_from_ps(cells[2])?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => say("no CPU time in this line of ps: $row"),
+        }
+    }
+    let found: Map<u64, f64> = Map.new()
+    let todo: Vec<u64> = [root]
+    while (try todo.pop()) is .Ok(pid) {
+        found.insert(pid, used.lookup(pid) ?? 0.0)
+        for child in children.lookup(pid) ?? [] { todo.push(child) }
+    }
+    found
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+/// The lock files, and what is known about each place. Place 0 has the name that it had when it was the only one.
+priv struct Places { folder: str, beat: f64, total: u64 }
+
+priv fn Places.file(places: Places, at: u64, ending: str) -> str {
+    let name = if at == 0 { "hemolysis-heavy" } else { "hemolysis-heavy-${at + 1}" }
+    std.path.join(places.folder, "$name.$ending")
+}
+
+priv fn holder(note: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let job = try { std.json.decode<Holder>(std.sys.Fs.read_text(note)?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return .None,
+    }
+    if !alive(job.pid) { return .None }
+    let command: str = ""
+    for c in job.command.chars() {
+        if command.len() >= 120 { break }
+        command.push_char(c)
+    }
+    .Some("process ${job.pid}, $command, which runs for ${span(wall() - job.start)}")
+}
+
+priv fn Places.holders(places: Places) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all: Vec<str> = []
+    for at in 0..places.total {
+        if holder(places.file(at, "holder")) is .Some(job) && !all.contains(job) { all.push(job) }
+    }
+    if all.is_empty() { "another job" } else { std.text.join(all, " and by ") }
+}
+
+/// Locks as many of `files` as wanted, and says which. The caller holds the gate, so no two jobs wait for each other's places.
+priv fn lock_places(files: Vec<std.os.Fd>, wanted: u64) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let held: Vec<u64> = []
+    loop {
+        for at in 0..files.len() {
+            if held.len() == wanted { return held }
+            if held.contains(at) { continue }
+            match try std.sys.Fs.lock(files[at], .ExclusiveNonBlocking) {
+                .Ok(_) => held.push(at),
+                .Err(fault) => if !(fault.kind is .WouldBlock) { fail fault },
+            }
+        }
+        if held.len() == wanted { return held }
+        std.sys.Clock.sleep(std.time.nanos(CHECK_NS))
+    }
+}
+
+priv fn take(places: Places, gate: std.os.Fd, files: Vec<std.os.Fd>, wanted: u64) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let got = std.sync.WaitFlag.new()
+    let held = scope {
+        let beats = fork {
+            while !got.wait_timeout((places.beat * 1e9).to_u64()) {
+                say("waiting for ${span(since(start))}, the lock is held by ${places.holders()}")
+            }
+        }
+        let held = try {
+            std.sys.Fs.lock(gate, .Exclusive)?
+            defer std.sys.Fs.lock(gate, .Unlock) ?? ()
+            lock_places(files, wanted)?
+        }
+        got.notify_all()
+        beats.join_ok()
+        held?
+    }
+    if since(start) > 1.0 { say("waited ${whole(since(start))} s") }
+    held
+}
+
+priv fn run(command: Vec<str>, beat: f64, job: Option<u64>) -> u8
+    needs { slot.job.Kernel, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let is_windows = std.os.target() is .Windows
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer signals.close() ?? ()
+    let start = std.sys.Clock.now()
+    let started = std.sys.argv_command(command)
+    let env = ["${name}=${value}" for (name, value) in std.sys.Env.vars() if name != HELD]
+    env.push("$HELD=1")
+    started.env = .Some(move env)
+    let child = std.sys.spawn_io(started, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    defer child.abort()
+    let pid = child.pid().to_u64()
+    let before: Map<u64, f64> = Map.new()
+    let last_report = start
+    let told_to_stop: Vec<u64> = []
+    loop {
+        let ended = child.wait_within(CHECK_NS)?
+        if ended is .Some(exit) {
+            told_to_stop.retain { p => alive(p) }
+            if told_to_stop.is_empty() {
+                return match exit {
+                    .Code(code) => code,
+                    .Signal(number) => 128 + number,
+                    .Unknown => 1,
+                }
+            }
+            std.sys.Clock.sleep(std.time.nanos(CHECK_NS))
+        }
+        // Windows sends Ctrl-C to the command itself, so there slot only waits for its end.
+        if std.sys.Signals.try_recv(signals)? is .Some(signal) && !is_windows {
+            if ended is .None {
+                for p in cpu_of_tree(pid).keys_view() { if !told_to_stop.contains(p) { told_to_stop.push(p) } }
+            }
+            for p in told_to_stop { std.sys.Process.kill(p, signal.number()) ?? () }
+        }
+        if since(last_report) >= beat {
+            let now: Map<u64, f64> = Map.new()
+            if job is .Some(handle) { now.insert(0, slot.job.cpu_seconds(handle)) } else { now = cpu_of_tree(pid) }
+            let gained: f64 = 0.0
+            now.for_each { p, seconds => gained += seconds - (before.lookup(p) ?? 0.0) }
+            if gained > WORKING_CPU_SHARE * beat {
+                say("running for ${span(since(start))}, ${whole(gained)} s of CPU time in the last ${span(beat)}")
+            }
+            before = move now
+            last_report = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn close_all(move files: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    Vec.drain_with(move files) { move file => std.sys.Fs.close_quiet(move file) }
+}
+
+priv fn drop_notes(places: Places, held: Vec<u64>) needs { std.sys.Fs } {
+    for at in held { std.sys.Fs.remove(places.file(at, "holder")) ?? () }
+}
+
+priv fn run_in_places(places: Places, wanted: u64, command: Vec<str>, job: Option<u64>) -> u8
+    needs { slot.job.Kernel, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let gate = std.sys.Fs.open(places.file(0, "gate"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let files = Vec.new_linear<std.os.Fd>()
+    defer close_all(move files)
+    for at in 0..places.total { files.push_linear(std.sys.Fs.open(places.file(at, "lock"), .ReadWriteCreate)?) }
+    let held = take(places, gate, files, std.num.min(wanted, places.total))?
+    let me = std.json.encode(Holder { pid: std.sys.Process.pid().to_u64(), start: wall(), command: std.text.join(command, " ") })
+    defer drop_notes(places, held)
+    for at in held { std.sys.write_text(places.file(at, "holder"), me) catch { error => say("no note about this job: $error") } }
+    run(command, places.beat, job)?
+}
+
+/// One folder for all programs of this user. The variable TEMP will not do on Windows: MSYS2 gives its programs another one.
+priv fn folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HEMO_SLOT_DIR") is .Some(own) { return own }
+    if std.os.target() is .Windows { std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? "C:/", "Temp") } else { "/tmp" }
+}
+
+/// Windows itself starts only an .exe.
+priv fn with_shell(move command: Vec<str>, bash: str) -> Vec<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) || command[0].ends_with(".exe") { return command }
+    let text = std.sys.Fs.read_text(command[0]) catch { std.sys.IoError { .. } | std.Malformed { .. } => return command }
+    let first = text.split("\n")[0].trim()
+    if !first.starts_with("#!") || !first.contains("sh") { return command }
+    let all: Vec<str> = [bash.clone()]
+    all.append_move(move command)
+    all
+}
+
+priv fn start(args: Vec<str>) -> u8
+    needs { slot.job.Kernel, memory.Machine, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let wanted: u64 = 1
+    let first: u64 = 1
+    if args.len() > 2 && args[1] == "--places" {
+        wanted = std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        first = 3
+    }
+    if args.len() <= first || args[0] != "heavy" || wanted == 0 {
+        say(USAGE)
+        return 1
+    }
+    let set = settings.Settings.near(std.path.parent_in(std.path.host_flavor(), std.sys.Process.self_path()?) ?? ".")
+    if set.problem != "" {
+        say(set.problem)
+        return 1
+    }
+    let command = with_shell(args.slice(first, args.len()), set.bash.value)
+    let beat = std.num.parse_f64(std.sys.Env.var("HEMO_SLOT_BEAT") ?? "300") ?? 300.0
+    // Before the locks: what a killed slot leaves must not run beside the next holder.
+    let job = slot.job.begin()
+    if std.os.target() is .Windows && job is .None {
+        say("Windows gives no job object, so nothing would stop the command together with slot")
+        return 1
+    }
+    if std.sys.Env.var_non_empty(HELD) is .Some(_) { return run(command, beat, job)? }
+    let .Some(total) = set.places(memory.bytes()) else {
+        say("the setting slots (${set.slots.from}) is ${set.slots.value}, not a number from 1 to 64")
+        return 1
+    }
+    run_in_places(Places { folder: folder(), beat, total }, wanted, command, job)?
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    provide { slot.job.Kernel, memory.Machine, std.tasks.PoolTasks } {
+        start(std.os.args()) catch {
+            std.sys.IoError { kind, path } => {
+                say("$path: ${kind.message()}")
+                127
+            },
+        }
+    }
+}

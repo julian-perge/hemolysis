@@ -1,0 +1,9 @@
+namespace dev
+
+priv const FIRST_TO_BUILD: str = "the exit code of the command comes back"
+
+priv fn slot_tests(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    kit.say("build the slot that all tests share, without the limit of 30 s for a test")?
+    let _ = run_here(at, at.blood, ["test", "tools/slot", "-k", FIRST_TO_BUILD.clone(), "--timeout", "900"])?
+    run_here(at, at.blood, ["test", "tools/slot"])?
+}

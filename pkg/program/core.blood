@@ -1,0 +1,49 @@
+namespace program
+
+// The types that Ghidra's decompiler knows without any record. PcodeDataTypeManager.generateCoreTypes of Ghidra 12.2 makes them. For a program with
+// pointers of 4 bytes and the types of Visual Studio they are always these, in this order.
+
+priv const CORE: [(str, u64, u32, Kind, Letters); 37] = [
+    ("undefined4", 0xc000_0000_0000_00c0, 4, .Unknown, .No),
+    ("undefined5", 0xc000_0000_0000_00c1, 5, .Unknown, .No),
+    ("code", 0xe000_0000_0000_0001, 1, .Code, .No),
+    ("undefined6", 0xc000_0000_0000_00c2, 6, .Unknown, .No),
+    ("double", 0xc000_0000_0000_0082, 8, .Float, .No),
+    ("undefined7", 0xc000_0000_0000_00c3, 7, .Unknown, .No),
+    ("undefined8", 0xc000_0000_0000_00c4, 8, .Unknown, .No),
+    ("float10", 0xc000_0000_0000_0084, 10, .Float, .No),
+    ("float16", 0xc000_0000_0000_0085, 16, .Float, .No),
+    ("float2", 0xc000_0000_0000_0086, 2, .Float, .No),
+    ("uint16", 0xc000_0000_0000_00c8, 16, .Uint, .No),
+    ("uint3", 0xc000_0000_0000_00c9, 3, .Uint, .No),
+    ("uint5", 0xc000_0000_0000_00ca, 5, .Uint, .No),
+    ("float", 0xc000_0000_0000_008a, 4, .Float, .No),
+    ("uint6", 0xc000_0000_0000_00cb, 6, .Uint, .No),
+    ("uint7", 0xc000_0000_0000_00cc, 7, .Uint, .No),
+    ("uint", 0xc000_0000_0000_00cd, 4, .Uint, .No),
+    ("ulonglong", 0xc000_0000_0000_00d0, 8, .Uint, .No),
+    ("ushort", 0xc000_0000_0000_00d2, 2, .Uint, .No),
+    ("void", 0xc000_0000_0000_00d3, 0, .Void, .No),
+    ("int16", 0xc000_0000_0000_0094, 16, .Int, .No),
+    ("int3", 0xc000_0000_0000_0095, 3, .Int, .No),
+    ("int5", 0xc000_0000_0000_0096, 5, .Int, .No),
+    ("wchar32", 0xc000_0000_0000_00d6, 4, .Int, .Wide),
+    ("int6", 0xc000_0000_0000_0097, 6, .Int, .No),
+    ("wchar_t", 0xc000_0000_0000_00d7, 2, .Int, .Wide),
+    ("int7", 0xc000_0000_0000_0098, 7, .Int, .No),
+    ("int", 0xc000_0000_0000_0099, 4, .Int, .No),
+    ("longlong", 0xc000_0000_0000_009e, 8, .Int, .No),
+    ("short", 0xc000_0000_0000_00ad, 2, .Int, .No),
+    ("sbyte", 0xc000_0000_0000_00ae, 1, .Int, .No),
+    ("bool", 0xc000_0000_0000_0079, 1, .Bool, .No),
+    ("byte", 0xc000_0000_0000_007a, 1, .Uint, .No),
+    ("char", 0xc000_0000_0000_007b, 1, .Int, .Char),
+    ("undefined1", 0xc000_0000_0000_00bd, 1, .Unknown, .No),
+    ("undefined2", 0xc000_0000_0000_00be, 2, .Unknown, .No),
+    ("undefined3", 0xc000_0000_0000_00bf, 3, .Unknown, .No),
+]
+
+/// The address spaces of a program for this processor, with their numbers, as Ghidra's AddressFactory lists them. Those with a 0 have none.
+pub fn spaces() -> Vec<(u32, str)> { [(0, "const"), (2, "unique"), (3, "ram"), (4, "register"), (1, "OTHER"), (0, "EXTERNAL"), (0, "stack"), (0, "HASH")] }
+
+pub fn core_types() -> Vec<Type> { [.Base { name: t.0.clone(), id: t.1, size: t.2, kind: t.3, letters: t.4 } for t in CORE] }

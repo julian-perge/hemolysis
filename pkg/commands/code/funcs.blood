@@ -1,0 +1,91 @@
+namespace commands.code
+
+priv fn funcs_command() -> commands.Command {
+    commands.Command {
+        name: "funcs"
+        help: "all functions, or the executable memory that is in none"
+        when: "Use it to find a function by a part of its name, or code that belongs to no function."
+        params: [
+            commands.Param { name: "text", kind: .Text, help: "only functions with TEXT in the name, in capital or small letters", positional: true }
+            commands.Param { name: "gaps", kind: .Flag, help: "the parts of executable memory that no function holds" }
+            commands.limit()
+        ]
+        inputs: [.Facts, .Processor]
+        more: """
+            Each line has the address, the size in bytes, the tier of the name and the name. Behind a function that only jumps to another one stands
+            "thunk", and the address of the other one when it is known.
+
+              hemo funcs LoadBar
+              00097330    82  string  ShowLoadBar
+              000973B0   304  string  DrawLoadBar
+              000974E0   139  string  SetLoadBarProgress
+
+              hemo funcs --gaps --limit 1
+              00011000..0001100F  16
+            """
+        answer: funcs
+    }
+}
+
+@derive(std.Json)
+priv struct FunctionRow { address: str, name: str, size: u64, thunk: bool, target: Option<str>, tier: Option<str> }
+@derive(std.Json)
+priv struct Gap { start: str, end: str, size: u64 }
+
+priv fn funcs(g: commands.Game, a: commands.Args) -> commands.Answer {
+    if a.has("gaps") && a.has("text") { return commands.Answer.refused("a gap has no name. Leave out TEXT or --gaps") }
+    let out = commands.Answer.of(a)
+    let p: view project.Project = match g.facts { .Ok(p) => p, .Err(why) => { out.failed(NO_CODE, why); return out } }
+    if a.has("gaps") {
+        for s in gaps(p.code.bodies.all(), [program.Span { first: b.start.to_u64(), last: b.start.to_u64() + b.size.to_u64() - 1 } for b in g.sources.image.blocks if b.execute]) {
+            let size = s.last - s.first + 1
+            out.line(if a.json { std.json.encode(Gap { start: address(s.first), end: address(s.last), size }) } else { "${hex8(s.first)}..${hex8(s.last)}  $size" })
+        }
+        return out
+    }
+    let env: view ir.Env = match g.processor { .Ok(e) => e, .Err(why) => { out.failed("the processor", why); return out } }
+    let (memory, decoder) = (xbe.listing.image(g.sources.image), listing.Decoder.of(env))
+    let text = a.text("text") ?? ""
+    let any = false
+    for f in p.code.functions.all() {
+        let name = p.function_name(f.entry)
+        if !commands.holds_text(name, text) { continue }
+        any = true
+        let size = size_of(f.body)
+        // Ghidra calls a jump through a register or a pointer no thunk.
+        let jumps = p.code.instructions.at(f.entry) is .Some(i) && i.length == size && (try decoder.at(env.code[0], memory, f.entry)) is .Ok(x) && x.kind.is_jump()
+        let thunk = f.thunk is .Some(_) || jumps
+        let tier = tier_of(g, f.entry)
+        let target: Option<str> = if f.thunk is .Some(to) { .Some(address(to)) } else { .None }
+        if a.json { out.line(std.json.encode(FunctionRow { address: address(f.entry), name, size, thunk, target, tier })); continue }
+        let line = "${hex8(f.entry)}  "
+        std.text.push_pad_start(mut line, "$size", 4, std.text.Char(' '))
+        out.line("$line  ${tier ?? "-"}  $name${if thunk { "  thunk" } else { "" }}${if target is .Some(to) { " of $to" } else { "" }}")
+    }
+    if !any { out.code = commands.NOT_FOUND; out.errors.push("no function has '$text' in its name") }
+    out
+}
+
+/// What `bodies` leave of `blocks`. Both are in order, and blocks that touch are one.
+priv fn gaps(bodies: Vec<project.Piece>, blocks: Vec<program.Span>) -> Vec<program.Span> {
+    let whole: Vec<program.Span> = []
+    for b in blocks {
+        let n = whole.len()
+        if n > 0 && whole[n - 1].last + 1 == b.first { whole[n - 1].last = b.last } else { whole.push(b) }
+    }
+    let out: Vec<program.Span> = []
+    let k: u64 = 0
+    for b in whole {
+        let at = b.first
+        while k < bodies.len() && bodies[k].last.to_u64() < b.first { k += 1 }
+        while k < bodies.len() && bodies[k].first.to_u64() <= b.last {
+            let x = bodies[k]
+            if x.first.to_u64() > at { out.push(program.Span { first: at, last: x.first.to_u64() - 1 }) }
+            at = x.last.to_u64() + 1
+            if at > b.last { break }
+            k += 1
+        }
+        if at <= b.last { out.push(program.Span { first: at, last: b.last }) }
+    }
+    out
+}

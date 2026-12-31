@@ -1,0 +1,356 @@
+namespace fact_tables
+
+// Are the facts that hemo makes itself Ghidra's?   tools/bin/slot heavy FACT_TABLES check OUT [names | --update]
+//
+//   1. every table and all records for the decompiler, from one run (set own). The run gets nothing but the game file, symbols.txt and the tables of
+//      games/bustinout: it starts in a folder that has only those, and its settings lead nowhere. The reason of each row about a record is found again, see
+//      why.blood
+//   2. the names and given facts as records for the decompiler (set names)
+//   3. the C of all functions: once with our names, bodies, thunks, purges and flows and Ghidra's facts for the rest (set bodies), and once with nothing of
+//      Ghidra (set own). Then `hemo dec` makes each of these again and has to say the same
+//   4. the same comparisons with one wrong input each. Each has to name the rows that this changes
+//
+// Where the reasons of the rows in set own come from, they are also tested: `constants check` has the references of functions, `stack_tables check`
+// the stack, and `data_tables check` all that is outside functions and the C.
+//
+// With "names" it leaves 3 out, and what is wrong in code. With --update it brings docs/differences.tsv in line and leaves 4 out.
+
+/// Public like its methods, because those of a private type cannot be called from another file.
+pub struct Check {
+    root: str
+    reference: str
+    /// This program, and the one of apps/check.
+    program: str
+    check: str
+    out: str
+    list: str
+    part: Part
+    passes: bool = true
+}
+@derive(Copy, Eq)
+pub enum Part { All, Names, Update }
+
+priv const TEXTS: str = "games/bustinout"
+/// The tables, and the columns that hemo makes where these are not all.
+priv const TABLES: [(str, str); 11] = [
+    ("functions", "name,namespace,source,body,thunk,noreturn,fixup,cc,sigsrc,varargs,purge,frame,prototype"), ("variables", ""), ("symbols", ""), ("externals", "function"), ("comments", "")
+    ("instructions", ""), ("references", ""), ("data", ""), ("strings", ""), ("string-refs", ""), ("program", "")
+]
+priv fn file_of(table: str) -> str { if table == "program" { "program.txt" } else { "$table.tsv" } }
+
+/// A check that writes into `out`, which has to be new.
+pub fn Check.new(out: str, part: Part) -> Check needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let set = settings.here()
+    if set.problem != "" { fail kit.problem(set.problem) }
+    if kit.path.is_there(out) { fail kit.problem("$out is there already") }
+    std.sys.Fs.make_dir_all(out) catch { std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }
+    let program = std.sys.Process.self_path() catch { std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }
+    Check { root: set.root.clone(), reference: set.reference.value.clone(), program, check: "${set.root}/tools/bin/check", out: std.sys.Fs.resolve(out) ?? out.clone(), list: "${set.root}/docs/differences.tsv", part }
+}
+pub fn Check.wrong(mut c: Check, text: str) needs { std.sys.Stdio } fails { kit.Problem } { c.passes = false; kit.say("NOT EQUAL: $text")? }
+
+/// Put the inputs into a folder: the game file, symbols.txt and our tables.
+pub fn Check.inputs(c: Check, folder: str) needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    kit.files.write("$folder/default.xbe", kit.files.read("${c.reference}/default.xbe")?)?
+    kit.files.write("$folder/symbols.txt", kit.files.read("${c.reference}/m0/symbols.txt")?)?
+    for name in ["library", "types", "xbsymdb"] { kit.files.write("$folder/$name.tsv", kit.files.read("${c.root}/$TEXTS/$name.tsv")?)? }
+}
+
+/// Start a program like this one in a folder with inputs. It learns nothing of the computer but that folder and the cache.
+priv fn start(program: str, folder: str, cache: str, mode: str, more: Vec<str>) -> kit.run.Start {
+    let words: Vec<str> = [program.clone(), mode.clone(), "default.xbe", "symbols.txt", "."]
+    for x in more { words.push(x.clone()) }
+    kit.run.Start { words, folder: folder.clone(), env: [("HEMO_CACHE", cache.clone()), ("HEMO_REF", "$folder/nowhere"), ("HEMO_GHIDRA", "$folder/nowhere"), ("HEMO_FACTS", "$folder/nowhere"), ("HEMO_GAME", ""), ("HEMO_PROCESSORS", "")] }
+}
+pub fn Check.run(c: Check, folder: str, mode: str, more: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let done = start(c.program, folder, "${c.out}/cache", mode, more).output()?
+    if !(done.status is .Code(0)) { fail kit.problem("$mode ended with ${done.status}: ${done.stderr.trim()}") }
+    done.stderr
+}
+
+/// Start hemo in a folder with inputs. It learns nothing of the computer but that folder and the cache.
+pub fn Check.hemo(c: Check, folder: str, cache: str, more: Vec<str>) -> kit.run.Start {
+    let words: Vec<str> = ["${c.root}/tools/bin/hemo"]
+    for x in more { words.push(x.clone()) }
+    kit.run.Start { words, folder: folder.clone(), env: [
+        ("HEMO_GAME", "$folder/default.xbe"), ("HEMO_SYMBOLS", "$folder/symbols.txt"), ("HEMO_TABLES", folder.clone()), ("HEMO_CACHE", cache.clone())
+        ("HEMO_REF", "$folder/nowhere"), ("HEMO_GHIDRA", "$folder/nowhere"), ("HEMO_PROCESSORS", ""), ("HEMO_FACTS", "")
+    ] }
+}
+
+/// The words that compare a folder of tables, one command for each table. `list` gives each its list of differences.
+pub fn Check.commands(c: Check, folder: str, list: str -> str, update: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for (table, columns) in TABLES {
+        let words: Vec<str> = [c.check.clone(), "table", table.clone(), "$folder/${file_of(table)}", "--reference", "${c.reference}/m0", "--differences", list(table)]
+        if !columns.is_empty() { words.push("--columns"); words.push(columns.clone()) }
+        if update { words.push("--update") }
+        out.push(words)
+    }
+    out
+}
+pub fn Check.compared(c: Check, words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [c.check.clone()]
+    for x in words { out.push(x.clone()) }
+    for x in ["--reference", "${c.reference}/m0", "--differences", c.list.clone()] { out.push(x.clone()) }
+    out
+}
+/// Say what comparisons found, with every line where something is wrong.
+pub fn Check.report(mut c: Check, commands: Vec<Vec<str>>) needs { kit.run.Together, std.sys.Stdio } fails { kit.Problem } {
+    for done in kit.run.outputs_in(commands, c.root)? {
+        let text = "${done.stdout}${done.stderr}"
+        if done.status is .Code(0) { kit.say(text.lines()[0])? } else { c.passes = false; kit.say(text.trim())? }
+    }
+}
+/// The same comparisons, but first bring the list in line, one after the other.
+pub fn Check.settle(mut c: Check, commands: Vec<Vec<str>>) needs { kit.run.Together, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    if c.part == .Update { for words in commands { let more = words.clone(); more.push("--update"); let _ = kit.run.output_in(more, c.root)? } }
+    c.report(commands)?
+}
+
+pub fn Check.tables(mut c: Check, folder: str) needs { kit.run.Together, std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    kit.say(c.run(folder, "tables", ["${c.out}/own"])?.trim())?
+    let list = c.list.clone()
+    if c.part == .Update { for words in c.commands("${c.out}/own", { _ => list.clone() }, true) { let _ = kit.run.output_in(words, c.root)? } }
+    c.settle_reasons(folder)?
+    c.report(c.commands("${c.out}/own", { _ => list.clone() }, false))?
+    let _ = c.run(folder, "names", ["${c.reference}/m0/program.txt", "${c.out}/names.txt"])?
+    c.settle([c.compared(["table", "program", "${c.out}/names.txt", "--set", "names"])])?
+}
+
+/// Find the reason of each row about the records of set own again. With --update the list gets them.
+priv fn Check.settle_reasons(mut c: Check, folder: str) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    try {
+        let old = check.parse_list(c.list, kit.files.read_text(c.list)?)?
+        let new = c.reasons(folder, old)?
+        if c.part == .Update { kit.files.write(c.list, std.bytes.of_str(check.list_text(new)))? } else {
+            let wrong = [i for i in 0..old.len() if old[i].reason != new[i].reason || old[i].evidence != new[i].evidence]
+            for i in wrong.slice(0, std.num.min(8, wrong.len())) { c.wrong("the reason of ${old[i].name()} is '${new[i].reason}: ${new[i].evidence}'")? }
+            if wrong.len() > 8 { c.wrong("${wrong.len() - 8} more reasons are not the ones that are found")? }
+        }
+    } catch {
+        check.Stop { why, .. } | Unreadable { why } => fail kit.problem(why)
+        std.Malformed { .. } | std.Overflow { .. } => fail kit.problem("${c.list} has a key without an address")
+        std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}")
+        _ => ?
+    }
+}
+pub fn Check.facts(c: Check, folder: str) -> Facts needs { std.sys.Host, std.tasks.Tasks } fails { Unreadable, std.sys.IoError } {
+    let cache = project.Cache.here()
+    if !cache.build.is_empty() { cache.folder = "${c.out}/cache" }
+    facts_with(cache, "$folder/default.xbe", "$folder/symbols.txt", folder)?
+}
+/// The list with the reasons that our facts, from the cache of this check, and Ghidra's give now.
+priv fn Check.reasons(c: Check, folder: str, rows: Vec<check.Listed>) -> Vec<check.Listed> needs { std.sys.Host, std.tasks.Tasks } fails { Unreadable, std.sys.IoError, std.Malformed, std.Overflow } {
+    let f = c.facts(folder)?
+    let t =delink.tables.read("${c.reference}/m0", xbe.listing.image(f.sources.image)) catch { delink.tables.Bad { file, line } => fail Unreadable { why: "$file:$line is malformed" }, _ => ? }
+    let tables = labels.Tables.of(t)
+    with_reasons(both_sides(f.all, tables, records("${c.reference}/m0/program.txt")?, rows)?, rows)?
+}
+
+// ---- The C
+
+priv fn c_of(env: ir.Env, x: xbe.Image, p: program.Program, functions: Vec<u64>) -> Vec<(u64, program.engine.Answer)> needs { std.tasks.Tasks } fails { kit.Problem } {
+    try {
+        program.engine.c_of(env, [program.engine.Section { at: s.start, size: s.size, bytes: s.data.clone() } for s in xbe.listing.image(x).sections], p, functions)?
+    } catch { program.engine.Failed { why } => fail kit.problem(why) }
+}
+priv fn texts(all: Vec<(u64, program.engine.Answer)>) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for x in all { program.engine.put_answer(mut o, hex8(x.0), x.1) }
+    o
+}
+priv fn records_in(path: str) -> program.Program needs { std.sys.Fs } fails { kit.Problem } {
+    records(path) catch { Unreadable { why } => fail kit.problem(why), std.sys.IoError { path: at, kind } => fail kit.problem("$at: ${kind.message()}") }
+}
+
+pub fn Check.texts(mut c: Check, folder: str) needs { kit.run.Together, std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let x = xbe.Image.parse(kit.files.read("$folder/default.xbe")?.into_vec()) catch { xbe.Error { field, why } => fail kit.problem("$field: $why"), _ => ? }
+    let _ = c.run(folder, "facts", ["${c.reference}/m0/program.txt", "${c.out}/bodies.txt"])?
+    let p = records_in("${c.out}/bodies.txt")?
+    let env = builtin.env() catch { ir.BadEnv { why } => fail kit.problem(why) }
+    kit.files.write("${c.out}/bodies.c", texts(c_of(env, x, p, [f.entry for f in p.functions])?))?
+    let _ = c.run(folder, "c", ["${c.out}/own.c"])?
+    c.settle([c.compared(["c", "${c.out}/$set.c", "--set", set.clone()]) for set in ["bodies", "own"]])?
+    c.count_c(folder)?
+    c.on_demand(folder)?
+    if c.part == .All { c.plant_variable(env, x)? }
+}
+
+@derive(std.Json)
+priv struct Shown { code: Option<str>, error: Option<str> }
+/// How many functions one hemo gets. A command of Windows has at most 32,767 characters.
+priv const EACH: u64 = 1500
+
+/// `hemo dec` asks only for the facts that a function needs. The C of all functions has to be the one from all facts at once.
+pub fn Check.on_demand(mut c: Check, folder: str) needs { kit.run.Together, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let cache = "${c.out}/hemo"
+    let _ = c.hemo(folder, cache, ["info", "--facts"]).output()?
+    let all = [l.split("\t")[0].clone() for l in kit.files.read_text("${c.out}/own/functions.tsv")?.lines() if !l.starts_with("EXTERNAL")]
+    let commands: Vec<std.sys.Command> = []
+    for k in 0..(all.len() + EACH - 1) / EACH {
+        let words: Vec<str> = ["dec", "--json"]
+        for at in all.view_of()[k * EACH..std.num.min((k + 1) * EACH, all.len())] { words.push("0x$at") }
+        let s = c.hemo(folder, cache, words)
+        let x = kit.run.command(s.words, s.folder)
+        x.env = .Some(kit.run.environment(s.env))
+        commands.push(move x)
+    }
+    let (o, i) = (std.bytes.Bytes.new(), 0u64)
+    for done in kit.run.outputs(commands)? { for l in done.stdout.lines() {
+        let x = std.json.decode<Shown>(l) catch { std.json.Bad { .. } => fail kit.problem("hemo dec prints no JSON: $l") }
+        if i == all.len() { fail kit.problem("hemo dec has more answers than questions") }
+        program.engine.put_answer(mut o, all[i], if x.code is .Some(text) { .C(text.clone()) } else { .Failed((x.error ?? "").replace("the engine gives no C: ", "")) })
+        i += 1
+    } }
+    let whole = kit.files.read("${c.out}/own.c")?
+    if o.view_of() == whole.view_of() { return kit.say("hemo dec gives the same C for ${all.len()} functions, each from the facts that it asks for")? }
+    kit.files.write("${c.out}/hemo.c", o)?
+    c.wrong("hemo dec has $i answers, and not the C of ${c.out}/own.c. Its own is in ${c.out}/hemo.c")?
+}
+
+// ---- Planted errors
+
+/// The rows of a list that have no reason: table, key and what differs.
+priv fn new_rows(path: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let out: Vec<str> = []
+    for l in kit.files.read_text(path)?.lines() { let w = l.split("\t"); if w.len() == 8 && w[6].is_empty() { out.push("${w[0]}/${w[1]} ${w[3]}") } }
+    out
+}
+pub fn Check.expect(mut c: Check, what: str, found: Vec<str>, rows: Vec<str>) needs { std.sys.Env, std.sys.Stdio } fails { kit.Problem } {
+    if std.sys.Env.var_non_empty("SHOW") is .Some(_) { for f in found { kit.say("  $f")? } }
+    let missing = [r.clone() for r in rows if !found.contains(r)]
+    if missing.is_empty() { return kit.say("planted, found: $what, ${std.text.join(rows, ", ")}, one of ${found.len()} rows")? }
+    c.wrong("planted, not found: $what. The comparison should name ${std.text.join(missing, ", ")}, but names ${std.text.join(found.slice(0, std.num.min(8, found.len())), ", ")}")?
+}
+
+pub enum Change {
+    Text { file: str, old: str, new: str }
+    /// Bytes of the game file.
+    Bytes { at: u64, new: Vec<u8> }
+}
+/// `names` says that the rows are those of set names.
+pub struct Plant { what: str, change: Change, rows: Vec<str>, code: bool = true, names: bool = false }
+priv fn text(what: str, file: str, old: str, new: str, row: str) -> Plant { Plant { what: what.clone(), change: .Text { file: file.clone(), old: old.clone(), new: new.clone() }, rows: [row.clone()], code: false } }
+
+priv fn plants() -> Vec<Plant> {
+    [
+        Plant { rows: ["functions/00011610 name", "program/own|00011610 value", "program/callee|00011610 value"], ..text("a wrong name in symbols.txt", "symbols.txt", "\tGetGameTitleString\t", "\tGetGameTitle\t", "") }
+        Plant { names: true, ..text("a wrong name in symbols.txt", "symbols.txt", "\tGetGameTitleString\t", "\tGetGameTitle\t", "program/own|00011610 value") }
+        text("a wrong name in library.tsv", "library.tsv", "0x00220D45\tname\t_fwrite\t", "0x00220D45\tname\t_fwrit\t", "symbols/00220d45|_fwrite|Global lost")
+        text("a wrong name in xbsymdb.tsv", "xbsymdb.tsv", "0x00264820\tD3D8\tD3D_g_DeferredRenderState\t", "0x00264820\tD3D8\tD3D_g_Deferred\t", "symbols/00264820|D3D_g_DeferredRenderState|D3D8 lost")
+        text("a wrong library in xbsymdb.tsv", "xbsymdb.tsv", "0x00100200\tXAPILIB\tSetEvent", "0x00100200\tXAPI\tSetEvent", "functions/00100200 namespace")
+        text("a wrong signature", "library.tsv", "(char * __s, int __c)", "(char * __s, uint __c)", "functions/0021e330 prototype")
+        text("a wrong fixup", "library.tsv", "fixup\tSEH_prolog", "fixup\tEH_prolog", "functions/0021fd94 fixup")
+        text("a wrong comment", "library.tsv", "\\n _atol\\n", "\\n _atoll\\n", "comments/0021e23d|PLATE text")
+        Plant { names: true, ..text("a wrong prototype of a call", "library.tsv", "0x0001258D\tcall\tint (char *, char *, ..., int, int)", "0x0001258D\tcall\tint (char *, char *, int, ..., int)", "program/own|00012280 value") }
+        text("a wrong prototype of a call", "library.tsv", "0x0001258D\tcall\tint (char *, char *, ..., int, int)", "0x0001258D\tcall\tint (char *, char *, ..., int, uint)", "program/name|0001258d value")
+        text("a wrong type", "types.tsv", "36 long tm_gmtoff", "36 int tm_gmtoff", r"program/type|tm\|100000000000005 value")
+        Plant { names: true, ..text("a wrong type", "types.tsv", "36 long tm_gmtoff", "36 int tm_gmtoff", r"program/type|tm\|100000000000005 value") }
+        // 000126b0 calls 000120a0 and then returns.
+        Plant { what: "a wrong no-return function", change: .Text { file: "library.tsv", old: "0x002230FD\tnoreturn", new: "0x000120A0\tnoreturn" }, rows: ["functions/000120a0 noreturn", "functions/000126b0 body", "functions/000126b0 purge", "instructions/000126ca flow", "program/own|000120a0 value", "program/body|000126b0 value", "functions/00224bc6 body", "instructions/00224bd9 flow"] }
+        // 00232e00 ends in a jump to 000111c0.
+        Plant { what: "a missing function start", change: .Text { file: "symbols.txt", old: "0x000111C0\tfunction", new: "0x000111C0\tdata" }, rows: ["functions/000111c0 lost", "program/callee|000111c0 lost", "functions/00232e00 body", "instructions/00232e03 flow"] }
+        // The first number of the table at 000110e8 is the second one.
+        Plant { what: "a wrong switch target", change: .Bytes { at: 0x10e8, new: b"\xd1" }, rows: ["functions/000110b0 body", "symbols/000110d8|caseD_fffffffd|switchD_000110bc lost", "instructions/000110d8 lost", "program/name|000110d8 lost"] }
+        // 00012783 is MOV ECX,dword ptr [ESP + 0xc].
+        Plant { what: "a load of 1 byte and not 4 from the stack", change: .Bytes { at: 0x2783, new: b"\x8a" }, rows: ["variables/00012730|local|local_c type", "variables/00012730|local|local_c storage", "program/own|00012730 value"] }
+        Plant { what: "a load from a lower place on the stack", change: .Bytes { at: 0x2786, new: b"\x80" }, rows: ["functions/00012730 frame"] }
+        // 001003ef is PUSH 0x0.
+        Plant { what: "another number in an instruction", change: .Bytes { at: 0xf03f0, new: b"\x01" }, rows: ["instructions/001003ef text"] }
+        // 001003f5 is CALL [0x002e1c30].
+        Plant { what: "a call of another function of the kernel", change: .Bytes { at: 0xf03f7, new: b"\x34" }, rows: ["instructions/001003f5 text", "references/001003f5|002e1c30|0 lost", "references/001003f5|EXTERNAL:0000000d|-1 lost", "externals/xboxkrnl.exe|NtReleaseMutant function", "program/extern|002e1c30 value"] }
+        // The first place where the switch at 0002039b goes. That code is in no function.
+        Plant { what: "another place in the table of a switch", change: .Bytes { at: 0x10ec8, new: b"\xaa" }, rows: ["instructions/000203a2 lost", "references/0002039b|000203a2|-1 lost"] }
+        // Only this pointer goes to the code there.
+        Plant { what: "a pointer to code that is 0", change: .Bytes { at: 0x2d2390, new: b"\x00\x00\x00\x00" }, rows: ["data/002e3f90 lost", "references/002e3f90|00051070|0 lost", "instructions/00051070 lost", "program/data|002e3f90 lost", "program/label|00051070 lost", "program/name|00051070 lost"] }
+        // "bladder decrement, awake", which only code outside functions uses.
+        Plant { what: "a text that ends sooner", change: .Bytes { at: 0x2e1553, new: b"\x00" }, rows: ["data/002f314c length", "strings/002f314c text", "program/string|002f314c text", "program/data|002f314c value"] }
+        // " Killing Source: ", which one function uses.
+        Plant { what: "a text that is not there", change: .Bytes { at: 0x2e1718, new: b"\x00" }, rows: ["strings/002f3318 lost", "string-refs/001CC950|002F3318 lost", "program/string|002f3318 lost"] }
+    ]
+}
+
+/// Replace a part of a file in a folder with inputs. False when that changes nothing.
+priv fn change(folder: str, x: Change) -> bool needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    match x {
+        .Text { file, old, new } => {
+            let all = kit.files.read_text("$folder/$file")?
+            let at = all.find(old) catch { NotFound { .. } => return false }
+            kit.files.write("$folder/$file", std.bytes.of_str("${all[..at]}$new${all[at + old.len()..]}"))?
+        }
+        .Bytes { at, new } => {
+            let all = kit.files.read("$folder/default.xbe")?.into_vec()
+            for i in 0..new.len() { all[at + i] = new[i] }
+            kit.files.write("$folder/default.xbe", all)?
+        }
+    }
+    true
+}
+
+pub fn Check.plant(mut c: Check, x: Plant) needs { kit.run.Together, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let folder = "${c.out}/plant"
+    c.inputs(folder)?
+    if !change(folder, x.change)? { return c.wrong("the inputs have no place for the plant: ${x.what}")? }
+    let list = kit.files.read(c.list)?
+    let found: Vec<str> = []
+    if x.names {
+        kit.files.write("$folder/program.list", list)?
+        let _ = c.run(folder, "names", ["${c.reference}/m0/program.txt", "$folder/names.txt"])?
+        let _ = kit.run.output_in([c.check.clone(), "table", "program", "$folder/names.txt", "--set", "names", "--reference", "${c.reference}/m0", "--differences", "$folder/program.list", "--update"], c.root)?
+        found = new_rows("$folder/program.list")?
+    } else {
+        for (table, _) in TABLES { kit.files.write("$folder/$table.list", list)? }
+        let _ = c.run(folder, "tables", ["$folder/out"])?
+        let _ = kit.run.outputs_in(c.commands("$folder/out", { table => "$folder/$table.list" }, true), c.root)?
+        for (table, _) in TABLES { found.append_move(new_rows("$folder/$table.list")?) }
+    }
+    c.expect(x.what, found, x.rows)?
+}
+
+/// Take the first record of each kind away. Some kinds do not depend on the inputs, so no change of those could show that they are compared.
+pub fn Check.plant_records(mut c: Check) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let (kinds, rows, left): (Set<str>, Vec<str>, std.bytes.Bytes) = (Set.new(), [], std.bytes.Bytes.new())
+    for l in kit.files.read_text("${c.out}/own/program.txt")?.lines() {
+        let w = l.split("\t")
+        // The name of a space belongs to its key.
+        if kinds.insert(w[0].clone()) { rows.push("program/${check.join_cells(w.slice(0, if w[0] == "space" { 3 } else { 2 }))} lost") } else { left.push_str("$l\n") }
+    }
+    kit.files.write("${c.out}/planted.txt", left)?
+    kit.files.write("${c.out}/planted.list", kit.files.read(c.list)?)?
+    let _ = kit.run.output_in([c.check.clone(), "table", "program", "${c.out}/planted.txt", "--set", "own", "--reference", "${c.reference}/m0", "--differences", "${c.out}/planted.list", "--update"], c.root)?
+    c.expect("one record of each kind away", new_rows("${c.out}/planted.list")?, rows)?
+}
+
+/// Take a variable away from the facts. The C of its function shows it.
+pub fn Check.plant_variable(mut c: Check, env: ir.Env, x: xbe.Image) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { kit.Problem } {
+    let at: u64 = 0x11440
+    let p = records_in("${c.out}/own/program.txt")?
+    for f in mut p.functions { if f.entry == at { f.locals.retain { l => l.name != "local_8" } } }
+    // Its answer in place of the one that is there.
+    let all = kit.files.read_text("${c.out}/own.c")?
+    let from = all.find("=== ${hex8(at)} ") ?? all.len()
+    let end = all.find_from("\n=== ", from) ?? all.len()
+    kit.files.write("${c.out}/planted.c", std.bytes.of_str("${all[..from]}${std.text.from_utf8_lossy(texts(c_of(env, x, p, [at])?))}${all[std.num.min(end + 1, all.len())..]}"))?
+    kit.files.write("${c.out}/planted.list", kit.files.read(c.list)?)?
+    let _ = kit.run.output_in([c.check.clone(), "c", "${c.out}/planted.c", "--set", "own", "--reference", "${c.reference}/m0", "--differences", "${c.out}/planted.list", "--update"], c.root)?
+    c.expect("a variable that is not there", new_rows("${c.out}/planted.list")?, ["c/00011440 text"])?
+}
+
+priv fn check_all(out: str, part: Part) -> u8 needs { std.sys.Host, std.tasks.Tasks, kit.run.Together } fails { kit.Problem } {
+    let c = Check.new(out, part)?
+    let folder = "${c.out}/in"
+    c.inputs(folder)?
+    c.tables(folder)?
+    if part != .Names { c.texts(folder)? }
+    let planted_in_c: u64 = 8
+    let count = if part == .All { planted_in_c } else { 0 }
+    if part != .Update {
+        for x in plants() { if part == .All || !x.code { c.plant(x)?; count += 1 } }
+        c.plant_records()?
+        count += 1
+    }
+    if !c.passes { kit.say("NOT EQUAL, see above")?; return 1 }
+    kit.say("all facts of hemo are Ghidra's or listed, and $count planted errors are found")?
+    0
+}

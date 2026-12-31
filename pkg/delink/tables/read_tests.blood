@@ -1,0 +1,51 @@
+namespace delink.tables
+
+priv const FILES: [(str, str); 6] = [
+    ("functions.tsv", "00011010\tf\ta::b\tDEFAULT\t00011010-00011014,00012000-00012003,\t-\nEXTERNAL:00000001\tg\tx.exe\tIMPORTED\t\t-\n"),
+    ("instructions.tsv", "00011010\t4\tMOV EAX,dword ptr [ESP + 0x8]\tNONE\n00011014\t1\tRET\tNONE\n"),
+    ("references.tsv", "00011010\tStack[-0x10]\t1\tREAD\tANALYSIS\tprimary\t-\n00011010\tEXTERNAL:0000000a\t-1\tCOMPUTED_CALL\tANALYSIS\t-\t-\n00011014\t00012000\t0\tUNCONDITIONAL_CALL\tDEFAULT\tprimary\toffset=-4\n"),
+    ("types.tsv", "/a/pair\tStructureDB\t12\tx\t/a/pair\\npack()\\nStructure pair {\\n   0   char *   4   first   \"\"\\n   4   word[2][2]   8   rest   \"\"\\n}\\n\n"),
+    ("data.tsv", "00012000\t4\t/undefined *\n00012004\t12\t/a/pair\n00012010\t2\t/string\n"),
+    ("symbols.tsv", "00012000\tx\tGlobal\tLabel\tANALYSIS\tprimary\t-\n00011010\tf\ta::b\tFunction\tDEFAULT\tprimary\t-\nEXTERNAL:00000003\ty\tx.exe\tLabel\tIMPORTED\tprimary\t-\n"),
+]
+
+/// Read the tables, with `text` in place of the one named `file`.
+priv fn read_with(file: str, text: str) -> delink.Input needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Bad } {
+    let t = std.r#test.TempDir.with_prefix("delink")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    for (name, content) in FILES { std.sys.write_text("${t.path()}/$name", if name == file { text } else { content })? }
+    read(t.path(), listing.Image {})?
+}
+
+test "read the tables" {
+    provide { std.sys.Host } {
+        let p = read_with("", "")?
+        assert p.functions.len() == 1 && p.functions[0].within == "a::b" && p.functions[0].body.len() == 2
+        assert p.functions[0].body[1] == program.Span { first: 0x12000, last: 0x12003 }
+        assert p.instructions.len() == 2 && p.instructions[0].length == 4
+        assert p.references[0].to == analysis.Reference.Target.Stack(-16) && p.references[0].operand == Option<u32>.Some(1)
+        assert p.references[1].to == analysis.Reference.Target.External(10) && !p.references[1].primary && p.references[1].operand is .None
+        assert p.references[2].to == analysis.Reference.Target.Memory(0x12000) && p.references[2].offset == Option<i64>.Some(-4)
+        assert p.labels.len() == 1 && p.labels[0].name == "x" && p.labels[0].within == "" && p.labels[0].primary
+        assert p.data.len() == 3 && p.data[0].ty is .Pointer && p.data[2].ty is .Plain("string")
+        let .Struct { fields, .. } = p.data[1].ty else { assert false; return }
+        assert fields.len() == 2 && fields[0].name == "first" && fields[0].ty is .Pointer && fields[1].offset == 4 && fields[1].size == 8
+        let .Array { count, of } = fields[1].ty else { assert false; return }
+        assert count == 2 && of.view() is .Array { count: 2, .. }
+    }
+}
+
+test "a damaged table is refused with its line" {
+    provide { std.sys.Host } {
+        for (file, text, line) in [
+            ("instructions.tsv", "00011010\t4\n00011014\n", 2u64),
+            ("instructions.tsv", "00011010\t4", 1),
+            ("references.tsv", "00011014\t00012000\t0\tJUMPS\tDEFAULT\tprimary\t-\n", 1),
+            ("references.tsv", "00011014\t00012000\t0\tDATA\tDEFAULT\tfirst\t-\n", 1),
+            ("functions.tsv", "00011010\tf\tGlobal\tDEFAULT\t00011010\t-\n", 1),
+        ] {
+            let (f, l) = try { let _ = read_with(file, text)?; ("", 0u64) } catch { Bad { file, line } => (file.clone(), line), _ => ? }
+            assert f == file && l == line
+        }
+    }
+}

@@ -1,0 +1,37 @@
+namespace dev
+
+/// The clone that vendor/bludra comes from.
+priv fn bludra_clone(at: Place) -> str { "${at.set.reference.value}/prior-art/ext/flarialmc_bludra" }
+
+/// `dev vendor bludra [CLONE] [OUT]` and `dev vendor ghidra [GHIDRA] [OUT]`.
+priv fn vendor(set: settings.Settings, words: Vec<str>) -> u8 needs { Machine } fails { kit.Problem } {
+    try {
+        let folder = std.test.TempDir.with_prefix("dev-vendor")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let at = Place { set: set.clone(), scratch: folder.path(), blood: blood_path()? }
+        if words[0] == "bludra" { make_bludra(at, words.get_cloned(1) ?? bludra_clone(at), words.get_cloned(2) ?? "${set.root}/vendor/bludra")? }
+        else { make_ghidra(at, words.get_cloned(1) ?? set.ghidra.value.clone(), words.get_cloned(2) ?? set.root.clone())? }
+    } catch {
+        kit.Problem { why } => fail kit.problem(why),
+        e => fail broken(e),
+    }
+    0
+}
+
+/// Whether the vendored files are what the commands make.
+priv fn vendored(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let (root, again) = (at.set.root.clone(), "${at.scratch}/again")
+    try {
+        make_bludra(at, bludra_clone(at), "$again/vendor/bludra")?
+        make_ghidra(at, at.set.ghidra.value, again)?
+    } catch {
+        kit.Problem { why } => fail kit.problem(why),
+        e => fail broken(e),
+    }
+    let good = same_files("vendor/bludra", "$again/vendor/bludra", "$root/vendor/bludra")?
+    good = same_files("vendor/ghidra", "$again/vendor/ghidra", "$root/vendor/ghidra")? && good
+    good = same("pkg/builtin/files.blood", kit.files.read("$again/pkg/builtin/files.blood")?, kit.files.read("$root/pkg/builtin/files.blood")?)? && good
+    if !good { return 1 }
+    kit.say("vendor/bludra, vendor/ghidra and pkg/builtin/files.blood are what dev vendor makes")?
+    0
+}

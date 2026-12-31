@@ -1,0 +1,78 @@
+namespace check
+
+/// What docs/differences.tsv says about the differences that a run found. All numbers are places in one of the two lists.
+pub struct Verdict {
+    pub listed: u64 = 0
+    pub unlisted: Vec<u64> = []
+    /// Listed rows that are equal now.
+    pub equal_now: Vec<u64> = []
+    /// Listed rows that differ in another way now.
+    pub moved: Vec<u64> = []
+    pub faults: Vec<(u64, str)> = []
+}
+
+pub fn Verdict.passes(v: Verdict) -> bool {
+    v.unlisted.is_empty() && v.equal_now.is_empty() && v.moved.is_empty() && v.faults.is_empty()
+}
+
+pub fn judge(
+    table: str,
+    set: str,
+    found: Vec<Found>,
+    list: Vec<Listed>,
+    is_same: (Found, Listed) -> bool,
+    is_compared: Listed -> bool fails E,
+) -> Verdict fails E {
+    let v = Verdict {}
+    let named = places_of(list)
+    let left: Map<str, u64> = Map.new()
+    for i in 0..list.len() { if list[i].table == table && list[i].set == set { left.insert("${list[i].key}\t${list[i].what}", i) } }
+    let one_sided: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    for i in 0..found.len() {
+        let f = found[i]
+        keys.insert(f.key.clone())
+        if f.what == "lost" || f.what == "extra" || table == "c" { one_sided.insert(f.key.clone()) }
+        let .Some(at) = left.remove("${f.key}\t${f.what}") else {
+            v.unlisted.push(i)
+            continue
+        }
+        if !is_same(f, list[at]) {
+            v.moved.push(at)
+            continue
+        }
+        v.listed += 1
+        if reason_fault(list, named, at) is .Some(why) { v.faults.push((at, why)) }
+    }
+    for at in left.values_view() {
+        let d = list[at]
+        if !is_compared(d)? { continue }
+        let row_gone = d.what == "lost" || d.what == "extra"
+        if one_sided.contains(d.key) || row_gone && keys.contains(d.key) { v.moved.push(at) } else { v.equal_now.push(at) }
+    }
+    v.moved.sort()
+    v.equal_now.sort()
+    v
+}
+
+/// The list as it must be for this run to find nothing unlisted. What is new or has moved gets no reason: a person or an agent has to find it.
+pub fn updated(table: str, set: str, found: Vec<Found>, list: Vec<Listed>, v: Verdict) -> Vec<Listed> {
+    let rows: Vec<Listed> = []
+    let gone: Set<u64> = Set.new()
+    for i in v.equal_now { gone.insert(i) }
+    for i in v.moved { gone.insert(i) }
+    let kept: Set<str> = Set.new()
+    for i in 0..list.len() {
+        if gone.contains(i) { continue }
+        if list[i].table == table && list[i].set == set { kept.insert("${list[i].key}\t${list[i].what}") }
+        rows.push(list[i].clone())
+    }
+    for f in found {
+        if kept.contains("${f.key}\t${f.what}") { continue }
+        rows.push(Listed {
+            line: 0, table: table.clone(), key: f.key.clone(), set: set.clone(), what: f.what.clone(),
+            reference: f.reference.clone(), ours: f.ours.clone(), reason: "", evidence: "",
+        })
+    }
+    rows
+}

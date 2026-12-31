@@ -1,0 +1,28 @@
+namespace datatests
+
+// datatests PROCESSORS [show] < FILES: Ghidra's own test files (src/decompile/datatests/*.xml), one name per line. PROCESSORS is Ghidra's folder of that
+// name, or several with ":" between. With `show`, what the console says and prints follows each file.
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => return 2 }
+    let (all, good): (u64, u64) = (0, 0)
+    let out = std.bytes.Bytes.new()
+    for file in (input.to_str() ?? "").lines() {
+        let t = script.Test.parse(std.sys.Fs.read(file) ?? []) catch { script.Bad { why } => { out.push_str("ERROR $file: $why\n"); continue } }
+        all += t.matches.len()
+        // A new Env for each file, because a test changes it.
+        let shelf = langs.Shelf.open(a[0])
+        let k = shelf.fetch(t.arch) catch { ir.BadEnv { why } => { out.push_str("ERROR $file: $why\n"); continue } }
+        let env = shelf.envs.remove(k) catch { NotFound { .. } => continue }
+        let s = script.Session.open(move env, t) catch { script.Bad { why } => { out.push_str("ERROR $file: $why\n"); continue } }
+        s.run(t.commands)
+        if s.failed { for l in s.log { out.push_str("ERROR $file: $l\n") }; continue }
+        let r = t.score(s.out)
+        for i in 0..r.len() { if r[i] { good += 1 } else { out.push_str("FAIL ${t.matches[i].name}\n") } }
+        if a.len() > 1 { for l in s.log { out.push_str("$l\n") }; out.push_bytes(s.out) }
+    }
+    out.push_str("tests $all, passed $good\n")
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 2 }
+    if good == all { 0 } else { 1 }
+}

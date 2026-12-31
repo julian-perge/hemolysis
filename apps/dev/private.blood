@@ -1,0 +1,145 @@
+/// The search for private words in a folder that others will see: the names of its files, what is in them, and its commit.
+/// The words are not in this repo. They come from this computer, and from the file run/private-words.txt of "ref".
+namespace dev
+
+priv const WORDS_FILE: str = "run/private-words.txt"
+
+/// These may stand in a public file, although a private word is a part of them.
+priv const FINE: [(str, str); 1] = [
+    ("julian-perge", "the public name on GitHub, of the author and in the addresses of public repos")
+]
+
+priv fn pattern_of(words: Vec<str>) -> Option<regex.Matcher> fails { kit.Problem } {
+    if words.is_empty() { fail kit.problem("there is no private word to search for") }
+    let all = std.text.join(["(?:$word)" for word in words], "|")
+    let options = regex.CompileOptions { unicode: false, budget: .Runtime }
+    .Some(regex.Matcher.compile("(?i)$all", options) catch { regex.Refused { .. } => fail kit.problem("a private word is no regular expression") })
+}
+
+/// A pattern for the text itself, and for a path with the other slashes or with doubled ones.
+priv fn literally(text: str) -> str {
+    let out = ""
+    for c in text.replace("\\", "/").chars() {
+        if c == '/' { out.push("[/\\\\]+"); continue }
+        if c < 128 && !regex.is_word_scalar(c) { out.push("\\") }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// What tells who and where this computer is.
+priv fn computer_words(set: settings.Settings) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let texts: Vec<str> = [kit.path.home()]
+    for name in ["USERNAME", "USER", "LOGNAME", "USERPROFILE", "COMPUTERNAME"] { texts.push(std.sys.Env.var(name) ?? "") }
+    texts.push(kit.run.text(["hostname"])?.split(".")[0].clone())
+    for name in ["user.name", "user.email"] {
+        let value = kit.run.output_in(["git", "config", name.clone()], set.root)?.stdout.trim()
+        texts.push(value.split("@")[0].clone())
+        texts.push(value)
+    }
+    for one in set.all() { if one.from != "default" && one.value.contains("/") { texts.push(one.value.clone()) } }
+    let words: Vec<str> = []
+    for text in texts {
+        let word = literally(text.trim())
+        if word == "" || words.contains(word) { continue }
+        if text.trim().len() < 3 { fail kit.problem("'$text' of this computer is too short to search for") }
+        words.push(word)
+    }
+    words
+}
+
+/// One word or regular expression in each line. A line that starts with # is a comment.
+priv fn listed_words(text: str) -> Vec<str> { [line.trim() for line in text.lines() if line.trim() != "" && !line.trim().starts_with("#")] }
+
+priv fn private_words(set: settings.Settings) -> Option<regex.Matcher> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let path = "${set.reference.value}/$WORDS_FILE"
+    if !kit.path.is_there(path) { fail kit.problem("$path is not there: write the private words into it, one in each line") }
+    let words = computer_words(set)?
+    words.append_move(listed_words(kit.files.read_text(path)?))
+    pattern_of(words)?
+}
+
+priv fn is_fine(bytes: [u8], span: regex.Span) -> bool {
+    for (text, _) in FINE {
+        let from = span.lo - std.num.min(span.lo, text.len())
+        let to = std.num.min(span.hi + text.len(), bytes.len())
+        for at in from..to {
+            let end = at + text.len()
+            if at <= span.lo && end >= span.hi && end <= to && std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[at..end])) == text { return true }
+        }
+    }
+    false
+}
+
+/// One line for each private word in the bytes, with the first place that has it.
+priv fn words_in(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(matcher) = words else { return found }
+    let seen: Vec<str> = []
+    for span in regex.find_all_bytes(matcher, bytes).view_of() {
+        let word = std.text.from_utf8_lossy(bytes[span.lo..span.hi])
+        if seen.contains(word) || is_fine(bytes, span) { continue }
+        found.push("$place:${std.bytes.count_byte(bytes[..span.lo], '\n') + 1}: $word")
+        seen.push(word)
+    }
+    found
+}
+
+priv fn words_in_file(words: Option<regex.Matcher>, name: str, bytes: [u8]) -> Vec<str> fails { kit.Problem } {
+    let found = words_in(words, "the name of $name", std.bytes.of_str(name))
+    found.append_move(words_in(words, name, bytes))
+    // Programs of Windows hold texts as UTF-16, which has a zero behind each of these letters.
+    if std.bytes.count_byte(bytes, 0) > 0 {
+        let letters = [c for c in bytes if c != 0]
+        found.append_move(words_in(words, "$name, without its zeros", letters))
+    }
+    // A language file of Ghidra is four bytes and a zlib stream.
+    if name.ends_with(".sla") && bytes.len() > 4 {
+        let options = std.compress.deflate.Options { max_out: 1_073_741_824 }
+        let unpacked = std.compress.deflate.inflate_zlib(bytes[4..], options) catch { _ => fail kit.problem("$name cannot be unpacked") }
+        found.append_move(words_in(words, "$name, unpacked", unpacked))
+    }
+    found
+}
+
+/// Runs git without the settings and the time zone of this computer.
+priv fn git(folder: str, words: Vec<str>, env: Vec<(str, str)> = [], stdin: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let all: Vec<str> = ["git", "-C", folder.clone()]
+    all.append_cloned(words)
+    let variables: Vec<(str, str)> = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("TZ", "UTC0")]
+    variables.append_cloned(env)
+    let done = kit.run.Start { words: all, env: variables, stdin: stdin.clone() }.output()?
+    if !(done.status is .Code(0)) { fail kit.problem("git ${std.text.join(words, " ")}: ${done.stderr.trim()}") }
+    done.stdout.trim()
+}
+
+/// The history has to be one commit with exactly the files of the folder, and git may keep nothing else.
+priv fn wrong_history(folder: str, words: Option<regex.Matcher>) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let wrong: Vec<str> = []
+    let commits: u64 = 0
+    for line in git(folder, ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)"])?.lines() {
+        let cells = line.trim().split(" ")
+        if cells[0] == "commit" { commits += 1 }
+        if cells[0] != "commit" && cells[0] != "tag" { continue }
+        let text = git(folder, ["cat-file", "-p", cells[1].clone()])?
+        wrong.append_move(words_in(words, "${cells[0]} ${cells[1][..8]}", std.bytes.of_str(text)))
+    }
+    if commits != 1 { wrong.push("$commits commits, not one") }
+    for line in git(folder, ["fsck", "--unreachable", "--no-reflogs", "--no-progress"])?.lines() { wrong.push(line.trim()) }
+    for line in git(folder, ["status", "--porcelain", "--untracked-files=all"])?.lines() { wrong.push("not as in the commit: ${line.trim()}") }
+    wrong
+}
+
+/// The number of files, and every place below the folder that has a private word.
+priv fn search(folder: str, words: Option<regex.Matcher>) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let found: Vec<str> = []
+    let count: u64 = 0
+    for name in files_in(folder)? {
+        // They are packed. wrong_history reads the commit, and finds each blob that is no file of the folder.
+        if name.starts_with(".git/objects/") { continue }
+        count += 1
+        found.append_move(words_in_file(words, name, kit.files.read("$folder/$name")?)?)
+    }
+    if kit.path.is_there("$folder/.git") { found.append_move(wrong_history(folder, words)?) }
+    (count, found)
+}

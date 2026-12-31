@@ -1,0 +1,221 @@
+namespace analysis.values
+
+// What the work on every function needs of the whole program. Nothing here changes while functions are at work, so many threads can share it.
+
+pub struct Scene {
+    pub env: ir.Env
+    pub memory: listing.Image
+    /// The functions with body, purge, convention, fixup and whether they return, the flows, the imports and the blocks.
+    pub program: program.Program
+    pub code: Code
+    /// Where instructions write to an address that they name themselves. Such a place is not constant.
+    written: Set<u64> = Set.new()
+    /// Addresses outside the memory that instructions name themselves.
+    pub outside: Set<u64> = Set.new()
+    /// First and last address, and the position of the function that has them in its body.
+    spans: Vec<(u64, u64, u32)> = []
+    /// For each of `proto.Machine.registers` the smallest one around it.
+    around: Vec<u32> = []
+}
+
+/// `code` has the address and the length of every known instruction, and `named` what `names` says about all of them.
+pub fn Scene.new(move env: ir.Env, move memory: listing.Image, move p: program.Program, code: Vec<(u64, u32)>, named: Vec<Named>) -> Scene {
+    let spans: Vec<(u64, u64, u32)> = []
+    for i in 0..p.functions.len() { for x in p.functions[i].body { spans.push((x.first, x.last, i.to_u32())) } }
+    spans.sort_by { a, b => a.0.cmp(b.0) }
+    // Bytes are put together with the low one first.
+    assert !env.arch.machine.big
+    let around = [parent(env.arch.machine, r.0) for r in env.arch.machine.registers]
+    let s = Scene { env: move env, memory: move memory, program: move p, code: Code.new(code), spans: move spans, around: move around }
+    for n in named { s.note(n) }
+    move s
+}
+pub fn Scene.note(mut s: Scene, n: Named) {
+    for at in n.written { let _ = s.written.insert(at) }
+    for at in n.outside { let _ = s.outside.insert(at) }
+}
+/// Make more code known: the address and length of each instruction, and the flows among them.
+pub fn Scene.add(mut s: Scene, code: Vec<(u64, u32)>, flows: Vec<(u64, program.Flow)>) {
+    s.code.add(code)
+    s.note(names(s.env, s.memory, code))
+    s.program.flows.append_copy(flows)
+    s.program.flows.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// Addresses that instructions name themselves: see `Scene`.
+pub struct Named { written: Vec<u64> = [], outside: Vec<u64> = [] }
+
+/// Of a part of the code, so that several threads can share the work.
+pub fn names(env: ir.Env, memory: listing.Image, code: [(u64, u32)]) -> Named {
+    let n = Named {}
+    let d = listing.Decoder.of(env)
+    for x in code {
+        let r = try d.at(env.code[0], memory, x.0)
+        let .Ok(i) = r else { continue }
+        for r in analysis.operand.references(env.code[0], i, .None) {
+            let .Memory(to) = r.to else { continue }
+            if r.kind is .Write | .ReadWrite { n.written.push(to) }
+            if memory.count(to, 1) == 0 { n.outside.push(to) }
+        }
+    }
+    move n
+}
+
+priv fn parent(m: proto.Machine, r: proto.Loc) -> u32 {
+    let best = proto.NONE
+    for i in 0..m.registers.len() {
+        let x = m.registers[i].0
+        let holds = x.space == r.space && x.size > r.size && x.offset <= r.offset && r.offset + r.size.to_u64() <= x.offset + x.size.to_u64()
+        if holds && (best == proto.NONE || x.size < m.registers[best].0.size) { best = i.to_u32() }
+    }
+    best
+}
+
+pub fn Scene.sla(s: Scene) -> view sleigh.Sla { s.env.code[0] }
+/// The space of registers, which is where the stack pointer is.
+pub fn Scene.registers(s: Scene) -> u32 { s.stack_pointer().space }
+pub fn Scene.stack_pointer(s: Scene) -> proto.Loc { let m = s.env.arch.machine; if m.stack == proto.NONE { proto.Loc {} } else { m.spaces[m.stack].base } }
+
+/// The smallest register that has all of another one and more.
+pub fn Scene.register_around(s: Scene, r: proto.Loc) -> Option<proto.Loc> {
+    let m = s.env.arch.machine
+    let i = m.register_at(r)
+    if i == proto.NONE || s.around[i] == proto.NONE { .None } else { .Some(m.registers[s.around[i]].0) }
+}
+
+/// Whether a location counts from the stack pointer, or from a part of it, as it was at the entry. VarnodeContext.isStackSymbolicSpace.
+pub fn Scene.is_on_stack(s: Scene, v: Value) -> bool {
+    let sp = s.stack_pointer()
+    if v.base is .Held { register, size, since } { since == BEGIN && register >= sp.offset && register + size <= sp.offset + sp.size.to_u64() } else { false }
+}
+
+/// The position of the function that has an address in its body.
+pub fn Scene.function_around(s: Scene, at: u64) -> Option<u32> {
+    let i = program.position(s.spans.len(), at.saturating_add(1)) { k => s.spans[k].0 }
+    if i > 0 && at <= s.spans[i - 1].1 { .Some(s.spans[i - 1].2) } else { .None }
+}
+
+/// The number that Ghidra gives to the thing in a library whose address stands here. It counts them from 1.
+pub fn Scene.import_at(s: Scene, at: u64) -> Option<u64> {
+    let list = s.program.imports
+    let i = program.position(list.len(), at) { k => list[k].at }
+    if i < list.len() && list[i].at == at { .Some(i + 1) } else { .None }
+}
+
+/// Whether nothing changes the memory at an address: VarnodeContext.isReadOnly.
+priv fn is_constant(s: Scene, at: u64) -> bool {
+    for b in s.program.blocks { if at >= b.span.first && at <= b.span.last { return !b.write && !s.written.contains(at) } }
+    false
+}
+
+// ---- Known code
+
+/// Where the known instructions of a program are.
+pub struct Code { first: u64 = 0, marks: Vec<u8> = [] }
+priv const BEGINS: u8 = 1
+priv const INSIDE: u8 = 2
+
+priv fn Code.new(list: Vec<(u64, u32)>) -> Code { let c = Code {}; c.add(list); c }
+priv fn Code.add(mut c: Code, list: Vec<(u64, u32)>) {
+    if list.is_empty() { return }
+    let (first, end) = if c.marks.is_empty() { (std.u64.MAX, 0u64) } else { (c.first, c.first + c.marks.len()) }
+    for (at, length) in list { first = std.num.min(first, at); end = std.num.max(end, at + length.to_u64()) }
+    if end - first > c.marks.len() {
+        let marks = Vec.filled(end - first, 0u8)
+        for i in 0..c.marks.len() { marks[c.first - first + i] = c.marks[i] }
+        c.first = first
+        c.marks = move marks
+    }
+    for (at, length) in list {
+        for k in at - c.first + 1..at - c.first + length.to_u64() { c.marks[k] = c.marks[k] | INSIDE }
+        c.marks[at - c.first] = c.marks[at - c.first] | BEGINS
+    }
+}
+priv fn Code.mark(c: Code, at: u64) -> u8 { if at < c.first || at - c.first >= c.marks.len() { 0 } else { c.marks[at - c.first] } }
+pub fn Code.begins(c: Code, at: u64) -> bool { c.mark(at) & BEGINS != 0 }
+/// Whether an address is no good target for data: it is behind the first byte of an instruction, or in a function but not its entry.
+pub fn Scene.is_amid_code(s: Scene, at: u64) -> bool {
+    if s.code.mark(at) == 0 { return false }
+    if !s.code.begins(at) { return true }
+    if s.function_around(at) is .Some(i) { s.program.functions[i].entry != at } else { false }
+}
+
+// ---- The instructions to look at together
+
+pub struct Step {
+    pub i: listing.Instruction
+    /// What it does with the flow that the program says it has.
+    pub kind: listing.FlowKind
+    pub over: Option<program.Flow>
+    /// Its p-code with that flow, if it is not the one of `i`.
+    changed: Option<sleigh.Pcode>
+}
+pub fn Step.code(x: Step) -> view sleigh.Pcode { if x.changed is .Some(p) { p } else { x.i.pcode } }
+/// The address behind it, if it goes on there.
+pub fn Step.fall(x: Step) -> Option<u64> { if x.kind.falls() { .Some(x.i.addr + x.i.whole.to_u64()) } else { .None } }
+
+/// Mostly the body of a function.
+pub struct Body {
+    pub entry: u64
+    /// The position in `Program.functions` of the function that begins at `entry`.
+    pub function: Option<u32>
+    /// In order of address.
+    pub steps: Vec<Step> = []
+    places: Map<u64, u32> = Map.new()
+}
+
+pub fn Body.of(s: Scene, mut d: listing.Decoder, function: u64) -> Body { let g = s.program.functions[function]; Body.new(s, mut d, g.entry, g.body) }
+
+/// Decode the known instructions in `spans`.
+pub fn Body.new(s: Scene, mut d: listing.Decoder, entry: u64, spans: Vec<program.Span>) -> Body {
+    let b = Body { entry, function: if s.program.function_at(entry) is .Some(i) { .Some(i.to_u32()) } else { .None } }
+    for x in spans {
+        let at = x.first
+        while at <= x.last {
+            if !s.code.begins(at) { at += 1; continue }
+            let r = try d.at(s.sla(), s.memory, at)
+            let .Ok(i) = move r else { at += 1; continue }
+            at += i.length.to_u64()
+            let over = s.flow_at(i.addr)
+            b.places.insert(i.addr, b.steps.len().to_u32())
+            b.steps.push(Step {
+                kind: if over is .Some(o) { analysis.operand.overridden(i.kind, o) } else { i.kind }
+                over
+                changed: if over is .Some(o) { .Some(rerouted(i.pcode, o)) } else { .None }
+                i: move i
+            })
+        }
+    }
+    move b
+}
+pub fn Body.step_at(b: Body, at: u64) -> Option<u32> { b.places.lookup(at) }
+priv fn Scene.flow_at(s: Scene, at: u64) -> Option<program.Flow> {
+    let list = s.program.flows
+    let i = program.position(list.len(), at) { k => list[k].0 }
+    if i < list.len() && list[i].0 == at { .Some(list[i].1) } else { .None }
+}
+
+/// The p-code of an instruction with another flow. PcodeEmit.dumpFlowOverride. A conditional jump stays as it is, because Ghidra puts a branch around it that
+/// changes no value.
+priv fn rerouted(p: sleigh.Pcode, over: program.Flow) -> sleigh.Pcode {
+    let out = p.clone()
+    for k in 0..out.ops.len() {
+        let old = out.ops[k].code
+        let direct = old == num.BRANCH && out.vars[out.ops[k].first].space != 0 || old == num.CALL
+        if !direct && !(old == num.BRANCHIND || old == num.CALLIND || old == num.RETURN) { continue }
+        let new = match over {
+            .Branch => if old == num.BRANCH || old == num.BRANCHIND { continue } else if direct { num.BRANCH } else { num.BRANCHIND },
+            .Call | .CallReturn => if direct { num.CALL } else { num.CALLIND },
+            .Return => num.RETURN,
+        }
+        if over is .Call && old == new { continue }
+        out.ops[k].code = new
+        if over is .CallReturn {
+            // A return to 0 behind the call. It is the last operation, so no branch of the p-code goes over it.
+            out.ops.push(sleigh.Op { first: out.vars.len().to_u32(), ins: 1, outs: 0, code: num.RETURN })
+            out.vars.push(sleigh.Var { offset: 0, space: 0, size: 8 })
+        }
+        break
+    }
+    move out
+}

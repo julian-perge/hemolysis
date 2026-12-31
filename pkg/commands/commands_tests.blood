@@ -1,0 +1,261 @@
+namespace commands
+
+priv fn put(mut d: Vec<u8>, at: u64, v: u32) { d.put_u32_le(at, v) }
+
+/// A game with .text at 0x11000 (0x100 bytes, one kernel import) and .data at 0x12000 (0x40 bytes, 0x30 of them stored).
+priv fn game_file() -> Vec<u8> {
+    let d = Vec.filled<u8>(0x700, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    for (at, v) in [(0x104u64, 0x10000u32), (0x108, 0x500), (0x10C, 0x4000), (0x110, 0x178), (0x118, 0x10178), (0x11C, 2), (0x120, 0x10380), (0x128, 0x11000 ^ 0xA8FC_57AB), (0x158, 0x11080 ^ 0x5B6D_40B6), (0x178, 0x1D0)] { put(mut d, at, v) }
+    let sections = [[0x6u32, 0x11000, 0x100, 0x500, 0x100, 0x10480], [0x1u32, 0x12000, 0x40, 0x600, 0x30, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { put(mut d, 0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.data\0", 0, 12)
+    put(mut d, 0x580, 0x8000_00BD)
+    for (at, v) in [(0x600u64, 0x11010u32), (0x604, 0x3F80_0000), (0x608, 0x3DCC_CCCD), (0x60C, 0x7F80_0000), (0x618, 4)] { put(mut d, at, v) }
+    d.copy_from_str(0x610, "Hud\0a\nb\0", 0, 8)
+    d
+}
+
+priv const SYMBOLS: str = "address\tkind\tsize\tname\ttier\tevidence\n0x00011000\tfunction\t4\tstart\tsdk\tx\n0x00011010\tfunction\t4\tDrawHud\tstring\tx\n0x00012000\tdata\t0\tg_Hud\tsdk\tx\n"
+priv const DATABASE: str = "address\tlibrary\tname\tsource\n0x00011020\tD3D8\tClear\tx\n0x00011030\tD3D8\tClear\tx\n0x00012008\tD3D8\tg_HudScale\tx\n0x00000004\tXAPILIB\t_tls_array\tx\n"
+priv const CONFIG_TEXT: str = r#"{"game": "orig/default.xbe", "symbols": "config/symbols.txt", "tables": "~/tables"}"#
+
+priv fn write_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["/a/b/config", "/a/b/orig", "/a/b/c/d", "/home/tables"] { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write("/a/b/orig/default.xbe", game_file())?
+    std.sys.write_text("/a/b/config/symbols.txt", SYMBOLS)?
+    std.sys.write_text("/a/b/config/hemo.json", CONFIG_TEXT)?
+    std.sys.write_text("/home/tables/xbsymdb.tsv", DATABASE)?
+    std.sys.write_text("/home/tables/library.tsv", "address\tkind\tvalue\tsource\n")?
+    std.sys.write_text("/home/tables/types.tsv", "name\tid\tdefinition\tsource\n")?
+}
+
+priv fn home() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/home")])? }
+
+priv fn small_game() -> Game needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    write_project()?
+    Game.load(Files.find("/a/b/c/d", Given {})?, [])?
+}
+
+/// The answer of a command to `at`s and numbers.
+priv fn ask(g: Game, c: Command, given: [(str, str)], json: bool) -> Answer fails { Refused } {
+    let a = Args { json }
+    for p in c.params {
+        let texts = [t.1.clone() for t in given if t.0 == p.name]
+        if !texts.is_empty() { a.put(p, texts)? }
+    }
+    let run = c.answer
+    let out = run(g, a)
+    out.close()
+    out.clone()
+}
+
+priv fn text(a: Answer) -> str { std.text.from_utf8_lossy(a.out) }
+
+priv fn refused(p: Param, given: str) -> str { let a = Args.new(); match try a.put(p, [given.clone()]) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "an address is 0x and 1 to 8 hex digits" {
+    assert parse_address("0x00012ABC") == .Some(0x12ABC) && parse_address("0xffffffff") == .Some(0xFFFF_FFFF) && parse_address("0x0") == .Some(0)
+    for bad in ["", "0x", "12ABC", "0x123456789", "0xG", "0x-1", "0x+1", "0x1 ", "0X10", "0x1_0"] { assert parse_address(bad).is_none() }
+}
+
+test "a wrong value is refused with what would be right" {
+    assert refused(at(), "0x12G").contains("0x and 1 to 8 hex digits")
+    assert refused(at(), "g_Hud") == ""
+    assert refused(limit(), "ten").contains("Write it as 64 or 0x40") && refused(limit(), "-1") != "" && refused(limit(), "") != ""
+    let kinds = Param { name: "as", kind: .Words(["hex", "text"]), help: "" }
+    assert refused(kinds, "hex,text") == "" && refused(kinds, "hex,").contains("hex,text")
+    let one = Param { name: "what", kind: .Word([Choice { word: "ins", input: .Some(.Listing) }, Choice { word: "bytes" }]), help: "" }
+    assert refused(one, "ins") == "" && refused(one, "ins,bytes").contains("Use ins or bytes")
+}
+
+test "a word can say what else the command reads" {
+    let c = Command { name: "x", help: "", when: "", params: [Param { name: "what", kind: .Word([Choice { word: "ins", input: .Some(.Listing) }, Choice { word: "bytes" }]), help: "" }], inputs: [.Facts], answer: mem }
+    for (word, reads) in [("ins", 2u64), ("bytes", 1)] {
+        let a = Args.new()
+        a.put(c.params[0], [word.clone()])?
+        assert c.reads(a).len() == reads
+    }
+}
+
+test "a number is decimal or hex" {
+    let a = Args.new()
+    a.put(limit(), ["0x40"])?
+    assert a.number("limit") == .Some(64)
+    a.put(limit(), ["12"])?
+    assert a.number("limit") == .Some(12)
+    for bad in ["1_0", "+1", " 1", "0x", "1h", "99999999999999999999"] { assert refused(limit(), bad) != "" }
+}
+
+test "the config file says what is wrong with it" {
+    let c = Config.read("f", CONFIG_TEXT)?
+    assert c.game == .Some("orig/default.xbe") && c.processors.is_none()
+    for bad in ["", "{", "[]", r#"{"gmae": "x"}"#, r#"{"game": 3}"#] {
+        let why = match try Config.read("f", bad) { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert why.starts_with("f: ") && why.contains("game, symbols, tables and processors")
+    }
+}
+
+test "the nearest config file counts, and its paths begin at its project" {
+    assert config_places("/a/b") == ["/a/b/config/hemo.json", "/a/config/hemo.json", "/config/hemo.json"]
+    if std.os.target() is .Windows {
+        assert config_places("C:\\a\\b") == ["C:/a/b/config/hemo.json", "C:/a/config/hemo.json", "C:/config/hemo.json"]
+        assert in_project("C:/a/config/hemo.json", "/home", "D:\\g\\x.xbe") == "D:\\g\\x.xbe" && in_project("C:/a/config/hemo.json", "/home", "../g/x.xbe") == "C:/g/x.xbe"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        write_project()?
+        std.sys.Fs.make_dir_all("/a/config")?
+        std.sys.write_text("/a/config/hemo.json", "wrong")?
+        let f = Files.find("/a/b/c/d", Given {})?
+        assert f.config == "/a/b/config/hemo.json" && f.game.path == "/a/b/orig/default.xbe" && f.symbols.path == "/a/b/config/symbols.txt"
+        let .Some(tables) = f.tables else { fail Refused { why: "no tables" } }
+        assert tables.path == "/home/tables"
+    }
+}
+
+test "an option wins over the environment, and that wins over the config file" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HEMO_GAME", "env.xbe"), ("HEMO_SYMBOLS", "env.txt")])?) } {
+        write_project()?
+        let f = Files.find("/a/b", Given { symbols: .Some("option.txt") })?
+        assert f.game.path == "env.xbe" && f.game.from == "HEMO_GAME"
+        assert f.symbols.path == "option.txt" && f.symbols.from == "--symbols"
+    }
+}
+
+test "a missing file is named with the places" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let none = match try Files.find("/x/y", Given {}) { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert none.contains("no config/hemo.json in /x/y or a folder above it, HEMO_GAME is not set") && !none.contains("\n")
+        write_project()?
+        let files = Files.find("/a/b", Given { game: .Some("/no.xbe") })?
+        let lost = match try Game.load(files, []) { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert lost == "cannot read the game file /no.xbe, which comes from --game: it is not there"
+    }
+}
+
+priv fn lost(g: Game, name: str) -> str { match g.find(name) { .Ok(_) => "", .Err(e) => e.clone() } }
+
+test "a name gives its address, and a name of several addresses gives them all" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let g = small_game()?
+        assert g.find("0x5") is .Ok(5) && g.find("DrawHud") is .Ok(0x11010) && g.find("g_HudScale") is .Ok(0x12008)
+        assert lost(g, "Clear") == "2 addresses have this name. Use one of 0x00011020 0x00011030"
+        assert lost(g, "DrawHut").contains("DrawHud") && lost(g, "drawh").contains("DrawHud")
+        assert lost(g, "00011010").contains("0x00011010")
+    }
+}
+
+test "a name twice in symbols.txt is refused with both addresses" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        write_project()?
+        std.sys.write_text("/a/b/config/symbols.txt", "${SYMBOLS}0x00012010\tdata\t0\tDrawHud\tsdk\tx\n")?
+        let files = Files.find("/a/b", Given {})?
+        let why = match try Game.load(files, []) { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert why.contains("symbols.txt:5:") && why.contains("0x00011010") && why.contains("0x00012010")
+    }
+}
+
+test "mem prints words with names, floats, bytes and texts" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let g = small_game()?
+        let c = mem_command()
+        assert text(ask(g, c, [("at", "g_Hud"), ("bytes", "8")], false)?) == "00012000  00011010  DrawHud\n00012004  3F800000\n"
+        assert text(ask(g, c, [("at", "0x12004"), ("bytes", "12"), ("as", "float")], false)?) == "00012004  3F800000  1.0\n00012008  3DCCCCCD  0.1\n0001200C  7F800000  inf\n"
+        assert text(ask(g, c, [("at", "0x12010"), ("bytes", "3"), ("as", "hex,words")], false)?) == "00012010  48 75 64\n00012010  647548\n"
+        assert text(ask(g, c, [("at", "0x12010"), ("as", "text")], false)?) == "00012010  Hud\n"
+        assert text(ask(g, c, [("at", "0x12010"), ("bytes", "8"), ("as", "text")], false)?) == "00012010  Hud\n00012014  a\\nb\n"
+        assert text(ask(g, c, [("at", "g_Hud"), ("bytes", "4")], true)?) == "${r#"{"at":"g_Hud","address":"0x00012000","bytes":4,"hex":"10100100","words":[{"address":"0x00012000","value":"00011010","name":"DrawHud"}]}"#}\n"
+    }
+}
+
+test "a small number has no name, also when a library table names an offset with that value" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let g = small_game()?
+        assert g.find("_tls_array") is .Ok(4)
+        assert text(ask(g, mem_command(), [("at", "0x12018"), ("bytes", "4")], false)?) == "00012018  00000004\n"
+    }
+}
+
+test "what the file does not store is zero, and behind the memory is nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let g = small_game()?
+        let c = mem_command()
+        let a = ask(g, c, [("at", "0x12034"), ("bytes", "32")], false)?
+        assert text(a) == "00012034  00000000\n00012038  00000000\n0001203C  00000000\n"
+        assert a.code == NOT_FOUND && a.errors == ["0x12034: the memory ends after 12 of 32 bytes, at 0x0001203F"]
+        let b = ask(g, c, [("at", "0x20000"), ("at", "0x12000"), ("bytes", "4")], false)?
+        assert b.code == NOT_FOUND && text(b) == "00012000  00011010  DrawHud\n" && b.errors[0].contains(".data 0x00012000..0x0001203F")
+    }
+}
+
+test "a long answer says how much is missing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let g = small_game()?
+        let c = mem_command()
+        assert text(ask(g, c, [("at", "0x12030"), ("bytes", "16"), ("limit", "1")], false)?) == "00012030  00000000\n... 3 more, use --limit 4\n"
+        assert text(ask(g, c, [("at", "0x12030"), ("bytes", "8"), ("limit", "2")], false)?) == "00012030  00000000\n00012034  00000000\n"
+        assert ask(g, c, [("at", "0x11000"), ("bytes", "256"), ("limit", "0")], false)?.out.view_of().starts_with(b"00011000")
+        assert text(ask(g, data_command(), [("labels", "true"), ("limit", "1")], true)?).ends_with("{\"missing\":5}\n")
+    }
+}
+
+test "data has the rows of symbols.txt and the imports, and the other names only when asked" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let g = small_game()?
+        let c = data_command()
+        assert text(ask(g, c, [], false)?) == "00011080  sdk  ${xbe.KERNEL[0xBD]}\n00012000  sdk  g_Hud\n"
+        assert text(ask(g, c, [("text", "hud"), ("labels", "true")], false)?) == "00012000  sdk  g_Hud\n00012008  sdk  g_HudScale  D3D8\n"
+        let none = ask(g, c, [("text", "Scale")], false)?
+        assert none.code == NOT_FOUND && none.errors[0].contains("--labels") && text(none) == ""
+    }
+}
+
+test "info needs no folder for the language file" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        write_project()?
+        let a = ask(Game.load(Files.find("/a/b", Given {})?, [.Language])?, info_command(), [], false)?
+        assert a.code == FOUND && text(a).contains("\nlanguage   x86:LE:32:default 4.9, x86.sla (built in) sha256 ac545a8c854eeb7a")
+    }
+}
+
+test "info goes on without the language file and says so" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home"), ("HEMO_PROCESSORS", "/ghidra")])?) } {
+        write_project()?
+        let a = ask(Game.load(Files.find("/a/b", Given {})?, [.Language])?, info_command(), [], false)?
+        assert a.code == NOT_FOUND && a.errors[0].contains("/ghidra/x86/data/languages/x86.ldefs, which comes from HEMO_PROCESSORS") && text(a).contains("\nfunctions  2: 1 sdk, 1 string\n")
+    }
+}
+
+test "info says which facts about the code are kept, and makes them only when asked" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let c = info_command()
+        let asked = Args.new()
+        assert c.reads(asked) == [.Language, .KeptFacts]
+        asked.put(c.params[0], [""])?
+        assert c.reads(asked) == [.Language, .KeptFacts, .Facts]
+
+        let cache = project.Cache { folder: "/cache", build: "a" }
+        let g = small_game()?
+        g.find_facts(c.reads(Args.new()), cache)
+        assert text(ask(g, c, [], false)?).contains("\nfacts      none kept.") && text(ask(g, c, [], false)?).contains("\ncache      /cache, 0 files, 0 of ")
+        g.find_facts(c.reads(asked), cache)
+        assert text(ask(g, c, [], false)?).contains("\nfacts      0 s old, made 1970-01-01T00:00:00Z: 2 functions, ")
+        // The next call has them without asking, also after a change of a name.
+        std.sys.write_text("/a/b/config/symbols.txt", SYMBOLS.replace("DrawHud", "DrawAll"))?
+        let next = Game.load(Files.find("/a/b", Given {})?, [])?
+        next.find_facts([.KeptFacts], cache)
+        assert text(ask(next, c, [], false)?).contains("\nfacts      0 s old") && text(ask(next, c, [], false)?).contains("\ncache      /cache, 1 file, ")
+        next.find_facts([.Facts], project.Cache.off("HEMO_CACHE is off"))
+        assert text(ask(next, c, [], false)?).contains("\ncache      none: HEMO_CACHE is off\n")
+    }
+}
+
+test "a language file that is missing leaves the facts out, and info says so" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home"), ("HEMO_PROCESSORS", "/ghidra")])?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_project()?
+        let g = Game.load(Files.find("/a/b", Given {})?, [])?
+        g.find_facts([.Facts], project.Cache.off(""))
+        let a = ask(g, info_command(), [], false)?
+        assert a.code == NOT_FOUND && a.errors.any({ e => e.contains("cannot read the language file /ghidra/x86/data/languages/") })
+    }
+}

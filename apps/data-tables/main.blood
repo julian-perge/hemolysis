@@ -1,0 +1,387 @@
+namespace data_tables
+
+priv const USAGE: str = """
+    data_tables tables FILE.xbe SYMBOLS.txt GAME OUT [given=M0] [outside=M0]
+        Write what is outside the functions of a program into the folder OUT, in the form of ref/m0: instructions.tsv and references.tsv, which have the
+        code that is in no function and the references of that code and of the data, then data.tsv, strings.tsv and string-refs.tsv.
+    data_tables reasons FILE.xbe SYMBOLS.txt GAME LIST M0 LOGS [given=M0]
+        Make each piece of data that is in the logs of "dev reference order" again, from what Ghidra knew at that moment. Then write the reasons for the rows
+        about data into LIST, which has the form of docs/differences.tsv.
+    data_tables causes FILE.xbe SYMBOLS.txt GAME LIST FACTS.txt NAMES M0 SET
+        Write the reasons for the rows about the C into LIST. SET is the set of the C with what we have outside functions in the records of FACTS.txt, and
+        in set own with our variables too. NAMES is a folder with tables of the form of ref/m0, from which the names of data follow.
+    data_tables check FACT_TABLES OUT [--update]
+        Compare everything outside functions with Ghidra's, and test the reasons, see check.blood. It runs in the root of the repo and has its paths from the
+        settings. FACT_TABLES is the program of apps/fact-tables, and OUT a folder for what is written. --update brings docs/differences.tsv in line first.
+        Exit status 0 says that all is equal or listed with a reason that holds, and that the planted error is seen.
+    data_tables code FILE.xbe SYMBOLS.txt GAME [given=M0] ADDRESS...
+        Say of each address whether code that is in no function begins there, why not, and what refers to it.
+
+    Everything comes from facts that hemo finds out by itself. With given=M0 the functions, their code and its references come from Ghidra's tables in the
+    folder M0, and with outside=M0 the code that is in no function. GAME is a folder of games/. The facts about the code are kept in the cache of hemo, see
+    HEMO_CACHE.
+    """
+
+priv struct Unreadable { why: str }
+
+priv fn text_of(path: str) -> project.Text needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Unreadable { why: "$path: the text is not UTF-8" }, _ => ? }
+    project.Text { path: path.clone(), text }
+}
+
+/// What the work begins with: the facts about functions.
+priv struct Start {
+    image: xbe.Image
+    env: ir.Env
+    /// The functions, flows, imports and blocks.
+    p: program.Program
+    /// Address and length of each instruction.
+    code: Vec<(u64, u32)>
+    switches: Vec<analysis.data.Switch>
+    /// The targets of the jumps through a table.
+    jumps: Map<u64, Vec<u64>> = Map.new()
+    /// The names of data in symbols.txt.
+    named: Vec<u64>
+    /// Those of the code in functions, if they are given.
+    references: Vec<analysis.Reference> = []
+    /// The code that is in no function, if it is given.
+    outside: Option<Vec<(u64, u32)>> = .None
+    /// All that hemo has about the program, if the facts about functions are its own.
+    all: Option<project.Facts> = .None
+}
+
+priv fn own(a: Vec<str>) -> Start needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    try {
+        let sources = project.Sources.read(std.sys.Fs.read(a[1])?, a[1], project.Texts {
+            symbols: text_of(a[2])?, database: text_of("${a[3]}/xbsymdb.tsv")?, library: text_of("${a[3]}/library.tsv")?, types: text_of("${a[3]}/types.tsv")?
+        })?
+        let all = sources.project([], project.Cache.here())?
+        let p = all.program()
+        p.flows.retain { x => all.code.owner(x.0) is .Some(_) }
+        let s = Start {
+            image: sources.image.clone(), env: builtin.env()?, p: move p, code: [(i.at.to_u64(), i.length) for i in all.code.instructions.all() if i.owner is .Some(_)], switches: []
+            named: [e.at.to_u64() for e in sources.tables.symbols.entries if e.kind == .Data], all: .Some(all.code.clone())
+        }
+        for t in all.code.switches.all() {
+            if all.code.owner(t.at) is .None { continue }
+            s.switches.push(analysis.data.Switch { at: t.at, to: t.to.clone(), reads: [(r.at, r.size, r.count) for r in t.reads] })
+            s.jumps.insert(t.at, analysis.switches.targets(t))
+        }
+        s
+    } catch { project.Failed { why } | ir.BadEnv { why } => fail Unreadable { why }, _ => ? }
+}
+
+/// Put what a folder with Ghidra's tables says about functions in place of ours.
+priv fn give(mut s: Start, g: Tables) {
+    let spans = spans_of(g.p)
+    s.all = .None
+    s.p = g.p.clone()
+    s.p.flows = [x for x in g.p.flows if is_inside(spans, x.0)]
+    s.code = [x for x in g.code if is_inside(spans, x.0)]
+    s.references = [r for r in g.references if is_inside(spans, r.from)]
+    s.jumps = Map.new()
+    for r in s.references { s.add_jump(r) }
+    let ours = s.switches.clone()
+    s.switches = [x.clone() for x in ours if s.jumps.contains(x.at)]
+}
+priv fn Start.add_jump(mut s: Start, r: analysis.Reference) { if r.kind == .Flow(.ComputedJump) && r.operand is .None { if r.to is .Memory(to) { s.jumps.push_entry(r.from, to) } } }
+
+/// Take the code of a folder with Ghidra's tables that is in no function, where we have no code.
+priv fn give_outside(mut s: Start, g: Tables) {
+    let known: Set<u64> = Set.new()
+    for (at, length) in s.code { for x in at..at + length.to_u64() { let _ = known.insert(x) } }
+    s.outside = .Some([x for x in g.code if !([k for k in x.0..x.0 + x.1.to_u64()].any { k => known.contains(k) })])
+    for x in g.p.flows { if !known.contains(x.0) { s.p.flows.push(x) } }
+    s.p.flows.sort_by { a, b => a.0.cmp(b.0) }
+    for r in g.references { if !known.contains(r.from) { s.add_jump(r) } }
+}
+
+/// First and last address of each part of a function, in order.
+priv fn spans_of(p: program.Program) -> Vec<program.Span> {
+    let out: Vec<program.Span> = []
+    for f in p.functions { out.append_copy(f.body) }
+    out.sort_by { a, b => a.first.cmp(b.first) }
+    out
+}
+priv fn is_inside(spans: Vec<program.Span>, at: u64) -> bool { let i = program.position(spans.len(), at + 1) { k => spans[k].first }; i > 0 && at <= spans[i - 1].last }
+
+/// What is outside the functions of a program, and the references and accesses of all code.
+priv struct Facts {
+    data: analysis.data.Found
+    references: Vec<analysis.Reference>
+    accesses: Vec<analysis.constant.Access>
+    outside: Vec<analysis.outside.Piece>
+    tables: Vec<program.engine.JumpTable> = []
+    known: analysis.outside.Known = analysis.outside.Known {}
+    starts: Vec<analysis.outside.Start> = []
+}
+
+/// How many functions, or instructions, one thread takes at once.
+priv const SHARE: u64 = 32
+priv const CODE_SHARE: u64 = 10_000
+
+priv fn find(s: Start) -> Facts needs { std.sys.Host, std.tasks.Tasks } fails { Unreadable } {
+    let start = std.sys.Clock.now()
+    let f = if s.outside is .Some(code) { with_code(s, code) } else {
+        let g = analysis.outside.Given {
+            env: s.env.clone(), memory: xbe.listing.image(s.image), loaded: analysis.data.loaded(s.image), program: s.p.clone(), code: s.code.clone(), switches: s.switches.clone(), jumps: s.jumps.clone()
+        }
+        if !s.references.is_empty() { g.inside = .Some(analysis.outside.inside(g).with(s.references)) }
+        let f = analysis.outside.find(g) catch { program.engine.Failed { why } => fail Unreadable { why } }
+        for x in f.failed { std.sys.Stdio.eprintln("${hex8(x.0)}: no switch tables: ${x.1}") }
+        Facts { data: f.data.clone(), references: f.references.clone(), accesses: f.accesses.clone(), outside: f.code.clone(), tables: f.tables.clone(), known: f.known.clone(), starts: f.starts.clone() }
+    }
+    if s.all is .Some(all) && s.outside is .None && !f.is_in(all) { fail Unreadable { why: "with all flows known, the search finds other things than those in the facts of pkg/project" } }
+    f.data.add_named(s.named)
+    std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1_000_000} ms, ${f.outside.len()} instructions in no function")
+    f
+}
+
+/// Whether the facts of a project have the same code and data outside functions, and the same references but for those to the stack.
+priv fn Facts.is_in(f: Facts, all: project.Facts) -> bool {
+    let references = f.references.clone()
+    references.append_copy(f.data.references)
+    references.sort_by { a, b => a.from.cmp(b.from) }
+    f.data.items == all.items.all() && references == [r for r in all.references.all() if !(r.to is .Stack(_))]
+        && [(x.at, x.length) for x in f.outside] == [(i.at.to_u64(), i.length) for i in all.instructions.all() if i.owner is .None]
+}
+
+/// Address and length of each instruction, and whether it is a call and a return in disguise.
+priv fn all_code(s: Start, f: Facts) -> Vec<(u64, u32, bool)> {
+    let out = [(x.0, x.1, over_at(s.p, x.0) is .Some(_)) for x in s.code]
+    for x in f.outside { out.push((x.at, x.length, x.over is .Some(_))) }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// The data alone, when all code is known.
+priv fn with_code(s: Start, outside: Vec<(u64, u32)>) -> Facts needs { std.tasks.Tasks } {
+    let memory = xbe.listing.image(s.image)
+    let all = s.clone()
+    all.code.append_copy(outside)
+    all.code.sort_by { a, b => a.0.cmp(b.0) }
+    let code = steps(s.env, memory, s.p, all.code)
+    let (references, accesses) = follow(all, memory, code)
+    if !s.references.is_empty() {
+        let spans = spans_of(s.p)
+        references.retain { r => !is_inside(spans, r.from) }
+        references.append_copy(s.references)
+        references.sort_by { a, b => a.from.cmp(b.from) }
+    }
+    let data = analysis.data.find(analysis.data.Given {
+        env: s.env.clone(), memory: move memory, loaded: analysis.data.loaded(s.image), code: code.clone(), functions: s.p.functions.clone()
+        switches: s.switches.clone(), accesses: [(a.at, a.size) for a in accesses], references: references.clone()
+    })
+    let known: Set<u64> = Set.new()
+    for x in outside { let _ = known.insert(x.0) }
+    Facts { data: move data, references: move references, accesses: move accesses, outside: [analysis.outside.Piece { at: x.at, length: x.length, falls: x.falls, over: over_at(s.p, x.at), begin: x.at } for x in code if known.contains(x.at)] }
+}
+priv fn over_at(p: program.Program, at: u64) -> Option<program.Flow> {
+    let n = program.position(p.flows.len(), at) { k => p.flows[k].0 }
+    if n < p.flows.len() && p.flows[n].0 == at { .Some(p.flows[n].1) } else { .None }
+}
+
+priv fn steps(env: ir.Env, memory: listing.Image, p: program.Program, code: Vec<(u64, u32)>) -> Vec<analysis.data.Code> {
+    let d = listing.Decoder.of(env)
+    [analysis.data.Code { at: x.0, length: x.1, falls: if (try d.at(env.code[0], memory, x.0)) is .Ok(i) { falls(p, i) } else { false } } for x in code]
+}
+priv fn falls(p: program.Program, i: listing.Instruction) -> bool {
+    let n = program.position(p.flows.len(), i.addr) { k => p.flows[k].0 }
+    if n < p.flows.len() && p.flows[n].0 == i.addr { analysis.operand.overridden(i.kind, p.flows[n].1).falls() } else { i.kind.falls() }
+}
+
+/// Follow the code in functions, and the code that is in none, from each place in it that no instruction before runs into.
+priv fn follow(s: Start, memory: listing.Image, code: Vec<analysis.data.Code>) -> (Vec<analysis.Reference>, Vec<analysis.constant.Access>) needs { std.tasks.Tasks } {
+    let named = std.tasks.par_map([k * CODE_SHARE for k in 0..s.code.len() / CODE_SHARE + 1]) { from => analysis.values.names(s.env, memory, s.code[from..std.num.min(from + CODE_SHARE, s.code.len())]) }
+    let scene = analysis.values.Scene.new(s.env.clone(), memory.clone(), s.p.clone(), s.code, named)
+    let areas = [(f.entry, f.body.clone()) for f in s.p.functions]
+    let run: Vec<u64> = []
+    let (first, end, falls) = (0u64, 0u64, false)
+    for x in code {
+        if scene.function_around(x.at) is .Some(_) { continue }
+        if x.at != end { for at in run { areas.push((at, [program.Span { first, last: end - 1 }])) }; run.clear(); first = x.at; falls = false }
+        if !falls { run.push(x.at) }
+        end = x.at + x.length.to_u64()
+        falls = x.falls
+    }
+    for at in run { areas.push((at, [program.Span { first, last: end - 1 }])) }
+    let (references, accesses): (Vec<analysis.Reference>, Vec<analysis.constant.Access>) = ([], [])
+    for x in std.tasks.par_map_dynamic([k * SHARE for k in 0..areas.len() / SHARE + 1], 1, { from =>
+        let d = listing.Decoder.of(s.env)
+        let c = analysis.constant.Constants {}
+        let out: Vec<analysis.Reference> = []
+        for (entry, body) in areas[from..std.num.min(from + SHARE, areas.len())] {
+            for list in analysis.constant.references(scene, analysis.values.Body.new(scene, mut d, entry, body), s.jumps, mut c).refs { out.append_copy(list) }
+        }
+        (out, std.mem.take(mut c.accesses))
+    }) { references.append_copy(x.0); accesses.append_copy(x.1) }
+    references.sort_by { a, b => a.from.cmp(b.from) }
+    (references, accesses)
+}
+
+priv fn put_hex(mut o: std.bytes.Bytes, at: u64) { o.push_hex(at, 8, .Lower) }
+priv fn escaped(text: str) -> str { text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+
+priv fn write_tables(s: Start, f: Facts, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (data, texts, references, code, instructions) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in f.data.items {
+        put_hex(mut data, i.at)
+        data.push_str("\t${i.size}\t${i.path(s.image)}\n")
+        let .Some(text) = f.data.text(i) else { continue }
+        put_hex(mut texts, i.at)
+        texts.push_str("\t${i.size}\t${if i.what is .Wide { "unicode" } else { "string" }}\t${escaped(text)}\n")
+    }
+    for r in f.data.references { r.push_row(mut references) }
+    for r in f.references { r.push_row(mut code) }
+    let d = listing.Decoder.of(s.env)
+    let memory = xbe.listing.image(s.image)
+    for x in all_code(s, f) {
+        put_hex(mut instructions, x.0)
+        let text = if (try d.at(s.env.code[0], memory, x.0)) is .Ok(i) { i.text.clone() } else { "" }
+        instructions.push_str("\t${x.1}\t$text\t${if x.2 { "CALL_RETURN" } else { "NONE" }}\tft=.\tlen=.\n")
+    }
+    let uses = std.bytes.Bytes.new()
+    for u in f.data.sheet.text_uses(f.references, s.p.functions) {
+        uses.push_hex(u.function, 8, .Upper)
+        uses.push_byte('\t')
+        uses.push_hex(u.at, 8, .Upper)
+        uses.push_str("\t${escaped(u.text)}\n")
+    }
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write("$out/string-refs.tsv", uses.into_vec())?
+    std.sys.Fs.write("$out/data.tsv", data.into_vec())?
+    std.sys.Fs.write("$out/strings.tsv", texts.into_vec())?
+    std.sys.Fs.write("$out/references.tsv", references.into_vec())?
+    std.sys.Fs.write("$out/code-references.tsv", code.into_vec())?
+    std.sys.Fs.write("$out/instructions.tsv", instructions.into_vec())?
+}
+
+priv fn read_names(s: Start, folder: str) -> delink.Input needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    delink.tables.read(folder, xbe.listing.image(s.image)) catch { delink.tables.Bad { file, line } => fail Unreadable { why: "$folder/$file:$line is malformed" }, _ => ? }
+}
+
+/// Put what we have outside functions into tables in place of what they say about it.
+priv fn put_outside(s: Start, f: Facts, mut t: delink.Input) {
+    let spans: Vec<program.Span> = []
+    for x in t.functions { spans.append_copy(x.body) }
+    spans.sort_by { a, b => a.first.cmp(b.first) }
+    t.instructions.retain { i => is_inside(spans, i.at) }
+    for x in f.outside { if !is_inside(spans, x.at) { t.instructions.push(delink.Instruction { at: x.at, length: x.length }) } }
+    t.references.retain { r => is_inside(spans, r.from) }
+    let ours: Set<u64> = Set.new()
+    for x in f.outside { let _ = ours.insert(x.at) }
+    for r in f.references { if ours.contains(r.from) && !is_inside(spans, r.from) { t.references.push(r) } }
+    t.references.append_copy(f.data.references)
+    // Only the loader makes structures, so the tables have the same ones.
+    let structures: Map<u64, delink.Type> = Map.new()
+    for d in t.data { if d.ty is .Struct { .. } { structures.insert(d.at, d.ty.clone()) } }
+    t.data = [delink.Data { at: i.at, size: i.size, ty: structures.lookup(i.at) ?? (if i.is_pointer() { .Pointer } else { .Plain(i.path(s.image)[1..].clone()) }) } for i in f.data.items]
+    if s.outside is .None {
+        // The switches of code that is in no function have names too, and no other switch has a jump there.
+        t.labels.retain { l => !(l.within.starts_with("switchD_") && !is_inside(spans, hex(l.within["switchD_".len()..]) ?? 0)) }
+        for l in analysis.switches.labels(f.tables) { t.labels.push(delink.Label { at: l.at, name: l.name.clone(), within: l.within.clone(), primary: !(t.labels.any { x => x.at == l.at && x.primary }) }) }
+    }
+    t.sort()
+}
+/// Put what is outside functions into records, in place of what they say about it, with the names that follow from `t`.
+priv fn put_records(f: Facts, t: delink.Input, mut p: program.Program) { labels.records.put([labels.records.Piece { at: x.at, over: x.over } for x in f.outside], f.data, t, mut p) }
+
+/// Say of each address whether code begins there, and what refers to it.
+priv fn explain(s: Start, places: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let f = find(s)?
+    let l = analysis.outside.Look.new(s.env, xbe.listing.image(s.image))
+    let out = std.bytes.Bytes.new()
+    for place in places {
+        let at = hex(place)?
+        let (code, data) = (l.refusal(f.known, f.data.sheet, at, false), l.refusal(f.known, f.data.sheet, at, true))
+        out.push_str("${hex8(at)}: named by code ${shown_refusal(code)}, named by data ${shown_refusal(data)}\n")
+        for r in f.references { if r.to == .Memory(at) { out.push_str("  "); r.push_row(mut out) } }
+        for r in f.data.references { if r.to == .Memory(at) { out.push_str("  "); r.push_row(mut out) } }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+priv fn shown_refusal(r: Option<analysis.outside.Refusal>) -> str {
+    let .Some(x) = r else { return "it is code" }
+    let why = match x.why {
+        .Zeros => "there are only zeros", .Unreadable => "the bytes are no instruction", .Jump => "a jump goes to the next instruction", .Memory => "this is no memory for code"
+        .Item => "there is data", .Code => "it runs into known code", .Target => "something refers to it", .Endless => "it has no end", .Short => "it is only one instruction"
+    }
+    "it is none, $why at ${hex8(x.at)}"
+}
+
+priv fn write_reasons(move s: Start, list: str, folder: str, logs: str, is_given: bool) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let g = tables(folder)?
+    let theirs = read_items(folder)?
+    let ours = find(s)?
+    let known: Set<u64> = Set.new()
+    for x in g.code { let _ = known.insert(x.0) }
+    let h = replay(s, ["$logs/import.tsv", "$logs/functions.tsv"], [i for i in ours.data.items if theirs.lookup(i.at) != .Some(i)], [x.begin for x in ours.outside if !known.contains(x.at)])?
+    std.sys.Stdio.eprintln("${h.runs} pointers in runs and ${h.singles} single items are as Ghidra made them, and at ${h.nothing} places there is nothing as in Ghidra. ${h.w.equal} instructions behind references are as Ghidra made them, all but the one at ${hex8(NO_CAUSE)}. ${h.other.len()} are not so")
+    if !h.other.is_empty() { fail Unreadable { why: std.text.join(h.other, "\n") } }
+    let later: Set<str> = Set.new()
+    each_line<Unreadable>("$logs/../c4/later.tsv", 3) { w => let _ = later.insert("${w[0]}|${w[1]}|${w[2]}") }?
+    let pieces: Map<u64, analysis.outside.Piece> = Map.new()
+    for x in ours.outside { pieces.insert(x.at, x) }
+    let (our_bodies, going_to) = (owners(s.p.functions), by_target(ours.references))
+    let c = Case { our_bodies: move our_bodies, going_to: move going_to, start: move s, ours: move ours, theirs: move theirs, history: move h, pieces: move pieces, later: move later, set: if is_given { GIVEN } else { OWN }, rows: read_list(list)?, theirs_bodies: owners(g.p.functions) }
+    write_list(list, c.rows_with_reasons()?)?
+}
+
+/// The program with FACTS and what we have outside functions, and Ghidra's tables in the folder M0 to put things back from.
+priv fn mix_of(s: Start, facts: str, folder: str, m0: str) -> Mix needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let g = tables(m0)?
+    let (f, t) = (find(s)?, read_names(s, folder)?)
+    put_outside(s, f, mut t)
+    let (theirs, ours): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for x in g.code { let _ = theirs.insert(x.0) }
+    for i in t.instructions { let _ = ours.insert(i.at) }
+    let less = f.clone()
+    less.outside.retain { x => theirs.contains(x.at) }
+    let spans = spans_of(g.p)
+    let lost = [analysis.outside.Piece { at: x.0, length: x.1, falls: true, begin: x.0, over: over_at(g.p, x.0) } for x in g.code if !ours.contains(x.0) && !is_inside(spans, x.0)]
+    let bodies_of: Map<u64, Vec<program.Span>> = Map.new()
+    for x in g.p.functions { if t.function_at(x.entry) is .Some(k) && t.functions[k].body != x.body { bodies_of.insert(x.entry, x.body.clone()) } }
+    let bodies = records(facts)?
+    let whole = bodies.clone()
+    if s.all is .Some(all) { for x in mut whole.functions { if all.functions.at(x.entry) is .Some(own) { x.locals = own.locals.clone() } } }
+    Mix {
+        bodies: move bodies, facts: move whole, data: f.data.clone(), ours: move f, less: move less, lost, bodies_of: move bodies_of, theirs: read_items(m0)?, code: move g.code, references: move g.references
+        names: move t, sections: sections_of(s), env: s.env.clone()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if !a.is_empty() && a[0] == "check" {
+        if a.len() < 3 || a.len() > 4 || a.len() == 4 && a[3] != "--update" { std.sys.Stdio.eprintln(USAGE); return 2 }
+        return try { provide { std.tasks.PoolTasks } { if check_all(a)? { 0 } else { 1 } } } catch {
+            Unreadable { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+        }
+    }
+    let wanted: u64 = if a.is_empty() { 0 } else { match a[0] { "tables" => 5, "reasons" => 7, "causes" => 9, "code" => 4, _ => 0 } }
+    let (given, outside): (Option<str>, Option<str>) = (.None, .None)
+    let known = true
+    let places: Vec<str> = []
+    for x in a[std.num.min(wanted, a.len())..] {
+        if a[0] == "code" && !x.contains("=") { places.push(x.clone()) } else if x.starts_with("given=") { given = .Some(x["given=".len()..].clone()) } else if x.starts_with("outside=") { outside = .Some(x["outside=".len()..].clone()) } else { known = false }
+    }
+    if wanted == 0 || a.len() < wanted || !known { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try {
+        provide { std.tasks.PoolTasks } {
+            let s = own(a)?
+            if given is .Some(folder) { give(mut s, tables(folder)?) }
+            if outside is .Some(folder) { give_outside(mut s, tables(folder)?) }
+            match a[0] {
+                "tables" => write_tables(s, find(s)?, a[4])?,
+                "causes" => { let m = mix_of(s, a[5], a[6], a[7])?; write_causes(mut m, a[4], a[8], "${a[7]}/c")? }
+                "code" => explain(s, places)?,
+                _ => write_reasons(move s, a[4], a[5], a[6], given is .Some(_))?,
+            }
+        }
+        0
+    } catch {
+        Unreadable { why } => { std.sys.Stdio.eprintln(why); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+    }
+}

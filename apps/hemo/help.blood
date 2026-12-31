@@ -1,0 +1,58 @@
+namespace hemo
+
+// The help pages, made from the table.
+
+priv const RULES: str = """
+    AT is 0x and hex digits, or a name. AT... takes several. An answer is one fact in each line, with addresses as 8 hex digits.
+    Every command has --json, --game FILE and --symbols FILE. hemo COMMAND --help shows the rest, with an example.
+
+    The files come from config/hemo.json in this folder or the nearest folder above it, for example
+      {"game": "orig/default.xbe", "symbols": "config/symbols.txt", "tables": "~/code/hemolysis/games/bustinout"}
+    HEMO_GAME, HEMO_SYMBOLS and HEMO_TABLES win over it, and the options win over both. An edit of symbols.txt shows in the
+    next answer. No command changes these files. What hemo finds out about the code is kept in a cache: hemo info.
+
+    Exit code: 0 all found, 1 something not found (the rest is printed), 2 wrong request, 3 hemo failed, 101 hemo crashed.
+    Errors go to stderr.
+    """
+
+/// What stands behind the name of a parameter.
+priv fn word(p: commands.Param) -> str {
+    match p.kind { .At => "AT", .Text => p.name.upper(), .Number => "N", .Words(known) => std.text.join(known, ","), .Word(known) => std.text.join([k.word.clone() for k in known], "|"), .Flag => "" }
+}
+
+priv fn spelled(p: commands.Param) -> str {
+    let value = word(p)
+    if p.kind is .At { return "AT..." }
+    if p.positional { return value }
+    if value.is_empty() { "--${p.name}" } else { "--${p.name} $value" }
+}
+
+priv fn usage(c: commands.Command) -> str {
+    let out: str = c.name.clone()
+    for p in c.params { out.push(if p.required { " ${spelled(p)}" } else { " [${spelled(p)}]" }) }
+    out
+}
+
+/// Two columns, the second one straight.
+priv fn columns(rows: Vec<(str, str)>) -> str {
+    let width: u64 = 0
+    for r in rows { width = std.num.max(width, r.0.len()) }
+    let out = ""
+    for r in rows {
+        out.push("  ")
+        std.text.push_pad_end(mut out, r.0, width, std.text.Char(' '))
+        out.push("  ${r.1}\n")
+    }
+    out
+}
+
+priv fn help_all(all: Vec<commands.Command>) -> str {
+    let rows = [(usage(c), c.help.clone()) for c in all]
+    "hemo reads an Xbox game without Ghidra: names, memory and code.\n\n${columns(rows)}\n$RULES\n"
+}
+
+priv fn help_one(c: commands.Command) -> str {
+    let rows = [(spelled(p), p.help.clone()) for p in c.params]
+    for p in shared() { rows.push((spelled(p), p.help.clone())) }
+    "hemo ${usage(c)}\n${c.help}\n${c.when}\n\n${columns(rows)}\n${c.more}\n"
+}

@@ -1,0 +1,83 @@
+namespace dev
+
+priv const USAGE: str = """
+    usage: dev COMMAND
+
+      settings   the folders and programs of this computer, and where each one comes from: a variable, settings.json
+                 in the checkout or in the main checkout, or the default of the system
+      build      slot, check, hemo and dev into tools/bin, each one only when a source is newer than it
+      check      all that must hold on main: check [--fast] [STEP...], or check --list for the names of the steps.
+                 Steps that do not depend on each other run at the same time, heavy ones through slot. --fast leaves
+                 the heavy ones out. Each step gives one line, and its whole output is in the folder that is printed.
+                 Exit code 1 when a step is wrong
+      vendor     makes vendor/bludra or vendor/ghidra again: vendor bludra [CLONE] [OUT], vendor ghidra [GHIDRA] [OUT].
+                 vendor ghidra also makes pkg/builtin/files.blood. vendor xbe-names makes the two tables of names in
+                 pkg/xbe from the reference
+      reference  check [NAME]   is the folder NAME of "ref" (default m0) the one that docs/reference.tsv describes?
+                 write [NAME]   writes docs/reference.tsv from it
+                 hashes FOLDER  the SHA-256 of each file below a folder
+                 c [NAME] [all | without=KIND]   does apps/facts-to-c give its C from its program.txt?
+                 make [NAME]    makes all of it with Ghidra in one new project, in 6 minutes
+                 order [OUT]    when Ghidra made each reference, piece of data and piece of code: the first two steps
+                                of make again, with a log. Needs m0 and m0-work of "ref", and writes into OUT (default
+                                "ref"), 7 minutes:
+                                c4/when.tsv     each reference of the analysis in the order in which it was made for the
+                                                last time: from, to, operand, type, analyzer, "code" when there was code
+                                                at its target, "function" when there was one around it
+                                c4/jumps.tsv    those of them that are targets of jumps through a table
+                                c4/numbers.txt  the instructions of the second step, where Ghidra looked for plain numbers
+                                c4/later.tsv    the references that this search adds when it runs again on all code
+                                c6/             the logs import.tsv and functions.tsv, and data.tsv, all data before the
+                                                names are put in
+                 again [OUT]    what Ghidra says when analyses run again on the finished project, 2 minutes: c3/again.tsv
+                                has switches, flows and purges, c5 the stack
+                 xbe NAME FILE  what Ghidra's loader makes of an XBE file, for the step xbe
+                 cpp            builds Ghidra's C++ decompiler into the folder bin of "ref"
+                 walk           builds the program for the samples of the consoles, after cpp
+                 bare-c         makes the file bare/original.tsv with Ghidra's C++, on macOS
+      backup     a bundle of all refs into the folder "backup" of the settings, verified. The last 5 stay
+      public     FOLDER [--name NAME] [--mail MAIL]   a copy that can be public: one new commit, without the notes of the work.
+                                It fails when a private word is in it, and publishes nothing
+                 search FOLDER  only the search for private words, in the files and in the commit
+    """
+
+priv fn run(args: Vec<str>) -> u8
+    needs { memory.Machine, kit.run.Terminal, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net }
+    fails { kit.Problem } {
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    let set = settings.here()
+    if set.problem != "" { fail kit.problem(set.problem) }
+    if !kit.path.is_there("${set.root}/workspace.blood") { fail kit.problem("${set.root} is in no checkout of hemolysis") }
+    match command {
+        "check" => check(set, memory.bytes(), args.slice(1, args.len()))?,
+        "step" if args.len() == 3 => step(set, args[1], args[2])?,
+        "vendor" if args.len() == 2 && args[1] == "xbe-names" => make_xbe_names(set, "${set.root}/pkg/xbe")?,
+        "vendor" if args.len() >= 2 && args.len() <= 4 && (args[1] == "bludra" || args[1] == "ghidra") => vendor(set, args.slice(1, args.len()))?,
+        "reference" if args.len() >= 2 => reference(set, args.slice(1, args.len()))?,
+        "settings" if args.len() == 1 => show(set, memory.bytes())?,
+        "build" if args.len() == 1 => {
+            let _ = build(set, [program.name.clone() for program in programs()])?
+            0
+        }
+        "backup" if args.len() == 1 => backup(set)?,
+        "public" => public(set, args.slice(1, args.len()))?,
+        _ => fail kit.problem(USAGE),
+    }
+}
+
+/// `blood run` marks the environment of its program when it switched to the version that `workspace.blood` pins, and a `blood` that finds the mark does not switch. So dev starts itself again without the mark, and every compiler that it starts is the pinned one.
+priv const MARK: str = "BLOOD_TOOLCHAIN_ACTIVE"
+
+priv fn without_mark() -> u8 needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let words: Vec<str> = [std.sys.Process.self_path() catch { std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }]
+    words.append_move(std.os.args())
+    let command = std.sys.RawCommand.new([std.text.into_bytes(word.clone()) for word in words])
+    command.env = .Some(std.sys.EnvMap.unset(std.sys.Env.snapshot(), MARK))
+    let streams = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    kit.run.code(std.sys.run_raw_inherit(command, streams) catch { std.sys.IoError { kind, .. } => fail kit.problem("cannot start dev again: ${kind.message()}") })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
+    if std.sys.Env.var(MARK).is_some() { return kit.finish("dev", try without_mark()) }
+    provide { memory.Machine, kit.run.Terminal.Live } { kit.finish("dev", try run(std.os.args())) }
+}

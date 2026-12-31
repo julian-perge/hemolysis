@@ -1,0 +1,38 @@
+/// hemo prints Ghidra's C and nothing better. The compiler refuses to set a switch of `ir.Better` outside the package `ir`. This search covers `ir` too.
+namespace dev
+
+priv const SWITCHES: Option<regex.Matcher> =
+    kit.re.compiled(r"options\.better(\(\))?(\.[a-z_]+)? *=([^=]|$)|\bmut [a-z_.]*options\.better|\bbetter: *(ir\.)?(Better \{ *[a-z]|accepted)|\b(turn_on|accepted|accepted_beside)\(")
+
+priv const SEAL: str = "\n    priv better: Better = Better {}\n"
+
+/// File and line of everything in `text` that sets a switch.
+priv fn switched(name: str, text: str) -> Vec<str> {
+    // Every match has one of these words, and a search for a word is faster.
+    if !text.contains("better") && !text.contains("turn_on") && !text.contains("accepted") { return [] }
+    let found: Vec<str> = []
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if kit.re.matches(SWITCHES, line) { found.push("$name:$n:$line") }
+    }
+    found
+}
+
+priv fn only_exact(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kit.Problem } {
+    let found: Vec<str> = []
+    let count: u64 = 0
+    for folder in ["vendor", "pkg", "apps"] {
+        for name in files_in("$root/$folder")? {
+            if !name.ends_with(".blood") { continue }
+            count += 1
+            found.append_move(switched("$folder/$name", kit.files.read_text("$root/$folder/$name")?))
+        }
+    }
+    let sealed = "vendor/bludra/pkg/ir/env.blood"
+    if !kit.files.read_text("$root/$sealed")?.contains(SEAL) { found.push("$sealed: Options.better is not sealed") }
+    for line in found { kit.say(line)? }
+    if !found.is_empty() { fail kit.problem("this switches an improvement over Ghidra on") }
+    kit.say("nothing in the $count files of vendor, pkg and apps switches an improvement over Ghidra on, and Options.better is sealed")?
+    0
+}

@@ -1,0 +1,145 @@
+namespace commands
+
+// What a command of hemo is. The shell and MCP both read this table, and both fill `Args` from the same `Param`s.
+//
+// A new command is a `Command` value in a package below this one, with a function `all() -> Vec<commands.Command>`,
+// and one line in apps/hemo/table.blood.
+
+/// The request is wrong. Nothing is answered, and the exit code is 2.
+pub struct Refused { pub why: str }
+
+pub enum Kind {
+    /// An address or a name, or several. The parameter is always called "at".
+    At
+    Text
+    Number
+    Flag
+    /// Some of these words, with "," between.
+    Words(Vec<str>)
+    /// One of these words, which says what the command does.
+    Word(Vec<Choice>)
+}
+
+/// `input` is what the command reads too when the word is given.
+pub struct Choice { pub word: str, pub input: Option<Input> = .None }
+
+pub struct Param {
+    pub name: str
+    pub kind: Kind
+    pub help: str
+    /// In the shell it stands alone. Without this it is `--name`.
+    pub positional: bool = false
+    pub required: bool = false
+    /// What the command reads too when this is given.
+    pub input: Option<Input> = .None
+}
+
+/// What a command reads besides the game and its names. It is put into `Game`.
+@derive(Copy, Eq)
+pub enum Input {
+    Language
+    /// The facts about the code: functions, references and so on. They are kept in a cache, and it takes seconds to make them when it has none.
+    Facts
+    /// The same, but only what the cache has.
+    KeptFacts
+    /// The processor and the compiler for the engine, beside `Facts`.
+    Processor
+    /// The text of every instruction, beside `Facts` and `Processor`.
+    Listing
+    /// All that is wrong with symbols.txt. Without this, the first mistake in it refuses the request.
+    Mistakes
+    /// Every name of each place that is no function, beside `Facts`: `Project.names.symbols`. It is always there, except with the tables of a test.
+    Labels
+}
+
+pub struct Command {
+    pub name: str
+    /// One line.
+    pub help: str
+    /// When an agent takes this command and not another one, in one line. MCP shows it in the description of the tool.
+    pub when: str
+    /// What `hemo NAME --help` adds: what the output means, with an example.
+    pub more: str = ""
+    pub params: Vec<Param>
+    pub inputs: Vec<Input> = []
+    /// It writes files, which MCP tells the client. It gives them in `Answer.files`.
+    pub writes: bool = false
+    pub answer: fn(Game, Args) -> Answer
+}
+
+/// All that a command reads for these arguments.
+pub fn Command.reads(c: Command, a: Args) -> Vec<Input> {
+    let out = c.inputs.clone()
+    for p in c.params {
+        if p.input is .Some(i) { if a.has(p.name) { out.push(i) } }
+        if p.kind is .Word(known) { for w in known { if a.text(p.name) is .Some(t) && t == w.word && w.input is .Some(i) { out.push(i) } } }
+    }
+    out
+}
+
+pub fn at() -> Param { Param { name: "at", kind: .At, help: "0x address, or a name of symbols.txt or the library tables", positional: true, required: true } }
+pub fn limit() -> Param { Param { name: "limit", kind: .Number, help: "print at most N lines, 0 for all (default: 200)" } }
+
+priv enum Value { Texts(Vec<str>), Number(u64) }
+
+pub struct Args { pub json: bool = false, priv given: Map<str, Value> = Map.new() }
+pub fn Args.new() -> Args { Args {} }
+
+/// Take what was given for a parameter, or refuse it.
+pub fn Args.put(mut a: Args, p: Param, texts: Vec<str>) fails { Refused } {
+    let value: Value = match p.kind {
+        .At => {
+            for t in texts { if t.starts_with("0x") && parse_address(t).is_none() { fail Refused { why: "'$t' is not an address. Write 0x and 1 to 8 hex digits, such as 0x00012ABC" } } }
+            .Texts(texts.clone())
+        }
+        .Text | .Flag => .Texts(texts.clone()),
+        .Number => {
+            let .Some(n) = number(texts[texts.len() - 1]) else { fail Refused { why: "'${texts[texts.len() - 1]}' is not a number for ${p.name}. Write it as 64 or 0x40" } }
+            .Number(n)
+        }
+        .Words(known) => {
+            let words: Vec<str> = []
+            for t in texts { for w in t.split(",") {
+                if !known.contains(w) { fail Refused { why: "'$w' is not known for ${p.name}. Use some of ${std.text.join(known, ",")}" } }
+                words.push(w.clone())
+            } }
+            .Texts(words)
+        }
+        .Word(known) => {
+            let w = texts[texts.len() - 1]
+            if !known.any({ k => k.word == w }) { fail Refused { why: "'$w' is not known for ${p.name}. Use ${std.text.join([k.word.clone() for k in known], " or ")}" } }
+            .Texts([w.clone()])
+        }
+    }
+    a.given.insert(p.name.clone(), move value)
+}
+
+pub fn Args.texts(a: Args, name: str) -> Vec<str> { if a.given.get_view(name) is .Some(.Texts(t)) { t.clone() } else { [] } }
+pub fn Args.text(a: Args, name: str) -> Option<str> { a.texts(name).get_cloned(0) }
+pub fn Args.number(a: Args, name: str) -> Option<u64> { if a.given.get_view(name) is .Some(.Number(n)) { .Some(n) } else { .None } }
+pub fn Args.has(a: Args, name: str) -> bool { a.given.contains(name) }
+
+/// The parsers of std also take signs and "_".
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_hexdigit(text.byte(i)) { return false } }
+    !text.is_empty()
+}
+
+priv fn is_decimal(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+/// 0x and 1 to 8 hex digits.
+pub fn parse_address(text: str) -> Option<u32> {
+    if !text.starts_with("0x") || text.len() > 10 || !is_hex(text[2..]) { return .None }
+    let v = std.num.parse_u64_radix(text[2..], 16) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v.to_u32())
+}
+
+priv fn number(text: str) -> Option<u64> {
+    if text.starts_with("0x") { return if parse_address(text) is .Some(v) { .Some(v.to_u64()) } else { .None } }
+    if !is_decimal(text) { return .None }
+    let v = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}

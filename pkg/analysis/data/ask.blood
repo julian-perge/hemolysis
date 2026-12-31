@@ -1,0 +1,58 @@
+namespace analysis.data
+
+// For somebody who follows Ghidra's work step by step, or wants to know why there is no item somewhere.
+
+pub fn Sheet.disown(mut s: Sheet, entry: u64, body: Vec<program.Span>) {
+    s.unmark(entry, ENTRY)
+    for b in body { for x in b.first..=b.last { s.unmark(x, OWNED) } }
+}
+pub fn Sheet.unrefer(mut s: Sheet, to: u64) { s.unmark(to, TARGET | USED | SHARED) }
+/// Take instructions and items away.
+pub fn Sheet.wipe(mut s: Sheet, first: u64, last: u64) {
+    for x in first..=last {
+        if s.items.lookup(x) is .Some(i) { s.remove(i) }
+        s.unmark(x, CODE | IN_CODE)
+        s.unmark(x + 1, REACHED)
+    }
+}
+
+/// What keeps an item from being made, and where that is.
+@derive(Copy, Eq)
+pub struct Refusal { pub at: u64, pub why: Why }
+@derive(Copy, Eq)
+pub enum Why {
+    /// Code stands there, and the address is no place in it that a pointer can mean.
+    Code
+    /// An item stands there.
+    Item
+    /// Something refers to it.
+    Target
+    /// It is not in memory, or a pointer there is none for another reason that never changes.
+    Never
+}
+
+/// What keeps the rules from making this item. Of a pointer in a run that stands alone, these are the things that take it from the ones beside it.
+pub fn Sheet.refusals(s: Sheet, i: Item) -> Vec<Refusal> {
+    if s.refusal(i) is .Some(r) { return [r] }
+    if !(i.what is .Entry) { return [] }
+    let before = if s.has(i.at, TARGET) { Refusal { at: i.at, why: .Target } } else { s.refusal(Item { at: i.at - 4, ..i }) ?? return [] }
+    let behind = if s.has(i.at + 4, TARGET) { Refusal { at: i.at + 4, why: .Target } } else { s.refusal(Item { at: i.at + 4, ..i }) ?? return [] }
+    [before, behind]
+}
+
+priv fn Sheet.refusal(s: Sheet, i: Item) -> Option<Refusal> {
+    let end = i.at + i.size.to_u64()
+    if s.target_behind(i.at, if i.what is .Wide { i.at + i.size.to_u64() / 2 - 1 } else { end }) is .Some(x) { return .Some(Refusal { at: x, why: .Target }) }
+    for x in i.at..end {
+        if s.has(x, CODE | IN_CODE) { return .Some(Refusal { at: x, why: .Code }) }
+        if s.item(x) is .Some(o) { if !(o.what is .Undefined) && !(o.at == i.at && o.is_pointer() == i.is_pointer()) { return .Some(Refusal { at: o.at, why: .Item }) } }
+    }
+    if !i.is_pointer() { return .None }
+    let .Some(to) = s.number(i.at, 4) else { return .Some(Refusal { at: i.at, why: .Never }) }
+    if !s.has(to, MEMORY) || to < LOWEST_ENTRY { return .Some(Refusal { at: i.at, why: .Never }) }
+    if s.has(to, IN_DATA) { return .Some(Refusal { at: s.unit(to), why: .Item }) }
+    let inner = if i.what is .Entry { s.is_inner(to) } else { s.has(to, IN_CODE) || s.has(to, CODE) && s.has(to, REACHED | OWNED) && !s.has(to, ENTRY) }
+    if inner { .Some(Refusal { at: to, why: .Code }) } else { .None }
+}
+/// Whether something refers to an address.
+pub fn Sheet.is_target(s: Sheet, at: u64) -> bool { s.has(at, TARGET) }

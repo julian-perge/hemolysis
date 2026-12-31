@@ -1,0 +1,7 @@
+Package {
+    name: "program.engine"
+    caps: [.Process]
+    deps: [Dep { name: "program", caps: [] }, Dep { name: "types" }, Dep { name: "proto" }, Dep { name: "symbols" }, Dep { name: "ir" }, Dep { name: "flow" }, Dep { name: "decomp" }, Dep { name: "script", caps: [] }]
+    test_deps: [Dep { name: "settings", caps: [.Env, .Fs] }, Dep { name: "langs", caps: [.Fs] }]
+    test_caps: [.Env, .Process, .Fs]
+}

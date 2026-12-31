@@ -1,0 +1,72 @@
+namespace names
+
+pub struct DatabaseName { pub line: u64, pub at: u32, pub library: str, pub name: str }
+
+pub struct Database { pub file: str, pub names: Vec<DatabaseName> }
+
+pub fn Database.read(file: str, text: str) -> Database fails { Bad } {
+    let t = table_of(file, text, "address\tlibrary\tname\tsource")?
+    let d = Database { file: file.clone(), names: [] }
+    let lines: Map<str, u64> = Map.new()
+    for row in t.rows {
+        let at = address_cell(t, row, 0)?
+        let (library, name) = (name_cell(t, row, 1)?, name_cell(t, row, 2)?)
+        let _ = filled_cell(t, row, 3, "source")?
+        let key = "$at $library $name"
+        if lines.lookup(key) is .Some(other) { fail bad_row(t, row.line, "$library::$name at ${shown(at)} is already in line $other") }
+        lines.insert(key, row.line)
+        d.names.push(DatabaseName { line: row.line, at, library, name })
+    }
+    d
+}
+
+pub enum Fact {
+    Name(str)
+    Signature(str)
+    Fixup(str)
+    NoReturn
+    Comment(str)
+    Call(str)
+}
+
+pub struct LibraryFact { pub line: u64, pub at: u32, pub fact: Fact }
+
+pub struct Library { pub file: str, pub facts: Vec<LibraryFact> }
+
+/// A cell of a table with its line ends, tabs and backslashes. None when a backslash stands before something else than n, t, r or another one.
+pub fn unescaped(text: str) -> Option<str> {
+    let parts = text.split("\\\\")
+    let out: Vec<str> = []
+    for part in parts {
+        let plain = part.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
+        if plain.contains("\\") { return .None }
+        out.push(plain)
+    }
+    .Some(std.text.join(out, "\\"))
+}
+
+pub fn Library.read(file: str, text: str) -> Library fails { Bad } {
+    let t = table_of(file, text, "address\tkind\tvalue\tsource")?
+    let l = Library { file: file.clone(), facts: [] }
+    let lines: Map<str, u64> = Map.new()
+    for row in t.rows {
+        let at = address_cell(t, row, 0)?
+        let kind = row.cells[1].clone()
+        let value = filled_cell(t, row, 2, "value")?
+        let _ = filled_cell(t, row, 3, "source")?
+        let fact: Fact = match kind {
+            "name" => .Name(name_cell(t, row, 2)?),
+            "signature" => .Signature(value.clone()),
+            "fixup" => .Fixup(name_cell(t, row, 2)?),
+            "noreturn" => if value == "-" { .NoReturn } else { fail bad_row(t, row.line, "the value of noreturn is '-', not '$value'") },
+            "comment" => if unescaped(value) is .Some(plain) { .Comment(plain) } else { fail bad_row(t, row.line, "a backslash in a comment stands before n, t, r or another backslash") },
+            "call" => .Call(value.clone()),
+            other => fail bad_row(t, row.line, "'$other' is not a kind. The kinds are name, signature, fixup, noreturn, comment and call"),
+        }
+        let key = if kind == "name" { "$at $value" } else { "$at\t$kind" }
+        if lines.lookup(key) is .Some(other) { fail bad_row(t, row.line, "the $kind of ${shown(at)} is already in line $other") }
+        lines.insert(key, row.line)
+        l.facts.push(LibraryFact { line: row.line, at, fact })
+    }
+    l
+}

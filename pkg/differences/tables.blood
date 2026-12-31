@@ -1,0 +1,184 @@
+namespace check
+
+pub struct Layout {
+    pub name: str
+    pub file: str
+    pub columns: Vec<str>
+    /// So many columns at the front are the key.
+    pub key: u64
+    pub address: Option<u64>
+}
+
+priv fn layout(name: str, file: str, key: str, values: str, address: str) -> Layout {
+    let columns = "$key $values".split(" ")
+    Layout {
+        name: name.clone(),
+        file: file.clone(),
+        key: key.split(" ").len(),
+        address: columns.find_index { c => c == address },
+        columns,
+    }
+}
+
+/// The tables of the reference, as HemoTables.java, HemoProgram.java and the exports of the delinker write them.
+pub fn layouts() -> Vec<Layout> {
+    [
+        layout("functions", "functions.tsv", "address",
+            "name namespace source body thunk noreturn inline fixup cc sigsrc varargs custom purge frame prototype tags", "address"),
+        layout("variables", "variables.tsv", "function kind name", "type storage first_use source comment", "function"),
+        layout("instructions", "instructions.tsv", "address", "length text flow fallthrough length_override", "address"),
+        layout("pcode", "pcode.tsv", "address", "length text ops", "address"),
+        layout("data", "data.tsv", "address", "length type", "address"),
+        layout("strings", "strings.tsv", "address", "length type text", "address"),
+        layout("references", "references.tsv", "from to operand", "type source primary offset", "from"),
+        layout("symbols", "symbols.tsv", "address name namespace", "type source primary entry", "address"),
+        layout("comments", "comments.tsv", "address type", "text", "address"),
+        layout("bookmarks", "bookmarks.tsv", "address type category", "comment", "address"),
+        layout("types", "types.tsv", "path", "kind length archive text", ""),
+        layout("externals", "externals.tsv", "library name", "address external_address function source", ""),
+        layout("blocks", "blocks.tsv", "name", "start end size flags initialized", "start"),
+        layout("relocs", "build/target/relocs.tsv", "address", "kind width bitmask target addend references", "address"),
+        layout("delink-symbols", "build/target/symbols.tsv", "address", "function static name", "address"),
+        layout("string-refs", "build/strings.tsv", "address string", "text", "address"),
+        layout("program", "program.txt", "kind key", "value length text", "key"),
+    ]
+}
+
+pub fn layout_of(name: str) -> Layout fails { Stop } {
+    let all = layouts()
+    for l in all { if l.name == name { return l.clone() } }
+    fail wrong("there is no table $name. The tables are ${std.text.join([l.name.clone() for l in all], ", ")}")
+}
+
+pub fn Layout.column(l: Layout, name: str) -> u64 fails { Stop } {
+    l.columns.find_index({ c => c == name }) ?? fail wrong("the table ${l.name} has no column $name. Its columns are ${std.text.join(l.columns, ", ")}")
+}
+
+@derive(Copy)
+pub struct Shape { pub cells: u64, pub key: u64, pub addressed: bool }
+
+/// The shape of a row. In program.txt it depends on the kind of the record, which is the first cell.
+pub fn Layout.shape(l: Layout, first: [u8]) -> Option<Shape> {
+    if l.name != "program" { return .Some(Shape { cells: l.columns.len(), key: l.key, addressed: l.address is .Some(_) }) }
+    match std.text.from_utf8_lossy(first) {
+        "string" => .Some(Shape { cells: 5, key: 2, addressed: true }),
+        // The numbers of address spaces are not unique, so the name belongs to the key.
+        "space" => .Some(Shape { cells: 3, key: 3, addressed: false }),
+        "core" | "options" | "type" | "path" => .Some(Shape { cells: 3, key: 2, addressed: false }),
+        "block" | "data" | "label" | "undef" | "callee" | "own" | "exref" | "extern" | "comments" | "name" | "tracked" | "flow" | "body" =>
+            .Some(Shape { cells: 3, key: 2, addressed: true }),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct Row { pub line: u64, pub start: u64, pub key_end: u64, pub end: u64, pub addressed: bool }
+
+pub struct Table { pub path: str, pub data: Vec<u8>, pub rows: Vec<Row> }
+
+pub fn Table.bytes(t: Table, r: Row) -> [u8] { t.data.view_of()[r.start..r.end] }
+
+pub fn Table.key(t: Table, r: Row) -> [u8] { t.data.view_of()[r.start..r.key_end] }
+
+@derive(Copy)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// Where a cell stands. It is empty when the row has no such column, as most records of program.txt.
+pub fn Table.span(t: Table, r: Row, column: u64) -> Span {
+    let d = t.data.view_of()
+    let at = r.start
+    for _ in 0..column {
+        at = std.bytes.find_byte(d, at, r.end, '\t')
+        if at == r.end { return Span { start: at, end: at } }
+        at += 1
+    }
+    Span { start: at, end: std.bytes.find_byte(d, at, r.end, '\t') }
+}
+
+pub fn Table.cell(t: Table, r: Row, column: u64) -> [u8] {
+    let s = t.span(r, column)
+    t.data.view_of()[s.start..s.end]
+}
+
+priv fn cells_of(d: [u8], cell: [u8] -> str) -> Vec<str> {
+    let cells: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(d, at, d.len(), '\t')
+        cells.push(cell(d[at..end]))
+        if end == d.len() { return cells }
+        at = end + 1
+    }
+}
+
+pub fn Table.key_text(t: Table, r: Row) -> str { join_cells(cells_of(t.key(r)) { c => key_cell(c) }) }
+
+/// Everything behind the key, as docs/differences.tsv holds it for a row that only one side has.
+pub fn Table.rest_text(t: Table, r: Row) -> str {
+    if r.key_end == r.end { return "" }
+    join_cells(cells_of(t.data.view_of()[r.key_end + 1..r.end]) { c => short(c) })
+}
+
+/// Read a table, with its rows in the order of their keys.
+pub fn Table.parse(l: Layout, path: str, move data: Vec<u8>) -> Table fails { Stop } {
+    let rows: Vec<Row> = []
+    let d = data.view_of()
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < d.len() {
+        line += 1
+        let start = at
+        let first_end = std.bytes.find_byte2(d, at, d.len(), '\t', '\n')
+        let .Some(shape) = l.shape(d[at..first_end]) else {
+            fail broken(path, line, "${l.name} has no kind of record '${excerpt(d[at..first_end], 0)}'")
+        }
+        let cells: u64 = 1
+        let key_end: u64 = 0
+        loop {
+            at = std.bytes.find_byte2(d, at, d.len(), '\t', '\n')
+            if at == d.len() { fail broken(path, line, "the file is cut: it ends inside this row, '${excerpt(d[start..at], 0)}'") }
+            if cells == shape.key { key_end = at }
+            if d[at] == '\n' { break }
+            cells += 1
+            at += 1
+        }
+        if cells != shape.cells {
+            fail broken(path, line, "$cells columns, but a row of ${l.name} has ${shape.cells}: '${excerpt(d[start..at], 0)}'")
+        }
+        rows.push(Row { line, start, key_end, end: at, addressed: shape.addressed })
+        at += 1
+    }
+    let t = Table { path: path.clone(), data, rows: [] }
+    t.rows = sorted(t.data, move rows)
+    for i in 1..t.rows.len() {
+        let (a, b) = (t.rows[i - 1], t.rows[i])
+        if t.key(a) == t.key(b) {
+            fail broken(path, std.num.max(a.line, b.line), "the key ${t.key_text(b)} is already in line ${std.num.min(a.line, b.line)}")
+        }
+    }
+    t
+}
+
+priv fn sorted(d: [u8], move rows: Vec<Row>) -> Vec<Row> {
+    for i in 1..rows.len() {
+        let (a, b) = (rows[i - 1], rows[i])
+        if std.bytes.cmp(d[a.start..a.key_end], d[b.start..b.key_end]) is .Greater {
+            rows.sort_by { x, y => std.bytes.cmp(d[x.start..x.key_end], d[y.start..y.key_end]) }
+            break
+        }
+    }
+    rows
+}
+
+pub fn Table.find(t: Table, key: [u8]) -> Option<Row> {
+    let (low, high) = (0u64, t.rows.len())
+    while low < high {
+        let middle = (low + high) / 2
+        match std.bytes.cmp(t.key(t.rows[middle]), key) {
+            .Equal => return .Some(t.rows[middle]),
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+        }
+    }
+    .None
+}

@@ -1,0 +1,160 @@
+namespace analysis.body
+
+// Which code belongs to which function, and what follows from it: thunks, jumps that are a call and a return, and how many bytes a function takes off the
+// stack. From the starts of the functions alone, after CreateFunctionCmd, FollowFlow, CreateThunkFunctionCmd, SharedReturnAnalysisCmd and
+// FunctionPurgeAnalysisCmd of Ghidra.
+
+/// Fill in the body, the thunk and the purge of every function, the flows, and which imports are functions. `jumps` has the targets of the jumps through
+/// a table, by the address of the jump. Of `p` this needs the starts, the functions that never return, and the imports.
+pub fn Code.fill(mut c: Code, s: sleigh.Sla, jumps: Map<u64, Vec<u64>>, mut p: program.Program) {
+    for i in 0..p.functions.len() { p.functions[i].thunk = c.thunk(s, p, i) }
+    let reached: Vec<Vec<u32>> = []
+    c.owners.clear()
+    for i in 0..p.functions.len() {
+        let steps = c.reach(s, jumps, p, i, .Known)
+        while c.owners.len() < c.steps.len() { c.owners.push(NONE) }
+        // Code that several functions reach belongs to the last one that begins at it or before it: CreateFunctionCmd.subtractBodyFromExisting.
+        for k in steps { if c.owners[k] == NONE || p.functions[i].entry <= c.steps[k].at { c.owners[k] = i.to_u32() } }
+        reached.push(move steps)
+    }
+    p.flows = []
+    for x in mut p.imports { x.function = false }
+    let ends: Vec<End> = []
+    for i in 0..p.functions.len() {
+        let own = reached[i].filter { k => c.owners[k] == i }
+        for k in own {
+            let x = c.steps[k]
+            if c.never_returns(p, x) || c.leaves(p, x, i) { p.flows.push((x.at, .CallReturn)) }
+            if x.through is .Some(cell) { if p.import_at(cell) is .Some(n) { p.imports[n].function = true } }
+        }
+        p.functions[i].body = c.spans(own, p.functions[i].entry)
+        // Ghidra finds the purge (priority 500) before it knows the pointers in memory (from 596 on). Until then a call through one seems to come back,
+        // and a purge that is found stays when the body gets shorter: FunctionPurgeAnalysisCmd.java:161.
+        let shorter = own.any { k => c.steps[k].through is .Some(_) && c.never_returns(p, c.steps[k]) }
+        let first = if shorter { c.reach(s, jumps, p, i, .Unknown) } else { move own }
+        // Ghidra looks at all code that the function reaches when its body has no end.
+        ends.push(c.end(p, first, i) ?? c.end(p, reached[i], i) ?? .Open)
+    }
+    while c.owners.len() < c.steps.len() { c.owners.push(NONE) }
+    p.flows.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..p.functions.len() { p.functions[i].purge = purge(p, ends, i) }
+}
+
+/// Decode what the functions of `p` reach, with several threads. Without it `fill` does the same alone.
+pub fn Code.read(mut c: Code, s: sleigh.Sla, p: program.Program) needs { std.tasks.Tasks } {
+    let n = p.functions.len()
+    let none: Map<u64, Vec<u64>> = Map.new()
+    let empty = Code { decoder: c.decoder.clone(), memory: c.memory.clone() }
+    for part in std.tasks.par_map_dynamic([k * SHARE for k in 0..(n + SHARE - 1) / SHARE], 1, { first =>
+        let own = empty.clone()
+        for i in first..std.num.min(first + SHARE, n) { let _ = own.reach(s, none, p, i, .Known) }
+        (std.mem.take(mut own.steps), std.mem.take(mut own.targets))
+    }) {
+        for x in part.0 {
+            if c.places.contains(x.at) { continue }
+            c.places.insert(x.at, c.steps.len().to_u32())
+            c.steps.push(Step { first: c.targets.len().to_u32(), ..x })
+            for t in part.1[x.first..x.first + x.count] { c.targets.push(t) }
+        }
+    }
+}
+/// How many functions one thread takes at once.
+priv const SHARE: u64 = 256
+
+/// The function or the import that a function only jumps to.
+priv fn Code.thunk(mut c: Code, s: sleigh.Sla, p: program.Program, i: u64) -> Option<u64> {
+    let .Some(k) = c.step(s, p.functions[i].entry) else { return .None }
+    let x = c.steps[k]
+    if x.kind is .ComputedJump && x.through is .Some(cell) { return if p.import_at(cell) is .Some(_) { .Some(cell) } else { .None } }
+    let .Some(to) = c.jump_of(x) else { return .None }
+    if to != x.at && p.function_at(to) is .Some(_) { .Some(to) } else { .None }
+}
+
+/// Whether it is known where the pointers in memory go.
+@derive(Copy, Eq)
+priv enum Pointers { Known, Unknown }
+
+/// The steps that a function reaches without going into another one, in order of address.
+priv fn Code.reach(mut c: Code, s: sleigh.Sla, jumps: Map<u64, Vec<u64>>, p: program.Program, i: u64, pointers: Pointers) -> Vec<u32> {
+    let entry = p.functions[i].entry
+    let seen: Set<u32> = Set.new()
+    let todo: Vec<u64> = [entry]
+    while (try todo.pop()) is .Ok(at) {
+        if at != entry && p.function_at(at) is .Some(_) { continue }
+        let .Some(k) = c.step(s, at) else { continue }
+        if !seen.insert(k) { continue }
+        let x = c.steps[k]
+        if c.never_returns(p, x) && (x.through is .None || pointers is .Known) { continue }
+        if !x.kind.is_call() { for to in c.targets_of(x) { todo.push(to) } }
+        if x.kind.is_jump() { if jumps.get_view(at) is .Some(more) { for to in more { todo.push(to) } } }
+        if x.fall is .Some(next) { todo.push(next) }
+    }
+    let steps = seen.items()
+    steps.sort_by { a, b => c.steps[a].at.cmp(c.steps[b].at) }
+    steps
+}
+
+/// Whether a call goes to a function that never comes back, itself or through a pointer that the program holds: Disassembler.processInstructionFlows.
+priv fn Code.never_returns(c: Code, p: program.Program, x: Step) -> bool {
+    if !x.kind.is_call() || x.fall is .None { return false }
+    let to = if x.count == 1 { c.targets[x.first] } else { if x.through is .Some(cell) { c.memory.word(cell) & 0xffff_ffff } else { return false } }
+    let .Some(i) = p.function_at(to) else { return false }
+    let .Some(last) = p.behind(i) else { return false }
+    if p.function_at(last) is .Some(k) { p.functions[k].no_return } else { false }
+}
+
+/// Whether a step of function `i` jumps to another function, which is a call and a return. The jump of a thunk is none:
+/// SharedReturnAnalysisCmd.processFunctionJumpReferences.
+priv fn Code.leaves(c: Code, p: program.Program, x: Step, i: u64) -> bool {
+    let .Some(to) = c.jump_of(x) else { return false }
+    let .Some(k) = p.function_at(to) else { return false }
+    k != i && p.function_at(x.at) is .None
+}
+
+priv fn Code.spans(c: Code, steps: Vec<u32>, entry: u64) -> Vec<program.Span> {
+    let out: Vec<program.Span> = []
+    for k in steps {
+        let (first, last) = (c.steps[k].at, c.steps[k].at + c.steps[k].length.to_u64() - 1)
+        let n = out.len()
+        if n > 0 && first <= out[n - 1].last + 1 { out[n - 1].last = std.num.max(out[n - 1].last, last) } else { out.push(program.Span { first, last }) }
+    }
+    if out.is_empty() { [program.Span { first: entry, last: entry }] } else { out }
+}
+
+// ---- Purge
+
+/// How a function ends, as far as its purge depends on it.
+@derive(Copy, Eq)
+priv enum End {
+    Returns { pops: i32 }
+    /// It ends as the function in this position.
+    As { function: u64 }
+    Open
+}
+
+/// The end that decides: the first return, or the last call that is an end. FunctionPurgeAnalysisCmd.findPurgeInstruction.
+priv fn Code.end(c: Code, p: program.Program, steps: Vec<u32>, i: u64) -> Option<End> {
+    let found: Option<End> = .None
+    for n in 0..std.num.min(steps.len(), LOOKED_AT) {
+        let x = c.steps[steps[n]]
+        if x.pops is .Some(pops) { return .Some(.Returns(pops)) }
+        if c.never_returns(p, x) { found = .Some(.Open) }
+        if c.leaves(p, x, i) { found = if p.function_at(c.targets[x.first]) is .Some(to) { .Some(.As(to)) } else { .None } }
+    }
+    found
+}
+priv const LOOKED_AT: u64 = 2048
+
+/// The purge of a function, that of the one it ends as, or nothing if they lead to no return.
+priv fn purge(p: program.Program, ends: Vec<End>, i: u64) -> Option<i32> {
+    let at = i
+    for _ in 0..=p.functions.len() {
+        if p.functions[at].thunk is .Some(to) { let .Some(next) = p.function_at(to) else { return .None }; at = next; continue }
+        match ends[at] {
+            .Returns(pops) => return .Some(pops),
+            .As(next) => { if p.functions[next].no_return { return .None }; at = next }
+            .Open => return .None,
+        }
+    }
+    .None
+}

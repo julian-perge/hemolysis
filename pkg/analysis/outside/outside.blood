@@ -1,0 +1,173 @@
+namespace analysis.outside
+
+// Code that is in no function, and all data. Data points to code, and code uses data and points to more of both, so one search finds them together. It goes in the
+// order in which Ghidra does it:
+//
+//   ConstantPropagationAnalyzer       where the values of the code lead, as jumps (read.blood)
+//   DecompilerSwitchAnalyzer          where the tables of its jumps lead (read.blood)
+//   OperandReferenceAnalyzer          what the numbers in the code point to: code, texts and pointers
+//   DataOperandReferenceAnalyzer      the same for what data points to
+//   AddressTableAnalyzer              the next run of pointers, and then all of this again
+//
+// Whether a number points to code is decided in valid.blood.
+
+pub struct Given {
+    pub env: ir.Env
+    pub memory: listing.Image
+    pub loaded: Vec<analysis.data.Loaded>
+    pub program: program.Program
+    /// Address and length of each instruction in functions, in order.
+    pub code: Vec<(u64, u32)>
+    pub switches: Vec<analysis.data.Switch>
+    /// The targets of the jumps through a table.
+    pub jumps: Map<u64, Vec<u64>>
+    /// The code in functions, if it is decoded already.
+    pub read: Option<analysis.body.Code> = .None
+    /// What the code in functions does, if it is known already.
+    pub inside: Option<Inside> = .None
+}
+
+/// What the code in functions does. All of it is in the order of the functions, and of the instructions in each.
+pub struct Inside {
+    pub references: Vec<analysis.Reference> = []
+    pub accesses: Vec<analysis.constant.Access> = []
+    /// Where the values of the code lead, as jumps.
+    pub leads: Vec<u64> = []
+}
+/// The same with other references. Where those go as jumps and calls, the code leads too.
+pub fn Inside.with(move i: Inside, references: Vec<analysis.Reference>) -> Inside {
+    for x in references { if x.kind is .Flow(_) && x.to is .Memory(to) { i.leads.push(to) } }
+    i.references = references.clone()
+    i
+}
+
+/// A place where code begins, and the reference to it.
+@derive(Copy)
+pub struct Start { pub at: u64, pub from: u64 }
+
+pub struct Found {
+    /// In order of address.
+    pub code: Vec<Piece> = []
+    pub starts: Vec<Start> = []
+    /// Those of all code, in order of address.
+    pub references: Vec<analysis.Reference> = []
+    pub accesses: Vec<analysis.constant.Access> = []
+    pub tables: Vec<program.engine.JumpTable> = []
+    /// The code that the engine could not read when it looked for tables, and why.
+    pub failed: Vec<(u64, str)> = []
+    pub data: analysis.data.Found
+    /// What was known in the end.
+    pub known: Known
+}
+
+pub fn find(g: Given) -> Found needs { std.tasks.Tasks } fails { program.engine.Failed } {
+    let l = Look.new(g.env, g.memory)
+    if g.read is .Some(c) { l.code = c.clone() }
+    let r = Reader.new(g)
+    let inside = if g.inside is .Some(i) { i.clone() } else { r.functions(g) }
+    let (references, accesses) = (std.mem.take(mut inside.references), std.mem.take(mut inside.accesses))
+    r.leads = std.mem.take(mut inside.leads)
+    let w = analysis.data.begin(analysis.data.Given {
+        env: g.env.clone(), memory: g.memory.clone(), loaded: g.loaded.clone(), code: known_code(g, mut l), functions: g.program.functions.clone(), switches: g.switches.clone()
+        accesses: [(a.at, a.size) for a in accesses], references: references.clone()
+    })
+    let k = Known.of(g.program)
+    k.add(references)
+    r.note(references)
+    let (pieces, starts, tables): (Vec<Piece>, Vec<Start>, Vec<program.engine.JumpTable>) = ([], [], [])
+    let new = references.clone()
+    let at = w.s.first
+    loop {
+        // Where the code goes and where its numbers point.
+        while !new.is_empty() || !w.fresh.is_empty() || !r.leads.is_empty() {
+            let laid = l.lay(k, mut w.s, std.mem.take(mut r.leads))
+            let begins = l.from_code(k, mut w, new)
+            begins.append_copy(l.from_data(k, mut w, begins))
+            laid.append_copy(l.lay(k, mut w.s, [b.at for b in begins]))
+            starts.append_copy(begins)
+            new = []
+            if !laid.is_empty() { new = r.read(g, k, mut l, mut w, mut laid, mut tables, mut accesses)? }
+            k.add(new)
+            pieces.append_copy(laid)
+            references.append_copy(new)
+        }
+        let .Some(run) = w.s.next_run(at) else { break }
+        for i in run.made { w.s.clear(i.at, 4); w.add(i) }
+        at = run.end
+    }
+    // Ghidra looks for plain numbers when it knows all code, and none of them goes into the middle of it.
+    references.retain { x => !(x.source is .Number) || !(x.to is .Memory(to) && r.scene.is_amid_code(to)) }
+    pieces.sort_by { a, b => a.at.cmp(b.at) }
+    references.sort_by { a, b => a.from.cmp(b.from) }
+    tables.sort_by { a, b => a.at.cmp(b.at) }
+    Found { code: move pieces, starts: move starts, references: move references, accesses: move accesses, tables: move tables, failed: r.failed.clone(), data: w.found(), known: move k }
+}
+
+/// The code in functions.
+priv fn known_code(g: Given, mut l: Look) -> Vec<analysis.data.Code> {
+    let ends: Set<u64> = Set.new()
+    for x in g.program.flows { if x.1 is .CallReturn { let _ = ends.insert(x.0) } }
+    [analysis.data.Code { at: x.0, length: x.1, falls: if l.step(x.0) is .Some(s) { s.fall is .Some(_) && !ends.contains(x.0) } else { false } } for x in g.code]
+}
+
+/// Where the numbers of the code point: the places where code begins. Texts and pointers go into the sheet. OperandReferenceAnalyzer.added.
+pub fn Look.from_code(mut l: Look, k: Known, mut w: analysis.data.Work, references: Vec<analysis.Reference>) -> Vec<Start> {
+    let out: Vec<Start> = []
+    let d = listing.Decoder.of(l.env)
+    // Of all references to an address only the first one counts, and for code only the first one that is no plain number.
+    let (done, asked): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for r in references {
+        let .Memory(to) = r.to else { continue }
+        if r.kind is .Flow(_) { continue }
+        let (is_first, for_code) = (done.insert(to), !(r.source is .Number) && asked.insert(to))
+        if !is_first && !for_code || !w.s.is_followed(l.env, l.code.memory, mut d, r, to) { continue }
+        let begins = for_code && can_begin(k, w.s, to) && l.is_plain(r, to) && l.refusal(k, w.s, to, false) is .None
+        if begins { out.push(Start { at: to, from: r.from }) }
+        look(mut w, to, begins)
+    }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+/// The same for the pointers in new data, again and again until there is no new data. The answer has only places that are not in `known`. DataOperandReferenceAnalyzer.
+pub fn Look.from_data(mut l: Look, k: Known, mut w: analysis.data.Work, known: Vec<Start>) -> Vec<Start> {
+    let out: Vec<Start> = []
+    let there: Set<u64> = Set.new()
+    for b in known { let _ = there.insert(b.at) }
+    while !w.fresh.is_empty() {
+        let now = std.mem.take(mut w.fresh)
+        now.sort()
+        for at in now {
+            let .Some(i) = w.s.items.lookup(at) else { continue }
+            for x in w.pointers(i) {
+                let .Memory(to) = x.1 else { continue }
+                let begins = can_begin(k, w.s, to) && l.refusal(k, w.s, to, true) is .None
+                if begins && there.insert(to) { out.push(Start { at: to, from: x.0 }) }
+                look(mut w, to, begins)
+            }
+        }
+    }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+priv fn can_begin(k: Known, s: analysis.data.Sheet, at: u64) -> bool { s.is_empty(at) && !k.used.contains(at) && k.is_executable(at) }
+/// Where code begins there is no pointer, but there can be a text, and then there is no code.
+priv fn look(mut w: analysis.data.Work, at: u64, begins: bool) {
+    if begins && (if w.s.seen(at) is .Some(i) { i.is_pointer() } else { false }) { return }
+    w.look(at)
+}
+
+/// Whether the instruction of a reference does not compute with the number. OperandReferenceAnalyzer.isUsedForCalculation. Ghidra also follows copies of the
+/// number and leaves out loads and stores. Of an x86 only the far call computes with a copy, and Sheet.is_followed knows the jumps and calls.
+pub fn Look.is_plain(mut l: Look, r: analysis.Reference, n: u64) -> bool {
+    let i = try l.decoder.at(l.env.code[0], l.code.memory, r.from)
+    let .Ok(x) = i else { return false }
+    for op in x.pcode.ops {
+        if op.code == COPY { continue }
+        let from = op.first + op.outs.to_u32()
+        for i in from..from + op.ins.to_u32() { let v = x.pcode.vars[i]; if v.space == 0 && v.offset == n { return false } }
+    }
+    true
+}
+priv const COPY: u8 = 1

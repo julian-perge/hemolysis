@@ -1,0 +1,289 @@
+namespace constants
+
+priv const MOST_INSTRUCTIONS_FOR_A_PURGE: u64 = 2048
+priv const REPEATED_BYTES: u64 = 16
+priv const NUMBER_WORDS: [str; 6] = ["no", "one", "two", "three", "four", "five"]
+
+priv struct Side { functions: check.Table, references: check.Table, instructions: check.Table, bodies: Owners }
+
+priv struct Purge { before: str, after: str }
+priv struct Place { at: str, value: str }
+
+priv struct Evidence {
+    theirs: Side
+    ours: Side
+    import_numbers: Map<str, str> = Map.new()
+    given_names: Set<str> = Set.new()
+    errors: Map<str, str> = Map.new()
+    purges: Map<str, Purge> = Map.new()
+    switches: Map<str, Vec<Place>> = Map.new()
+    first_run: Log
+    second_run: Log
+}
+
+priv struct Log {
+    kinds_to: Map<str, Vec<str>> = Map.new()
+    kinds_when_function_made: Map<str, Vec<str>> = Map.new()
+    jumps: Vec<(str, str)> = []
+    code_changes: Vec<(str, str, bool)> = []
+}
+
+priv fn table_of(name: str, path: str) -> check.Table needs { std.sys.Fs } fails { Wrong } {
+    try { check.Table.parse(check.layout_of(name)?, path, check.read_file(path)?)? } catch { check.Stop { why, .. } => fail Wrong { why } }
+}
+priv fn side(folder: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    Side {
+        functions: table_of("functions", "$folder/functions.tsv")?, references: table_of("references", "$folder/references.tsv")?
+        instructions: table_of("instructions", "$folder/instructions.tsv")?, bodies: owners("$folder/functions.tsv")?
+    }
+}
+
+priv fn read_log(path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    let l = Log {}
+    each_line<Wrong>(path, 1) { w =>
+        match w[0] {
+            "ref" => {
+                let kinds = l.kinds_to.lookup(w[2]) ?? []
+                if !kinds.contains(w[4]) { l.kinds_to.push_entry(w[2].clone(), w[4].clone()) }
+                if w[4] == "UNCONDITIONAL_JUMP" { l.jumps.push((w[1].clone(), w[2].clone())) }
+            }
+            "function" => l.kinds_when_function_made.insert(w[1].clone(), l.kinds_to.lookup(w[1]) ?? []),
+            "code" | "clear" => l.code_changes.push((w[1].clone(), w[2].clone(), w[0] == "code" && w[3] == "-")),
+            _ => {}
+        }
+    }?
+    l
+}
+pub fn Log.has_code(l: Log, at: str) -> bool {
+    let out = false
+    for x in l.code_changes { if x.0 <= at && at <= x.1 { out = x.2 } }
+    out
+}
+
+priv fn evidence(reference: str, facts: str) -> Evidence needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    let e = Evidence { theirs: side("$reference/m0")?, ours: side(facts)?, first_run: read_log("$reference/c6/import.tsv")?, second_run: read_log("$reference/c6/functions.tsv")? }
+    each_line<Wrong>("$reference/m0/externals.tsv", 4) { w => e.import_numbers.insert("${w[0]}|${w[1]}", w[3].clone()) }?
+    each_line<Wrong>("$reference/m0/symbols.txt", 4) { w => if w[0].starts_with("0x") { let _ = e.given_names.insert("${std.text.ascii_lower_str(w[0][2..].clone())}|${w[3]}") } }?
+    each_line<Wrong>("$reference/m0/bookmarks.tsv", 4) { w => if w[1] == "Error" { e.errors.insert(w[0].clone(), w[3].clone()) } }?
+    each_line<Wrong>("$reference/c3/again.tsv", 3) { w =>
+        if w[0] == "purge" { e.purges.insert(w[1].clone(), Purge { before: w[2].clone(), after: w[3].clone() }) }
+        if w[0] == "switch" { e.switches.insert(w[1].clone(), [Place { at: p.split(":")[0].clone(), value: p.split(":")[1].clone() } for p in w[2].split(" ")]) }
+    }?
+    if e.errors.is_empty() || e.purges.is_empty() || e.switches.is_empty() || e.first_run.jumps.is_empty() || e.second_run.code_changes.is_empty() { fail Wrong { why: "a table of evidence in $reference is empty" } }
+    e
+}
+
+priv fn cells_at(t: check.Table, key: str) -> Option<Vec<str>> {
+    let row = t.find(std.bytes.of_str(key))?
+    .Some(std.text.from_utf8_lossy(t.bytes(row)).split("\t"))
+}
+
+pub fn Side.references_from(s: Side, at: str) -> Vec<Vec<str>> {
+    let t: view check.Table = s.references
+    let prefix = std.bytes.of_str("$at\t")
+    let i = program.position(t.rows.len(), 1) { k => if std.bytes.cmp(t.key(t.rows[k]), prefix) is .Less { 0 } else { 1 } }
+    let out: Vec<Vec<str>> = []
+    while i < t.rows.len() && t.key(t.rows[i]).starts_with(prefix) {
+        out.push(std.text.from_utf8_lossy(t.bytes(t.rows[i])).split("\t"))
+        i += 1
+    }
+    out
+}
+
+pub fn Side.flow_target(s: Side, at: str) -> Option<str> {
+    for w in s.references_from(at) { if w[3] == "UNCONDITIONAL_CALL" || w[3] == "UNCONDITIONAL_JUMP" { return .Some(w[1].clone()) } }
+    .None
+}
+
+pub fn Side.has_purge(s: Side, function: str, purge: str) -> bool {
+    if cells_at(s.functions, function) is .Some(w) { w[13] == "purge=$purge" } else { false }
+}
+
+pub fn Side.instructions_of(s: Side, function: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let t: view check.Table = s.instructions
+    for b in s.bodies.spans {
+        if b.2 != function { continue }
+        let begin = std.bytes.of_str(hex8(b.0))
+        let i = program.position(t.rows.len(), 1) { k => if std.bytes.cmp(t.key(t.rows[k]), begin) is .Less { 0 } else { 1 } }
+        while i < t.rows.len() {
+            let w = std.text.from_utf8_lossy(t.bytes(t.rows[i])).split("\t")
+            if w[0] > hex8(b.1) { break }
+            out.push(w)
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn Side.purge_instruction(s: Side, function: u64) -> Option<Vec<str>> {
+    let last_call: Option<Vec<str>> = .None
+    let all = s.instructions_of(function)
+    for w in all.view_of()[..std.num.min(all.len(), MOST_INSTRUCTIONS_FOR_A_PURGE)] {
+        if w[2] == "RET" || w[2].starts_with("RET ") { return .Some(w.clone()) }
+        if w[3] == "CALL_RETURN" { last_call = .Some(w.clone()) }
+    }
+    last_call
+}
+
+pub fn Evidence.gaps(e: Evidence, function: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let was_missing = false
+    for b in e.ours.bodies.spans {
+        if b.2 != function { continue }
+        for at in b.0..=b.1 {
+            let is_missing = e.theirs.bodies.at(at) != .Some(function)
+            if is_missing && !(was_missing && at != b.0) { out.push(at) }
+            was_missing = is_missing
+        }
+    }
+    out
+}
+
+priv fn number_word(n: u64) -> str { if n < NUMBER_WORDS.len() { NUMBER_WORDS[n].clone() } else { "$n" } }
+
+pub fn Evidence.of_body(e: Evidence, d: check.Listed, listed: Set<str>) -> Option<Reason> fails { Wrong } {
+    let function = hex(d.key)?
+    let gaps = e.gaps(function)
+    if gaps.is_empty() { return .None }
+    for w in e.ours.instructions_of(function) {
+        let Option.Some(places) = e.switches.lookup(w[0]) else { continue }
+        let more = [p.at.clone() for p in places if listed.contains("references/${w[0]}|${p.at}|-1")]
+        if more.is_empty() || gaps.any({ g => !more.contains(hex8(g)) }) { continue }
+        return because("follows:references/${w[0]}|${more[0]}|-1", "the ${number_word(more.len())} more targets of the switch at ${w[0]} are part of the function")
+    }
+    let is_run = !e.errors.contains(hex8(gaps[0]))
+    let places = [hex8(if is_run { g - 1 } else { g }) for g in gaps]
+    let start = if is_run { "Maximum run of repeated byte instructions exceeded" } else { "Failed to disassemble at " }
+    for at in places { if !(e.errors.lookup(at) ?? "").starts_with(start) { return .None } }
+    let text = "ref/m0/bookmarks.tsv: ${e.errors.lookup(places[0])?}"
+    if places.len() > 1 { text.push(", also at ${std.text.join(places.slice(1, places.len()), " and ")}") }
+    if is_run {
+        let repeated = cells_at(e.ours.instructions, hex8(gaps[0] - 1))?
+        for g in gaps { for back in 1..=REPEATED_BYTES {
+            let w = cells_at(e.ours.instructions, hex8(g - back))?
+            if w[1] != "1" || w[2] != repeated[2] { return .None }
+        } }
+        text.push(". Disassembler.java:1068 ends a row of $REPEATED_BYTES equal bytes, here ${repeated[2]}")
+    }
+    because("ghidra-cut-body", text)
+}
+
+pub fn Evidence.of_purge(e: Evidence, d: check.Listed, listed: Set<str>, listed_purges: Set<str>) -> Option<Reason> fails { Wrong } {
+    let function = hex(d.key)?
+    let ours = d.ours.replace("purge=", "")
+    let row = cells_at(e.ours.functions, d.key)?
+    if row[5] != "-" && listed_purges.contains(row[5]) && e.ours.has_purge(row[5], ours) { return because("follows:functions/${row[5]}", "it is a thunk, and has the purge of the function behind it") }
+    let last = e.ours.purge_instruction(function)?
+    if last[2].starts_with("RET") {
+        if e.theirs.bodies.at(hex(last[0])?) == .Some(function) || !listed.contains("functions/${d.key}") { return .None }
+        return because("follows:functions/${d.key}", "the return that gives the purge lies behind the place where Ghidra stopped")
+    }
+    let to = e.ours.flow_target(last[0])?
+    let again = e.purges.lookup(d.key)?
+    if "purge=${again.before}" != d.reference || again.after != ours || !e.ours.has_purge(to, ours) { return .None }
+    because("order", "ref/c3/again.tsv: FunctionPurgeAnalysisCmd.java gives $ours too when it runs again. The first time the jump at ${last[0]} to $to gave none: it was no call yet, or the target had no purge yet (FunctionPurgeAnalysisCmd.java:244)")
+}
+
+pub fn Evidence.of_name(e: Evidence, d: check.Listed, name: str, lost_switch_labels: Vec<str>) -> Option<Reason> {
+    for key in lost_switch_labels { if key.starts_with("${d.key.split("|")[0]}|$name|") && e.given_names.contains("${d.key.split("|")[0]}|$name") {
+        return because("follows:symbols/$key", "without that label the name is only the one that symbols.txt gives")
+    } }
+    .None
+}
+
+pub fn Evidence.place_of(e: Evidence, switch_at: str, value: str) -> Option<str> {
+    for p in e.switches.lookup(switch_at)? { if p.value == value { return .Some(p.at.clone()) } }
+    .None
+}
+
+pub fn Evidence.of_symbol(e: Evidence, d: check.Listed, listed: Set<str>, lost_switch_labels: Vec<str>) -> Option<Reason> {
+    let w = d.key.split("|")
+    if d.what != "lost" && d.what != "extra" { return .None }
+    if !w[2].starts_with("switchD_") { return if d.what == "extra" { e.of_name(d, w[1], lost_switch_labels) } else { .None } }
+    let jump = w[2].replace("switchD_", "")
+    let place = e.place_of(jump, w[1].replace("caseD_", ""))?
+    if d.what == "lost" {
+        if w[1] != "default" || place == w[0] || !listed.contains("symbols/$place|default|${w[2]}") { return .None }
+        return because("order", "ref/c3/again.tsv: asked again, Ghidra puts this label at $place too. It asks only about a jump without targets (DecompilerSwitchAnalyzer.java:415), so the old label stays")
+    }
+    if place != w[0] { return .None }
+    if w[1] != "default" { return if listed.contains("references/$jump|$place|-1") { because("follows:references/$jump|$place|-1", "the label of that target") } else { .None } }
+    for key in lost_switch_labels { if key.ends_with("|default|${w[2]}") { return because("follows:symbols/$key", "the same label in its other place") } }
+    .None
+}
+
+pub fn Evidence.of_import(e: Evidence, import_number: str, listed: Set<str>) -> Option<Reason> fails { Wrong } {
+    for r in e.ours.references.rows {
+        let w = std.text.from_utf8_lossy(e.ours.references.bytes(r)).split("\t")
+        if w[1] != import_number || !w[3].ends_with("_CALL") { continue }
+        let at = hex(w[0])?
+        let Option.Some(function) = e.ours.bodies.at(at) else { continue }
+        if e.theirs.bodies.at(at) == .Some(function) { return .None }
+        if listed.contains("functions/${hex8(function)}") { return because("follows:functions/${hex8(function)}", "the call at ${w[0]} lies in the part of ${hex8(function)} that Ghidra's body lacks") }
+    }
+    .None
+}
+
+pub fn Evidence.of_target(e: Evidence, d: check.Listed) -> Option<Reason> {
+    let w = d.key.split("|")
+    let known_targets = e.theirs.references_from(w[0]).filter({ r => r[3] == "COMPUTED_JUMP" }).len()
+    if d.what != "extra" || known_targets != 1 || !(e.switches.lookup(w[0])?.any { p => p.at == w[1] }) { return .None }
+    because("order", "ref/c3/again.tsv: asked again, Ghidra finds this target too. The first time it found one, and it asks only about a jump without targets (DecompilerSwitchAnalyzer.java:415)")
+}
+
+priv fn is_alike(a: Vec<str>, b: Vec<str>) -> bool { !a.is_empty() && a.len() == b.len() && !(a.any { x => !b.contains(x) }) }
+
+pub fn Evidence.of_flow(e: Evidence, d: check.Listed) -> Option<Reason> {
+    let first: view Log = e.first_run
+    let second: view Log = e.second_run
+    let to = e.theirs.flow_target(d.key)?
+    if d.reference != "NONE" || d.ours != "CALL_RETURN" || first.kinds_when_function_made.contains(to) || !second.kinds_when_function_made.contains(to) { return .None }
+    if !first.has_code(d.key) {
+        if !first.kinds_to.contains(d.key) || !second.has_code(d.key) { return .None }
+        return because("order", "ref/c6/import.tsv: Ghidra made a reference to this jump and no code there, and no function at its target $to. Both came with symbols.txt")
+    }
+    let (to_jump, to_target) = (first.kinds_to.lookup(d.key)?, first.kinds_to.lookup(to)?)
+    let same: Vec<(str, str)> = []
+    for x in first.jumps {
+        let Option.Some(then) = first.kinds_when_function_made.lookup(x.1) else { continue }
+        if !is_alike(then, to_target) || !is_alike(first.kinds_to.lookup(x.0) ?? [], to_jump) { continue }
+        if (cells_at(e.theirs.instructions, x.0) ?? ["", "", "", ""])[3] == "CALL_RETURN" { same.push(x.clone()) }
+    }
+    if same.is_empty() { return .None }
+    same.sort()
+    because("order", "ref/c6/import.tsv: when Ghidra came to this jump it had made no function at its target $to, so SharedReturnAnalysisCmd did not change it. ${same[0].0} jumps to ${same[0].1}, to which the same kinds of references go, and Ghidra had made that a function")
+}
+
+priv fn with_reasons_about_functions(e: Evidence, rows: Vec<check.Listed>) -> Vec<check.Listed> fails { Wrong } {
+    let listed = listed_in(OWN, rows)
+    let (purges, labels): (Set<str>, Vec<str>) = (Set.new(), [])
+    for d in rows {
+        if d.set != OWN { continue }
+        if d.table == "functions" && d.what == "purge" { let _ = purges.insert(d.key.clone()) }
+        if d.table == "symbols" && d.what == "lost" && d.key.contains("|switchD_") { labels.push(d.key.clone()) }
+    }
+    let out = rows.clone()
+    for d in mut out {
+        if d.set != OWN { continue }
+        let at = memory_address(d.key.split("|")[0])
+        let is_in_function = at is .Some(x) && (e.theirs.bodies.at(x) is .Some(_) || e.ours.bodies.at(x) is .Some(_))
+        let is_in_theirs = at is .Some(x) && e.theirs.bodies.at(x) is .Some(_)
+        let r: Option<Reason> = match d.table {
+            "functions" => match d.what {
+                "frame" => continue,
+                "purge" => e.of_purge(d, listed, purges)?,
+                "body" => e.of_body(d, listed)?,
+                "source" | "namespace" => e.of_name(d, (cells_at(e.ours.functions, d.key) ?? ["", ""])[1], labels),
+                _ => if d.key.starts_with("EXTERNAL:") { e.of_import(d.key, listed)? } else { .None },
+            },
+            "symbols" => if d.key.starts_with("EXTERNAL:") { e.of_import(d.key.split("|")[0], listed)? } else { e.of_symbol(d, listed, labels) },
+            "externals" => e.of_import(e.import_numbers.lookup(d.key) ?? "", listed)?,
+            "instructions" if is_in_theirs => if d.what == "flow" { e.of_flow(d) } else { .None },
+            "references" if is_in_function && is_jump_target(d) => e.of_target(d),
+            _ => continue,
+        }
+        put_reason(mut d, r)
+    }
+    out
+}

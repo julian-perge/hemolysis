@@ -1,0 +1,5 @@
+Package {
+    name: "facts-to-c"
+    entry: "facts_to_c.main"
+    deps: [Dep { name: "program", caps: [] }, Dep { name: "program.engine", caps: [.Process] }, Dep { name: "ir" }, Dep { name: "langs", caps: [.Fs] }, Dep { name: "builtin", caps: [.Fs] }]
+}

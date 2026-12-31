@@ -1,0 +1,325 @@
+namespace analysis.constant
+
+// Functions behind 0x10000 are those of the game, with the references that Ghidra gives them. The others are made up.
+
+/// Pieces of memory, and the functions in them by first and last address and purge.
+priv struct Made {
+    memory: Vec<(u64, str)>
+    functions: Vec<(u64, u64, i32)> = []
+    imports: Vec<u64> = []
+    flows: Vec<(u64, program.Flow)> = []
+    tables: Map<u64, Vec<u64>> = Map.new()
+    returns: Option<program.Storage> = .None
+    /// Of the second function.
+    fixup: Option<str> = .None
+    trust_written: bool = true
+}
+
+/// "FROM TO OPERAND KIND" for each reference that the first function has from this analysis, with "+" in front of one from a plain number.
+priv fn say(m: Made) -> str fails { ir.BadEnv, std.Malformed, listing.Bad } {
+    let env = builtin.env()?
+    let d = listing.Decoder.of(env)
+    let (memory, p) = (listing.Image {}, program.Program {})
+    for (start, hex) in m.memory {
+        let data = std.enc.hex_decode_vec(hex)?
+        p.blocks.push(program.Block { name: "", span: program.Span { first: start, last: start + data.len() - 1 }, write: true })
+        memory.sections.push(listing.Section { start, size: data.len(), data: move data })
+    }
+    let code: Vec<(u64, u32)> = []
+    for (first, last, purge) in m.functions {
+        let at = first
+        while at <= last { let n = d.at(env.code[0], memory, at)?.length; code.push((at, n)); at += n.to_u64() }
+        p.functions.push(program.Function { entry: first, name: "", body: [program.Span { first, last }], purge: .Some(purge) })
+    }
+    if m.fixup is .Some(name) { p.functions[1].fixup = .Some(name.clone()) }
+    if m.returns is .Some(at) { p.functions[0].returns = .Some(program.Returned { ty: .Void, at }) }
+    for at in m.imports { p.imports.push(program.Import { at, library: "L", name: "i$at", function: true }) }
+    p.flows = m.flows.clone()
+    p.sort()
+    let named = analysis.values.names(env, memory, code)
+    let s = analysis.values.Scene.new(move env, move memory, move p, code, [move named])
+    let b = analysis.values.Body.of(s, mut d, s.program.function_at(m.functions[0].0) ?? 0)
+    let c = Constants { options: Options { trust_written: m.trust_written } }
+    let out: Vec<str> = []
+    for list in references(s, b, m.tables, mut c).refs { for r in list {
+        if r.source is .Default { continue }
+        let o = std.bytes.Bytes.new()
+        r.push_row(mut o)
+        let w = std.text.from_utf8_lossy(o).replace("0000000", "").split("\t")
+        out.push("${if r.source is .Number { "+" } else { "" }}${short(w[0])} ${short(w[1])} ${w[2]} ${w[3]}")
+    } }
+    std.text.join(out, ", ")
+}
+priv fn short(s: str) -> str { let k: u64 = 0; while k + 1 < s.len() && s.byte(k) == '0' { k += 1 }; s[k..].clone() }
+/// One function at 0x1000, and 16 bytes that end in the address 0x3020 at 0x3000, 0x3010 and 0x3020.
+priv fn one(code: str) -> Made { Made { memory: [(0x1000, code.clone()), (0x3000, "$DATA$DATA$DATA")], functions: [(0x1000, 0x1000 + code.len() / 2 - 1, 0)] } }
+priv const DATA: str = "01000000010000000100000020300000"
+
+test "a loop over a table" {
+    // mov esi,35d3d8; mov ecx,[esi]; mov eax,[ecx]; call [eax+50]; add esi,4; cmp esi,35d3e8; jl
+    let m = Made { memory: [(0x125e60, "56bed8d335008b0e8b01ff505083c60481fee8d335007cee5ec3"), (0x35d3d8, "00000000000000000000000000000000")], functions: [(0x125e60, 0x125e79, 0)] }
+    assert say(m)? == "+125e61 35d3d8 1 DATA, 125e66 35d3d8 1 READ, 125e66 35d3dc 1 READ"
+}
+
+test "a table with an index that nobody knows" {
+    // movzx eax,[esp+4]; movzx eax,[eax+30d228]
+    let m = Made { memory: [(0x1b0350, "0fb64424040fb68028d23000c3"), (0x30d228, "00")], functions: [(0x1b0350, 0x1b035c, 0)] }
+    assert say(m)? == "1b0355 30d228 1 DATA"
+    // mov eax,[esp+4]; shl eax,4; add eax,35dc28; ret gives the sum back
+    let m = Made { memory: [(0x56780, "8b442404c1e0040528dc3500c3"), (0x35dc28, "00")], functions: [(0x56780, 0x5678c, 0)] }
+    assert say(m)? == "+56787 35dc28 1 DATA"
+}
+
+test "copies with a counter" {
+    // mov edi,[esp+c]; mov ecx,a; mov esi,2e362c; rep movsd; movsw
+    let m = Made { memory: [(0x33550, "56578b7c240cb90a000000be2c362e00f3a566a55f5ec20400"), (0x2e362c, "0000000000000000")], functions: [(0x33550, 0x33568, 4)] }
+    assert say(m)? == "+3355b 2e362c 1 DATA, 33560 2e362c 1 READ, 33560 2e3630 1 READ, 33562 2e3630 1 READ"
+}
+
+test "an import is called through its pointer or a register, and jumped to" {
+    // mov eax,[esp+4]; push [eax*8+30dac0]; call [2e1cd4]; ret
+    let m = Made { memory: [(0x224d27, "8b442404ff34c5c0da3000ff15d41c2e00c3"), (0x2e1cd4, "00000000"), (0x30dac0, "00")], functions: [(0x224d27, 0x224d38, 0)], imports: [0x2e1cd4] }
+    assert say(m)? == "224d2b 30dac0 0 DATA, 224d32 EXTERNAL:1 -1 COMPUTED_CALL"
+    // jmp [2e1dd4]
+    let m = Made { memory: [(0x10a05f, "ff25d41d2e00"), (0x2e1dd4, "00000000")], functions: [(0x10a05f, 0x10a064, 0)], imports: [0x2e1dd4] }
+    assert say(m)? == "10a05f EXTERNAL:1 -1 COMPUTED_JUMP"
+    // mov edi,[3000]; call edi; ret
+    let m = one("8b3d00300000ffd7c3")
+    m.imports = [0x3000]
+    assert say(m)? == "1006 EXTERNAL:1 0 COMPUTED_CALL"
+}
+
+test "a number that is stored is an address only if it looks like one" {
+    // push N; ret
+    for (n, want) in [("10300000", "1000 3010 0 DATA"), ("40300000", ""), ("ffff0000", ""), ("05000000", "")] {
+        let m = one("68${n}c3")
+        m.memory.push((0, "$DATA"))
+        m.memory.push((0xfff0, "$DATA$DATA"))
+        assert say(m)? == want
+    }
+    // Below 1024 it is none, though there is memory.
+    let m = one("68ff030000c3")
+    m.memory.push((0x3f0, "$DATA$DATA"))
+    assert say(m)? == ""
+    let m = one("6800040000c3")
+    m.memory.push((0x3f0, "$DATA$DATA"))
+    assert say(m)? == "1000 400 0 DATA"
+}
+
+test "a number in the middle of known code is no address" {
+    // push N; ret, and at 2000: mov eax,1; ret
+    for (n, known, want) in [("00200000", true, "1000 2000 0 DATA"), ("02200000", true, ""), ("05200000", true, ""), ("02200000", false, "1000 2002 0 DATA")] {
+        let m = one("68${n}c3")
+        m.memory.push((0x2000, "b801000000c3"))
+        if known { m.functions.push((0x2000, 0x2005, 0)) }
+        assert say(m)? == want
+    }
+    // call 1100, and behind it 1005, which is no code
+    let m = one("e8fb000000")
+    m.memory.push((0x1005, DATA.clone()))
+    assert say(m)? == ""
+}
+
+test "what a function gives back has its reference where it was put into the register" {
+    // mov eax,3010; nop; ret
+    let m = one("b81030000090c3")
+    assert say(m)? == "1000 3010 1 DATA"
+    // It gives back one byte, or nothing. The plain number is left.
+    for at in [program.Storage.Register { offset: 0, size: 1 }, .Nowhere] { m.returns = .Some(at); assert say(m)? == "+1000 3010 1 DATA" }
+    m.returns = .Some(.Register { offset: 0, size: 4 })
+    assert say(m)? == "1000 3010 1 DATA"
+}
+
+test "LEA makes an address, and loads and stores use one" {
+    // mov esi,3000; lea ecx,[esi+10]; mov [esi+8],ecx; ret
+    assert say(one("be003000008d4e10894e08c3"))? == "+1000 3000 1 DATA, 1005 3010 1 DATA, 1008 3008 0 WRITE, 1008 3010 1 DATA"
+}
+
+test "the value in memory is followed if it is trusted" {
+    // mov eax,[300c]; mov ecx,[eax]; ret gives it back too
+    let m = one("a10c3000008b08c3")
+    assert say(m)? == "1000 3020 0 DATA, 1005 3020 1 READ"
+    m.memory[1].0 = 0x8000
+    m.memory[0].1 = "a10c8000008b08c3"
+    m.memory.push((0x3000, "$DATA$DATA$DATA"))
+    assert say(m)? == "1000 3020 0 DATA, 1005 3020 1 READ"
+    m.trust_written = false
+    assert say(m)? == ""
+}
+
+test "a wrong purge gives another value from the stack" {
+    // push 3010; call 1100; pop esi; mov eax,[esi]; ret, and at 1100: ret
+    let m = one("6810300000e8f60000005e8b06c3")
+    m.memory.push((0x1100, "c20400"))
+    m.functions.push((0x1100, 0x1102, 0))
+    assert say(m)? == "1000 3010 0 DATA, 100b 3010 1 READ"
+    m.functions[1].2 = 4
+    assert say(m)? == "1000 3010 0 DATA"
+}
+
+test "a jump to a known value, and one through a table that is known already" {
+    // mov ebx,1008; jmp ebx; int3; ret
+    assert say(one("bb08100000ffe3ccc3"))? == "1005 1008 0 COMPUTED_JUMP"
+    let m = one("bb08100000ffe3ccc3")
+    m.tables.insert(0x1005, [0x1007, 0x1008])
+    assert say(m)? == "1005 1007 -1 COMPUTED_JUMP, 1005 1008 -1 COMPUTED_JUMP"
+}
+
+test "an address outside the memory needs a second one that says so" {
+    // push fe820400; ret
+    assert say(one("68000482fec3"))? == ""
+    // mov [fe820400],eax; push fe820400; ret
+    assert say(one("a3000482fe68000482fec3"))? == "1005 fe820400 0 DATA"
+    // mov eax,fe820400; mov [eax],ecx; push eax; ret gives it back too
+    assert say(one("b8000482fe890850c3"))? == "1000 fe820400 1 DATA, 1005 fe820400 0 WRITE, 1007 fe820400 0 DATA"
+}
+
+test "the operand that a load goes through comes first, then the first one that has the address" {
+    // mov ecx,3010; mov esi,3000; cmp ecx,[esi+10]
+    assert say(one("b910300000be003000003b4e10"))? == "+1000 3010 1 DATA, +1005 3000 1 DATA, 100a 3010 1 READ"
+    // mov ecx,3010; mov eax,ecx; ret
+    assert say(one("b9103000008bc1c3"))? == "+1000 3010 1 DATA, 1005 3010 0 DATA"
+}
+
+test "a zero in a register is no base for a low address" {
+    // xor eax,eax; mov ecx,[eax+3f4]
+    let m = one("33c08b88f4030000")
+    m.memory.push((0x3f0, "$DATA"))
+    assert say(m)? == ""
+    // mov eax,4; mov ecx,[eax+3f0]
+    m.memory[0].1 = "b8040000008b88f0030000"
+    m.functions[0].1 = 0x100a
+    assert say(m)? == "1005 3f4 1 READ"
+}
+
+test "what the p-code of the compiler file stores is no use of an address" {
+    // mov edi,3010; call 1100; ret
+    let m = one("bf10300000e8f6000000c3")
+    m.memory.push((0x1100, "c3"))
+    m.functions.push((0x1100, 0x1100, 0))
+    m.fixup = .Some("SEH_prolog")
+    assert say(m)? == "+1000 3010 1 DATA"
+}
+
+/// `one` with memory at both ends of the space too.
+priv fn at_ends(code: str) -> Made {
+    let m = one(code)
+    m.memory.push((0, "$DATA"))
+    m.memory.push((0xffff_fe00, "$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA$DATA"))
+    m.memory.push((0xffff_fff0, "$DATA"))
+    m
+}
+
+test "an offset that nearly is the end of memory is a negative number" {
+    // mov eax,[esp+4]; mov ecx,[eax-101]; ret
+    assert say(at_ends("8b4424048b88fffeffffc3"))? == "1004 fffffeff 1 DATA"
+    // [eax-100], and [eax-ff], of which the plain number is left
+    assert say(at_ends("8b4424048b8800ffffffc3"))? == ""
+    assert say(at_ends("8b4424048b8801ffffffc3"))? == "+1004 ffffff01 1 DATA"
+}
+
+test "a load from one of the first or last 4 addresses is none" {
+    // mov eax,N; mov ecx,[eax]; ret
+    assert say(at_ends("b8030000008b08c3"))? == ""
+    assert say(at_ends("b8040000008b08c3"))? == "1005 4 1 READ"
+    assert say(at_ends("b8fbffffff8b08c3"))? == "1000 fffffffb 1 DATA, 1005 fffffffb 1 READ"
+    assert say(at_ends("b8fcffffff8b08c3"))? == "1000 fffffffc 1 DATA"
+    // mov ebx,3; jmp ebx is one operation, and that is believed.
+    assert say(at_ends("bb03000000ffe3"))? == "1005 3 0 COMPUTED_JUMP"
+}
+
+test "a plain number has the kind of what else the instruction does with it" {
+    // cmp dword ptr [3010],3010; ret, and cmp dword ptr [3000],3010; ret
+    assert say(one("813d1030000010300000c3"))? == "+1000 3010 1 READ"
+    assert say(one("813d0030000010300000c3"))? == "+1000 3010 1 DATA"
+}
+
+test "a plain number is an address only if it looks like one" {
+    // mov ecx,N; ret
+    for (n, want) in [("ff0f0000", ""), ("00100000", "+1000 1000 1 DATA"), ("01100000", ""), ("40300000", ""), ("ffff0000", ""), ("0000ff00", ""), ("feff0000", "+1000 fffe 1 DATA")] {
+        let m = one("b9${n}c3")
+        for at in [0xff0u64, 0xfff8, 0xff_0000] { m.memory.push((at, "$DATA")) }
+        assert say(m)? == want
+    }
+}
+
+test "minus one is a number, and a jump goes only to memory" {
+    // mov eax,-1; ret gives it back
+    assert say(at_ends("b8ffffffffc3"))? == ""
+    // mov ebx,0; jmp ebx, and mov ebx,fe820400; jmp ebx
+    assert say(at_ends("bb00000000ffe3"))? == ""
+    assert say(one("bb000482feffe3"))? == ""
+}
+
+test "the address behind a call that is a jump is no data" {
+    // call 1100, and behind it 1005, which is no code
+    let m = one("e8fb000000")
+    m.memory.push((0x1005, DATA.clone()))
+    m.flows = [(0x1000, .Branch)]
+    assert say(m)? == ""
+}
+
+test "an offset from the stack or the index of a call is no address" {
+    // mov eax,[esp+3000]; ret, and mov eax,[esp+4]; call [eax*4+3000]; ret. The plain numbers are left.
+    assert say(one("8b842400300000c3"))? == "+1000 3000 1 DATA"
+    assert say(one("8b442404ff148500300000c3"))? == "+1004 3000 0 DATA"
+}
+
+test "a computed jump gets a target only while it has at most one other" {
+    // mov ebx,1008; jmp ebx; int3; ret
+    let m = one("bb08100000ffe3ccc3")
+    let cases: Vec<(Vec<u64>, str)> = [([0x1007], "1005 1007 -1 COMPUTED_JUMP, 1005 1008 0 COMPUTED_JUMP"), ([0x1008], "1005 1008 -1 COMPUTED_JUMP"),
+        ([0x1006, 0x1007], "1005 1006 -1 COMPUTED_JUMP, 1005 1007 -1 COMPUTED_JUMP")]
+    for (table, want) in cases {
+        m.tables.insert(0x1005, table.clone())
+        assert say(m)? == want
+    }
+}
+
+test "LEA makes one address, in memory and above 4096" {
+    // mov edx,1000; lea ecx,[edx+N]; ret
+    assert say(one("ba001000008d4a00c3"))? == "+1000 1000 1 DATA"
+    assert say(one("ba001000008d4a01c3"))? == "+1000 1000 1 DATA, 1005 1001 1 DATA"
+    // mov edx,5000; lea ecx,[edx+10]; ret
+    assert say(one("ba005000008d4a10c3"))? == ""
+    // mov esi,3000; lea ecx,[esi+4]; add esi,4; cmp esi,300c; jl; ret
+    assert say(one("be003000008d4e0483c60481fe0c3000007cf2c3"))? == "+1000 3000 1 DATA, 1005 3004 1 DATA, +100b 300c 1 DATA"
+}
+
+test "what a load gives back is no second reference" {
+    // mov eax,[4000]; ret, and 4000 is there
+    let m = one("a100400000c3")
+    m.memory.push((0x4000, "00400000"))
+    assert say(m)? == ""
+}
+
+test "an operand that shows the address or half of it comes before a sum" {
+    // mov ecx,1808; cmp dword ptr [ecx+1808],1808; ret
+    assert say(one("b90818000081b90818000008180000c3"))? == "1005 3010 1 READ"
+    // mov edx,3010; cmp dword ptr [edx],3010; ret. A register that is the address comes first.
+    assert say(one("ba10300000813a10300000c3"))? == "+1000 3010 1 DATA, 1005 3010 0 READ, +1005 3010 1 DATA"
+    // mov eax,3; call [eax*4+3000]; ret
+    assert say(one("b803000000ff148500300000c3"))? == "1005 300c 0 READ, 1005 3020 0 COMPUTED_CALL"
+}
+
+test "a plain number is left out where the operand has a reference" {
+    // mov eax,4; mov ecx,[eax*4+3000]; ret
+    assert say(one("b8040000008b0c8500300000c3"))? == "1005 3010 1 READ"
+}
+
+test "how many bytes an instruction uses" {
+    let env = builtin.env()?
+    let d = listing.Decoder.of(env)
+    // mov al,[3000]; mov edx,[3004]; mov [300c],ax; mov esi,3008; mov [esi],ax; push 3000; ret
+    let code = "a0003000008b150430000066a30c300000be083000006689066800300000c3"
+    let data = std.enc.hex_decode_vec(code)?
+    let last = 0x1000 + data.len() - 1
+    let memory = listing.Image { sections: [listing.Section { start: 0x1000, size: data.len(), data: move data }, listing.Section { start: 0x3000, size: 16, data: [] }] }
+    let p = program.Program { functions: [program.Function { entry: 0x1000, name: "", body: [program.Span { first: 0x1000, last }] }], blocks: [program.Block { name: "", span: program.Span { first: 0x3000, last: 0x300f }, write: true }] }
+    let list: Vec<(u64, u32)> = [(0x1000, 5), (0x1005, 6), (0x100b, 6), (0x1011, 5), (0x1016, 3), (0x1019, 5), (0x101e, 1)]
+    let s = analysis.values.Scene.new(env, move memory, move p, list, [])
+    let c = Constants {}
+    let _ = references(s, analysis.values.Body.of(s, mut d, 0), Map.new(), mut c)
+    // Ghidra takes no note of a write to an address that the instruction names itself, and a number that is only stored has no size.
+    assert [(a.from, a.at, a.size) for a in c.accesses] == [(0x1000, 0x3000, 1), (0x1005, 0x3004, 4), (0x1016, 0x3008, 2)]
+}

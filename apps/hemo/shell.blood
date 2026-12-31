@@ -1,0 +1,76 @@
+namespace hemo
+
+// The command line, made from the table.
+
+/// The parameters of every command.
+priv fn shared() -> Vec<commands.Param> {
+    [
+        commands.Param { name: "json", kind: .Flag, help: "print one JSON object in each line" }
+        commands.Param { name: "game", kind: .Text, help: "the game file" }
+        commands.Param { name: "symbols", kind: .Text, help: "the names, a file like config/symbols.txt" }
+    ]
+}
+
+priv struct Request { command: u64, args: commands.Args, given: commands.Given }
+
+/// What the command line asks for: a command, or only a text such as the help.
+priv enum Asked { Run(Request), Print(str) }
+
+priv fn add(mut s: cli.Spec, to: cli.CmdId, p: commands.Param) {
+    let role: cli.ArgRole = if p.positional { .Positional { value_name: word(p), r#default: .None } }
+        else if p.kind is .Flag { .Flag { short: "", long: p.name.clone(), aliases: [], negatable: false, r#default: .None } }
+        else { .Option { short: "", long: p.name.clone(), aliases: [], last_wins: false, arity: 1, value_name: word(p), r#default: .None } }
+    let kind: cli.Kind = match p.kind { .Flag => .Flag, .At | .Words(_) => .Many, .Text | .Number | .Word(_) => .Maybe }
+    let _ = cli.arg(mut s, to, p.name.clone(), kind, cli.Attrs { role, help: p.help.clone() })
+}
+
+priv fn spec(all: Vec<commands.Command>) -> cli.Spec {
+    let s = cli.with_error_style(cli.with_version(cli.root("hemo", ""), commands.VERSION), .Compact { prefix: "" })
+    for p in shared() { add(mut s, cli.ROOT_CMD, p) }
+    for c in all {
+        let id = cli.sub(mut s, cli.ROOT_CMD, c.name.clone(), c.help.clone())
+        for p in c.params { add(mut s, id, p) }
+        for p in shared() { add(mut s, id, p) }
+    }
+    s
+}
+
+/// The first word that is a command.
+priv fn named(all: Vec<commands.Command>, words: Vec<str>) -> Option<u64> {
+    for w in words { if all.find_index({ c => c.name == w }) is .Some(k) { return .Some(k) } }
+    .None
+}
+
+/// A refused command line in words, with what to do next.
+priv fn refusal(all: Vec<commands.Command>, words: Vec<str>, u: cli.Usage) -> commands.Refused {
+    let known = "The commands are ${std.text.join([c.name.clone() for c in all], ", ")}. See hemo --help"
+    let next = match u.kind {
+        .Error(.UnknownSubcommand { .. }) | .Error(.MissingSubcommand { .. }) => known,
+        _ => if named(all, words) is .Some(k) { "Write hemo ${usage(all[k])}" } else { known },
+    }
+    commands.Refused { why: "${u.message.trim()}. $next" }
+}
+
+priv fn parse(all: Vec<commands.Command>, words: Vec<str>) -> Asked fails { commands.Refused } {
+    if words.len() > 0 && words[0] == "help" { return .Print(if named(all, words) is .Some(k) { help_one(all[k]) } else { help_all(all) }) }
+    let m = cli.matches(spec(all), words) catch { u => {
+        match u.kind {
+            .Help { .. } => return .Print(if named(all, words) is .Some(k) { help_one(all[k]) } else { help_all(all) }),
+            .Version => return .Print("hemo ${commands.VERSION}\n"),
+            _ => fail refusal(all, words, u),
+        }
+    } }
+    let id = cli.chosen(m, cli.ROOT_CMD)
+    let name = m.spec.command_name(id).clone()
+    let .Some(k) = all.find_index({ c => c.name == name }) else { fail commands.Refused { why: "there is no command. See hemo --help" } }
+    let r = Request { command: k, args: commands.Args.new(), given: commands.Given {} }
+    for p in all[k].params {
+        if cli.count_hits(m, id, p.name) > 0 { r.args.put(p, cli.texts(m, id, p.name))? } else if p.required { fail commands.Refused { why: "${p.name.upper()} is missing. Write hemo ${usage(all[k])}" } }
+    }
+    for at in [cli.ROOT_CMD, id] {
+        if cli.count_hits(m, at, "json") > 0 { r.args.json = true }
+        if cli.count_hits(m, at, "game") > 0 { r.given.game = cli.texts(m, at, "game").get_cloned(0) }
+        if cli.count_hits(m, at, "symbols") > 0 { r.given.symbols = cli.texts(m, at, "symbols").get_cloned(0) }
+    }
+    .Run(r)
+}

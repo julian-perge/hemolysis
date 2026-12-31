@@ -1,0 +1,242 @@
+namespace program
+
+// All facts about one program: what Ghidra tells its decompiler, and what our own analysis finds.
+//
+//   let p = program.read(text)?       from the record format, see read.blood
+//   program.write(p)                  back to it
+//
+// Not in it: the processor and compiler documents, which are files of Ghidra and the same for every program of a language, and the bytes. Both go to
+// `program.engine` beside the facts.
+//
+// Every list of a program with addresses, and each body, is in order of address without doubles. After filling a list in another order, call `Program.sort`.
+
+/// The first and the last address.
+@derive(Copy, Eq, bind.Pack)
+pub struct Span { pub first: u64 = 0, pub last: u64 = 0 }
+
+pub struct Program {
+    pub options: Options = Options {}
+    /// Address spaces: number and name.
+    pub spaces: Vec<(u32, str)> = []
+    pub blocks: Vec<Block> = []
+    /// Types that are known without any record, all `.Base`. The same for every program.
+    pub core: Vec<Type> = []
+    /// Types with a name and an id, to which `.Named` refers.
+    pub types: Vec<Type> = []
+    /// Data and labels outside functions.
+    pub data: Vec<Data> = []
+    pub labels: Vec<Label> = []
+    /// Bytes of constant memory that are neither code nor data.
+    pub undefined: Vec<Span> = []
+    pub imports: Vec<Import> = []
+    pub functions: Vec<Function> = []
+    /// Instructions that do not do what they look like, such as a jump that is a call and a return.
+    pub flows: Vec<(u64, Flow)> = []
+    /// Names of instructions that are not the entry of a function, as a goto prints them.
+    pub places: Vec<(u64, str)> = []
+    /// Each stands at one of `data`.
+    pub strings: Vec<Text> = []
+}
+
+@derive(bind.Pack)
+pub struct Options {
+    /// Whether the value of constant memory may stand in the C.
+    pub constants: bool = true
+    pub language: str = "c-language"
+    /// The convention that is assumed for a function without one.
+    pub convention: str = "__fastcall/__thiscall/__stdcall"
+}
+
+@derive(bind.Pack)
+pub struct Block {
+    pub name: str
+    pub span: Span
+    pub read: bool = true
+    pub write: bool = false
+    pub execute: bool = false
+    pub volatile: bool = false
+}
+
+/// Who named a place.
+@derive(Copy, Eq, bind.Pack)
+pub enum NamedBy {
+    /// Nobody, and nothing refers to it.
+    Nobody
+    /// Its address, because something refers to it.
+    Reference
+    /// A person or an analysis.
+    Symbol
+}
+
+@derive(bind.Pack)
+pub struct Data {
+    pub at: u64
+    pub size: u32
+    pub name: str
+    pub named_by: NamedBy = .Nobody
+    /// The path of its namespace, or "" for the global one.
+    pub within: str = ""
+    pub constant: bool = false
+    pub ty: Type
+}
+
+@derive(bind.Pack)
+pub struct Label { pub at: u64, pub name: str, pub within: str = "", pub constant: bool = false }
+
+/// A pointer to something in a library. `function` says that it is known to be one.
+@derive(bind.Pack)
+pub struct Import { pub at: u64, pub library: str, pub name: str, pub function: bool }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Flow { Branch, Call, CallReturn, Return }
+
+/// `size` bytes from `offset` in the space of registers.
+@derive(Copy, Eq, bind.Pack)
+pub struct Register { pub offset: u32, pub size: u32, pub value: u64 }
+
+/// Data that is a text. `text` is what the decompiler gets, in UTF-8.
+@derive(bind.Pack)
+pub struct Text { pub at: u64, pub ty: str, pub size: u32, pub text: Option<Vec<u8>> }
+
+@derive(bind.Pack)
+pub struct Function {
+    pub entry: u64
+    pub name: str
+    pub within: str = ""
+    /// In order of address. One begins at `entry`.
+    pub body: Vec<Span>
+    /// The function that this one only jumps to, or the place in `imports`. The record format says it only for functions with parameters, which are those
+    /// of the target.
+    pub thunk: Option<u64> = .None
+    /// Such as `__cdecl`, if it is known.
+    pub convention: Option<str> = .None
+    /// Bytes of parameters that the function takes off the stack, if that is known.
+    pub purge: Option<i32> = .None
+    /// The type and place of what it returns, if that is known.
+    pub returns: Option<Returned> = .None
+    pub params: Vec<Param> = []
+    /// There are no parameters, and that is known.
+    pub takes_nothing: bool = false
+    /// More arguments follow, as for `printf`.
+    pub varargs: bool = false
+    pub no_return: bool = false
+    /// The name of p-code in the compiler document that stands for a call.
+    pub fixup: Option<str> = .None
+    pub locals: Vec<Local> = []
+    /// What single calls in this function take and give, by the address of the call.
+    pub calls: Vec<(u64, Signature)> = []
+    pub comments: Vec<Comment> = []
+    /// The registers with a known value from this function on, if they are not those of the function before.
+    pub registers: Option<Vec<Register>> = .None
+}
+
+@derive(bind.Pack)
+pub struct Returned { pub ty: Type, pub at: Storage }
+/// Without a name of its own it is `param_` and its position from 1.
+@derive(bind.Pack)
+pub struct Param { pub name: str, pub ty: Type, pub at: Storage }
+/// A variable whose type is only a guess.
+@derive(bind.Pack)
+pub struct Local { pub name: str, pub ty: Type, pub at: Storage }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Storage {
+    Nowhere
+    /// `offset` counts from the stack pointer at the entry of the function.
+    Stack { offset: i32, size: u32 }
+    Register { offset: u32, size: u32 }
+    /// `size` bytes of a value whose `held` bytes are in the registers from `offset` on.
+    Part { offset: u32, held: u32, size: u32 }
+}
+
+@derive(bind.Pack)
+pub struct Comment { pub at: u64, pub place: CommentPlace, pub text: str }
+/// Where Ghidra shows a comment.
+@derive(Copy, Eq, bind.Pack)
+pub enum CommentPlace { Header, EndOfLine, Before, After }
+
+/// Types and names without storage. `fixed` is how many parameters come before the variable ones.
+@derive(bind.Pack)
+pub struct Signature { pub returns: Type, pub params: Vec<(str, Type)>, pub fixed: Option<u32> = .None }
+
+pub enum Type {
+    Void
+    /// One of `Program.types` or `Program.core`. `size` is there for a type without a size of its own.
+    Named { name: str, id: u64, size: Option<u32> }
+    Base { name: str, id: u64, size: u32, kind: Kind, letters: Letters }
+    Pointer { size: u32, to: Box<Type> }
+    Array { size: u32, count: u32, of: Box<Type> }
+    Struct { name: str, id: u64, size: u32, align: u32, fields: Vec<Field> }
+    Typedef { name: str, id: u64, of: Box<Type> }
+    Function { name: str, id: u64, size: u32, signature: Box<Signature> }
+}
+@derive(bind.Pack)
+pub struct Field { pub name: str, pub offset: u32, pub ty: Type }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Kind { Unknown, Int, Uint, Float, Bool, Code, Void }
+/// Whether a number is a letter, of one byte or of more.
+@derive(Copy, Eq, bind.Pack)
+pub enum Letters { No, Char, Wide }
+
+/// `undefined`, one byte of which nothing is known.
+pub fn undefined() -> Type { .Named { name: "undefined", id: 0xc000_0000_0000_0000, size: .None } }
+
+pub fn Program.sort(mut p: Program) {
+    p.blocks.sort_by { a, b => a.span.first.cmp(b.span.first) }
+    p.data.sort_by { a, b => a.at.cmp(b.at) }
+    p.labels.sort_by { a, b => a.at.cmp(b.at) }
+    p.undefined.sort_by { a, b => a.first.cmp(b.first) }
+    p.imports.sort_by { a, b => a.at.cmp(b.at) }
+    p.functions.sort_by { a, b => a.entry.cmp(b.entry) }
+    p.flows.sort_by { a, b => a.0.cmp(b.0) }
+    p.places.sort_by { a, b => a.0.cmp(b.0) }
+    p.strings.sort_by { a, b => a.at.cmp(b.at) }
+}
+
+/// The position of the first of `n` whose address is not below `at`.
+pub fn position(n: u64, at: u64, address: u64 -> u64) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi { let mid = (lo + hi) / 2; if address(mid) < at { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+/// The position of the function at an address in `functions`.
+pub fn Program.function_at(p: Program, entry: u64) -> Option<u64> {
+    let i = position(p.functions.len(), entry) { k => p.functions[k].entry }
+    if i < p.functions.len() && p.functions[i].entry == entry { .Some(i) } else { .None }
+}
+
+/// The position of the import at an address in `imports`.
+pub fn Program.import_at(p: Program, at: u64) -> Option<u64> {
+    let i = position(p.imports.len(), at) { k => p.imports[k].at }
+    if i < p.imports.len() && p.imports[i].at == at { .Some(i) } else { .None }
+}
+
+/// Where a function leads to when it and all others that it jumps to are thunks: the entry of a function or the address of an import. For a function that is
+/// no thunk its own entry, and nothing for thunks in a ring.
+pub fn Program.behind(p: Program, i: u64) -> Option<u64> {
+    let at = p.functions[i].entry
+    for _ in 0..=p.functions.len() {
+        let .Some(k) = p.function_at(at) else { return .Some(at) }
+        let .Some(to) = p.functions[k].thunk else { return .Some(at) }
+        at = to
+    }
+    .None
+}
+
+pub fn Program.data_at(p: Program, at: u64) -> bool {
+    let i = position(p.data.len(), at) { k => p.data[k].at }
+    i < p.data.len() && p.data[i].at == at
+}
+
+/// The paths of all namespaces that something is in, in order.
+pub fn Program.namespaces(p: Program) -> Vec<str> {
+    let all: Set<str> = Set.new()
+    for x in p.data { if !x.within.is_empty() { let _ = all.insert(x.within.clone()) } }
+    for x in p.labels { if !x.within.is_empty() { let _ = all.insert(x.within.clone()) } }
+    for x in p.functions { if !x.within.is_empty() { let _ = all.insert(x.within.clone()) } }
+    let out = all.items()
+    out.sort()
+    move out
+}

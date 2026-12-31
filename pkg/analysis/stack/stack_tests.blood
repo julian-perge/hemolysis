@@ -1,0 +1,302 @@
+namespace analysis.stack
+
+// Functions behind 0x10000 are those of the game, with the references and variables that Ghidra gives them. The others are made up.
+
+priv struct Made {
+    entry: u64
+    code: str
+    /// Other functions, by their address and what they take off the stack. Each is one byte long.
+    calls: Vec<(u64, Option<i32>)> = []
+    /// More pieces of memory.
+    memory: Vec<(u64, str)> = []
+    fixups: Vec<(u64, str)> = []
+    flows: Vec<(u64, program.Flow)> = []
+    tables: Map<u64, Vec<u64>> = Map.new()
+    /// The bytes of the parameters that the function is known to have.
+    params: Vec<u32> = []
+    convention: Option<str> = .None
+    thunk: Option<u64> = .None
+}
+
+priv struct Said {
+    /// "FROM AT OPERAND KIND" for each reference to the stack.
+    references: str
+    /// "NAME TYPE" for each variable.
+    variables: str
+    /// Whether the other references are those from before.
+    kept: bool
+    /// Bytes for variables, with the return address, and for parameters.
+    frame: (i32, i32)
+}
+
+priv fn look(m: Made) -> Said fails { ir.BadEnv, std.Malformed, listing.Bad } {
+    let env = builtin.env()?
+    let d = listing.Decoder.of(env)
+    let size = m.code.len() / 2
+    let memory = listing.Image { sections: [listing.Section { start: m.entry, size, data: std.enc.hex_decode_vec(m.code)? }] }
+    for (start, hex) in m.memory { let data = std.enc.hex_decode_vec(hex)?; memory.sections.push(listing.Section { start, size: data.len(), data: move data }) }
+    let p = program.Program { flows: m.flows.clone() }
+    let g = program.Function { entry: m.entry, name: "", body: [program.Span { first: m.entry, last: m.entry + size - 1 }], purge: .Some(0), convention: m.convention.clone(), thunk: m.thunk }
+    let at: i32 = 4
+    for n in m.params { g.params.push(program.Param { name: "p", ty: .Void, at: .Stack { offset: at, size: n } }); at += (n.to_i32() + 3) / 4 * 4 }
+    p.functions.push(move g)
+    for (entry, purge) in m.calls {
+        memory.sections.push(listing.Section { start: entry, size: 1, data: [0xc3] })
+        p.functions.push(program.Function { entry, name: "", body: [program.Span { first: entry, last: entry }], purge })
+    }
+    for (entry, name) in m.fixups { for f in mut p.functions { if f.entry == entry { f.fixup = .Some(name.clone()) } } }
+    p.sort()
+    let code: Vec<(u64, u32)> = []
+    for f in p.functions { let at = f.entry; while at <= f.body[0].last { let n = d.at(env.code[0], memory, at)?.length; code.push((at, n)); at += n.to_u64() } }
+    let s = analysis.values.Scene.new(move env, move memory, move p, code, [])
+    let i = s.program.function_at(m.entry) ?? 0
+    let b = analysis.values.Body.of(s, mut d, i)
+    let c = analysis.constant.Constants {}
+    let f = analysis.constant.references(s, b, m.tables, mut c)
+    let before = f.refs.clone()
+    s.program.functions[i].locals = analyze(s, b, mut f)
+    let (references, kept): (Vec<str>, bool) = ([], true)
+    for k in 0..f.refs.len() {
+        for r in f.refs[k] {
+            let .Stack(to) = r.to else { continue }
+            references.push("${hex(r.from.to_i64())} ${hex(to)} ${r.operand ?? 9} ${r.kind.name()}")
+        }
+        kept = kept && [r for r in f.refs[k] if !(r.to is .Stack(_))] == before[k]
+    }
+    let x = frame(s.env.arch, s.program, i)
+    Said { references: std.text.join(references, ", "), variables: std.text.join(["${v.name} ${text(v.ty)}" for v in s.program.functions[i].locals], ", "), kept, frame: (x.locals, x.parameters) }
+}
+priv fn hex(n: i64) -> str { "${if n < 0 { "-" } else { "" }}${std.text.fmt_hex_u64(n.unsigned_abs(), 1)}" }
+priv fn text(t: program.Type) -> str { match t { .Named { name, .. } => name.clone(), .Array { count, of, .. } => "${text(of.view())}[$count]", _ => "?" } }
+
+test "pushes, a call and what overlaps" {
+    // sub esp,8; lea eax,[esp]; push eax; call; mov ecx,[esp]; mov eax,[esp+c]; ... fild qword ptr [esp]; ... ret 4
+    let m = Made { entry: 0x121710, code: "83ec088d042450e8449510008b0c248b44240c2b088b5424041b5004890c2489542404df2c24df2d98d13500def983c408c20400", calls: [(0x22ac60, .Some(4))] }
+    let x = look(m)?
+    assert x.references == "121713 -8 0 DATA, 12171c -8 1 DATA, 12171f 4 1 READ, 121725 -4 1 READ, 12172c -8 0 DATA, 12172f -4 0 WRITE, 121733 -8 0 DATA"
+    assert x.variables == "local_8 undefined8" && x.frame == (12, 0) && x.kept
+    // Nobody knows what the function takes off, so nothing is known behind the call.
+    m.calls = [(0x22ac60, .None)]
+    let x = look(m)?
+    assert x.references == "121713 -8 0 DATA" && x.variables == "local_8 undefined" && x.frame == (12, 0)
+}
+
+test "words that make a double word" {
+    let x = look(Made { entry: 0x1f7b40, code: "83ec088b44240c0fb748040fb7500c66890c240fb70866895424040fb7500866894c24028b042466895424068b54240483c408c3" })?
+    assert x.references == "1f7b43 4 1 READ, 1f7b4f -8 0 DATA, 1f7b56 -4 0 WRITE, 1f7b5f -6 0 WRITE, 1f7b64 -8 1 DATA, 1f7b67 -2 0 WRITE, 1f7b6c -4 1 READ"
+    assert x.variables == "local_8 undefined4, local_4 undefined4"
+}
+
+test "a place at the return address belongs to the function" {
+    // lea esp,[esp] in front of a loop
+    let x = look(Made { entry: 0x606f0, code: "8b491833c085c974168da42400000000833900740383c0018b490885c975f1c3" })?
+    assert x.references == "606f9 0 0 DATA" && x.variables == "local_res0 undefined" && x.frame == (4, 0)
+}
+
+test "a frame through EBP, and what a load, a store and both do" {
+    // push ebp; mov ebp,esp; ... and dword ptr [ebp+8],0; mov [ebp-4],eax; ... lea eax,[ebp-4]; ... leave; ret 4
+    let x = look(Made { entry: 0x1041e6, code: "558bec518b4508f6401401751f8b4020836508008945fc68008000008d4508508d45fc50ff15481d2e00eb0233c0c9c20400" })?
+    assert x.references == "1041ea 4 1 READ, 1041f6 4 0 READ_WRITE, 1041fa -8 0 WRITE, 104202 4 0 DATA, 104206 -8 0 DATA"
+    assert x.variables == "local_8 undefined4" && x.frame == (12, 0)
+}
+
+test "a function that a fixup gives its frame" {
+    let calls: Vec<(u64, Option<i32>)> = [(0x21fd94, .None), (0x223003, .Some(0)), (0x21e9e2, .Some(0)), (0x21eabc, .Some(0)), (0x21fdcf, .None)]
+    let m = Made { entry: 0x21ea8a, code: "6a0c68d0672f00e8fe120000e8684500008365fc008b7d08e83bffffff8945e4834dfcffe8090000008b45e4e814130000c3", calls }
+    assert look(m)?.references == ""
+    m.fixups = [(0x21fd94, "SEH_prolog"), (0x21fdcf, "SEH_epilog")]
+    let x = look(m)?
+    assert x.references == "21ea9b -8 0 READ_WRITE, 21ea9f 4 1 READ, 21eaa7 -20 0 WRITE, 21eaaa -8 0 READ_WRITE, 21eab3 -20 1 READ"
+    assert x.variables == "local_20 undefined4, local_8 undefined4" && x.frame == (36, 0)
+}
+
+test "a known signature gives the frame its parameters" {
+    // _wcsncmp: cmp dword ptr [ebp+10],0; ... dec dword ptr [ebp+10]
+    let x = look(Made { entry: 0x21f78f, code: "558bec837d1000750433c05dc38b4d088b550cff4d107413668b016685c0740b663b02750641414242ebe80fb7010fb70a2bc15dc3", params: [4, 4, 4], convention: .Some("__cdecl") })?
+    assert x.references == "21f792 c 0 READ, 21f79c 4 1 READ, 21f79f 8 1 READ, 21f7a2 c 0 READ_WRITE" && x.variables == "" && x.frame == (4, 12)
+    // Two parameters, the last one of 2 bytes.
+    assert look(Made { entry: 0x1000, code: "c3", params: [8, 2] })?.frame == (4, 10)
+}
+
+test "a load of a byte that is made longer" {
+    // movzx edx,byte ptr [esp+4]; ... push edx; call [eax+64]; mov ecx,[esp+8]: nobody knows where the stack is behind the call
+    let x = look(Made { entry: 0xbe080, code: "0fb65424048b0d58e839008b0152ff50648b4c24088801b801000000c3" })?
+    assert x.references == "be080 4 1 READ" && x.variables == "" && x.frame == (4, 0)
+}
+
+test "a thunk has nothing of its own" {
+    // mov [esp-4],eax; jmp 2000
+    let m = Made { entry: 0x1000, code: "894424fce9f70f0000", calls: [(0x2000, .Some(0))] }
+    assert look(m)?.variables == "local_4 undefined4"
+    m.thunk = .Some(0x2000)
+    let x = look(m)?
+    assert x.references == "" && x.variables == "" && x.frame == (4, 0)
+}
+
+test "a thunk has the frame of its target" {
+    let env = builtin.env()?
+    let p = program.Program { functions: [program.Function { entry: 1, name: "", body: [], thunk: .Some(2) }, program.Function { entry: 2, name: "", body: [], locals: [program.Local { name: "local_10", ty: .Void, at: .Stack { offset: -16, size: 4 } }] }] }
+    assert frame(env.arch, p, 0) == Frame { locals: 20, parameters: 0, first: 4, return_address: 0 }
+    // An import, and a ring of thunks, have no variables.
+    p.functions[0].thunk = .Some(9)
+    assert frame(env.arch, p, 0) == frame_of_import(env.arch) && frame_of_import(env.arch).locals == 4
+    p.functions[0].thunk = .Some(1)
+    p.functions[0].locals = p.functions[1].locals.clone()
+    assert frame(env.arch, p, 0).locals == 20
+}
+
+test "a convention says where the parameters begin" {
+    let env = builtin.env()?
+    let a = env.arch.clone()
+    let m = a.model("__cdecl")
+    let k = a.models[m].input.entries.find_index({ e => e.space == a.machine.stack }) ?? 0
+    a.models[m].input.entries[k].base = 8
+    // A place for one parameter alone does not count.
+    a.models[m].input.entries.insert(0, proto.Entry { align: 0, base: 12, ..a.models[m].input.entries[k].clone() })?
+    let p = program.Program { functions: [program.Function { entry: 1, name: "", body: [] }, program.Function { entry: 2, name: "", body: [], convention: .Some("__cdecl") }] }
+    assert frame(a, p, 0).first == 4 && frame(a, p, 1).first == 8
+}
+
+/// Code that stores 1, 2, 4 or 8 bytes at each of some offsets, takes the address of one for 0 bytes, and returns.
+priv fn uses(list: Vec<(i64, u32)>) -> Made {
+    let o = std.bytes.Bytes.new()
+    for (at, size) in list {
+        o.push_str(match size { 0 => "8d4424", 1 => "884424", 2 => "66894424", 4 => "894424", _ => "dd5c24" })
+        o.push_hex(at.to_u64() & 0xff, 2, .Lower)
+    }
+    o.push_str("c3")
+    Made { entry: 0x1000, code: o.into_str_lossy() }
+}
+
+test "uses that touch each other become one variable" {
+    let cases: Vec<(Vec<(i64, u32)>, str)> = [
+        ([(-8, 4), (-4, 4)], "local_8 undefined4, local_4 undefined4"),
+        ([(-4, 4), (-8, 4)], "local_8 undefined4, local_4 undefined4"),
+        // The larger one takes the smaller one in, on both sides and in any order.
+        ([(-8, 1), (-8, 4)], "local_8 undefined4"),
+        ([(-8, 4), (-6, 2)], "local_8 undefined4"),
+        ([(-5, 2), (-8, 4)], "local_8 undefined5"),
+        ([(-8, 2), (-7, 4)], "local_8 undefined5"),
+        // One use touches several.
+        ([(-8, 2), (-6, 2), (-4, 1), (-8, 8)], "local_8 undefined8"),
+        ([(-12, 4), (-8, 4), (-10, 8)], "local_c undefined1[10]"),
+        // Only the address was taken, which has no size.
+        ([(-8, 0)], "local_8 undefined"),
+        ([(-8, 0), (-8, 1)], "local_8 undefined"),
+        ([(-8, 1), (-8, 0)], "local_8 undefined1"),
+        ([(-8, 0), (-8, 2)], "local_8 undefined2"),
+        // As long as the first one that it touches: Ghidra takes it for the same.
+        ([(-8, 4), (-6, 4)], "local_8 undefined4"),
+        // It begins in the middle of a long one, and Ghidra does not see the next one behind that. Then the two overlap, and the lower one stays.
+        ([(-24, 8), (-16, 4), (-18, 4)], "local_18 undefined1[10]"),
+        ([(-24, 8), (-15, 4), (-18, 4)], "local_18 undefined1[10]"),
+        // All that one use touches are gone.
+        ([(-8, 2), (-6, 2), (-4, 1), (-8, 8), (-2, 4)], "local_8 undefined1[10]"),
+        // Two that Ghidra finds although it goes on too far behind the first one.
+        ([(-16, 2), (-13, 2), (-11, 2), (-15, 8)], "local_10 undefined1[9]"),
+    ]
+    for (list, want) in cases { assert look(uses(list))?.variables == want }
+}
+
+test "what lies outside the variables" {
+    // The parameters begin at 4. An offset of 0 is not shown, so the place is a register alone, of which Ghidra does not ask what happens there.
+    let x = look(uses([(3, 1), (4, 1), (0, 4)]))?
+    assert x.references == "1000 3 0 WRITE, 1004 4 0 WRITE, 1008 0 0 DATA"
+    assert x.variables == "local_res0 undefined4" && x.frame == (4, 0)
+    // A use that runs into a known parameter makes no variable.
+    let m = uses([(-8, 4), (1, 4)])
+    assert look(m)?.variables == "local_8 undefined4, local_res1 undefined4"
+    m.params = [4]
+    assert look(m)?.variables == "local_8 undefined4"
+}
+
+/// Made up code at 0x1000.
+priv fn code(hex: str) -> Made { Made { entry: 0x1000, code: hex.clone() } }
+
+test "offsets far away are mistakes" {
+    // mov eax,[esp+N]; ret
+    for (n, want) in [("00080000", "1000 800 1 READ"), ("01080000", ""), ("0000ffff", "1000 -10000 1 READ"), ("fffffeff", "")] {
+        assert look(code("8b8424${n}c3"))?.references == want
+    }
+}
+
+test "only for EBP it is known that a register gets back what it had" {
+    // push ebp; mov ebp,esp; push esi; pop esi; pop ebp; ret
+    assert look(code("558bec565e5dc3"))?.references == ""
+    // mov esi,esp; pop esi; ret
+    assert look(code("8bf45ec3"))?.references == "1002 0 0 DATA"
+}
+
+test "an instruction that ends the function uses nothing" {
+    // jmp dword ptr [esp-8]; and the same as a call and return
+    let m = code("ff6424f8")
+    assert look(m)?.references == "1000 -8 0 READ"
+    m.flows = [(0x1000, .CallReturn)]
+    assert look(m)?.references == ""
+    // add esp,8; ret 8: the return address stands at 8 then
+    assert look(code("83c408c20800"))?.references == ""
+}
+
+test "LEA names a place only if it is on the stack" {
+    // lea eax,[ecx-8]; lea eax,[esp-8]; ret
+    assert look(code("8d41f88d4424f8c3"))?.references == "1003 -8 0 DATA"
+}
+
+test "a string instruction has moved its pointer on when it uses the memory" {
+    // lea edi,[esp-10]; stosd; ret
+    assert look(code("8d7c24f0abc3"))?.references == "1000 -10 0 DATA"
+}
+
+test "only what the operand itself is used for counts" {
+    // push dword ptr [esp+8]; pop dword ptr [esp+4]; xchg [esp-8],eax; ret. POP finds the first place that it uses, the top of the stack, in its operand too.
+    assert look(code("ff742408c3"))?.references == "1000 8 0 READ"
+    assert look(code("8f442404c3"))?.references == "1000 0 0 WRITE"
+    assert look(code("874424f8c3"))?.references == "1000 -8 0 READ_WRITE"
+}
+
+test "only the low 2 bytes of a sum have to be those of the place" {
+    // sub esp,fff8; mov ecx,4000; mov eax,[esp+ecx*4]; ret
+    assert look(code("81ecf8ff0000b9004000008b048cc3"))?.references == "100b 8 1 DATA"
+}
+
+test "a value in memory that code may have changed is not believed far from the code" {
+    // mov ecx,[N]; mov eax,[esp+ecx*4-10]; ret, and 1 at N
+    for (n, want) in [(0x1800u64, "1006 -c 1 DATA"), (0x3000, "")] {
+        let m = code("8b0d${hex2(n)}0000${"8b448cf0c3"}")
+        m.memory = [(n, "01000000")]
+        assert look(m)?.references == want
+    }
+}
+/// The low two bytes of an address as they stand in code.
+priv fn hex2(n: u64) -> str { "${std.text.fmt_hex_u64(n & 0xff, 2)}${std.text.fmt_hex_u64(n >> 8, 2)}" }
+
+test "an operand with an index only names its place" {
+    // mov ecx,N; mov eax,[esp+ecx*4-10]; ret. The registers of the stack and the numbers have to make the place: 4-10 is that of 1 and not of 2.
+    assert look(code("b9010000008b448cf0c3"))?.references == "1005 -c 1 DATA"
+    assert look(code("b9020000008b448cf0c3"))?.references == ""
+    // mov ecx,esp; mov eax,[ecx-8]; ret
+    assert look(code("8bcc8b41f8c3"))?.references == "1002 -8 1 READ"
+}
+
+test "each operand has one reference, which stays" {
+    // sub esp,8; push eax; mov [esp-8],al; test ecx,ecx; jz 1003; ret. The second time the stack is 4 bytes deeper.
+    let x = look(code("83ec0850884424f885c974f7c3"))?
+    assert x.references == "1004 -14 0 WRITE" && x.variables == "local_14 undefined1"
+    // mov [esp-8],eax; mov [esp-6],eax; fstp qword ptr [esp-c]; test ecx,ecx; jz 1000; ret. The second use of -6 finds another variable there.
+    assert look(code("894424f8894424fadd5c24f485c974f0c3"))?.variables == "local_c undefined1[10]"
+    // mov [esp+3000],eax; ret, and 3000 is an address, so the plain number has a reference already
+    let m = code("89842400300000c3")
+    m.memory = [(0x3000, "00000000")]
+    assert look(m)?.references == ""
+    // mov dword ptr [esp-8],3000; ret: the other operand has it
+    m.code = "c74424f800300000c3"
+    assert look(m)?.references == "1000 -8 0 WRITE"
+}
+
+test "the variables follow every way" {
+    // mov eax,[esp+4]; jmp [eax*4+3000]; at 100b: mov [esp-8],al; ret; at 1010: mov [esp-8],eax; ret
+    let m = code("8b442404ff248500300000884424f8c3894424f8c3")
+    m.memory = [(0x3000, "0b10000010100000")]
+    m.tables.insert(0x1004, [0x100b, 0x1010])
+    assert look(m)?.references == "1000 4 1 READ, 100b -8 0 WRITE, 1010 -8 0 WRITE" && look(m)?.variables == "local_8 undefined4"
+}

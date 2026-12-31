@@ -1,0 +1,312 @@
+namespace replay
+
+// What each command has to say, as names and values. A new command is one line in `commands`, an arm in `wanted_of` for its part of Ghidra's recorded answers,
+// and an arm in `said` or `found`.
+
+@derive(Copy, Eq)
+pub enum Command { Dec, Mem, Dis, Func, Refs, Find, Strings, Funcs, Pcode }
+
+/// Whether an answer is one list and not something for each address.
+pub fn Command.is_list(c: Command) -> bool { c is .Find | .Strings | .Funcs }
+
+pub struct Known {
+    pub command: Command
+    pub name: str
+    /// How many answers and exit codes the recorded questions have for this command. Another count is a failure, so that no question is lost.
+    pub answers: u64
+    pub exits: u64
+    /// It cuts its answer, if nothing says that it must not.
+    pub cuts: bool = true
+    pub own_listed: u64 = 0
+}
+pub fn commands() -> Vec<Known> {
+    [
+        Known { command: .Dec, name: "dec", answers: 961, exits: 650, cuts: false, own_listed: 197 }
+        Known { command: .Mem, name: "mem", answers: 322, exits: 322 }
+        Known { command: .Dis, name: "dis", answers: 202, exits: 160, cuts: false }
+        Known { command: .Func, name: "func", answers: 424, exits: 170, own_listed: 3 }
+        Known { command: .Refs, name: "refs", answers: 1129, exits: 186, own_listed: 83 }
+        Known { command: .Find, name: "find", answers: 6, exits: 6, own_listed: 2 }
+        Known { command: .Strings, name: "strings", answers: 4, exits: 4, own_listed: 1 }
+        Known { command: .Funcs, name: "funcs", answers: 3, exits: 3, own_listed: 1 }
+        // No agent asked for it, so only `replay whole` compares it.
+        Known { command: .Pcode, name: "pcode", answers: 0, exits: 0, cuts: false }
+    ]
+}
+
+/// One fact of an answer. The facts of a list have the same first word in their names, and the last of them has only this word and their number. A difference in it may stand in docs/differences.tsv under `row`: table, key and what, with tabs between.
+@derive(Eq)
+pub struct Fact { pub name: str, pub value: str, pub row: str = "" }
+/// The name of the list that it belongs to.
+pub fn Fact.list(f: Fact) -> str { f.name.split(" ")[0].clone() }
+
+/// What an answer says about one address, or about "" for a command that gives one list.
+@derive(Eq)
+pub enum Said {
+    /// An error.
+    Nothing
+    Facts(Vec<Fact>)
+    /// Ghidra's answer stopped after a part of the list `of`. These facts have to be there, and more of that list. `in_order` says that the rest comes behind them.
+    Cut { facts: Vec<Fact>, of: str, in_order: bool }
+    /// Ghidra was not asked about this address.
+    Unasked
+}
+
+pub struct Unreadable { pub why: str }
+
+priv fn part(v: std.json.Value, name: str) -> std.json.Value fails { Unreadable } {
+    if v.get_view(name) is .Some(x) { x.to_owned() } else { fail Unreadable { why: "there is no \"$name\"" } }
+}
+priv fn text(v: std.json.Value, name: str) -> str fails { Unreadable } {
+    let .Some(s) = part(v, name)?.as_str() else { fail Unreadable { why: "\"$name\" is no text" } }
+    s
+}
+
+/// The address as hemo writes it.
+priv fn address(s: str) -> str {
+    if s.starts_with("EXTERNAL:") { return std.text.ascii_upper_str(s) }
+    let digits = if s.starts_with("0x") { s[2..].clone() } else { s.clone() }
+    let v = std.num.parse_u64_radix(digits, 16) catch { std.Malformed { .. } | std.Overflow { .. } => return s.clone() }
+    "0x${std.text.fmt_hex_u64_upper(v, 8)}"
+}
+
+priv fn dec_facts(function: str, name: str, code: str) -> Said {
+    let row = if function.len() == 10 { "c\t${std.text.ascii_lower_str(function[2..].clone())}\ttext" } else { "" }
+    .Facts([Fact { name: "function", value: function.clone() }, Fact { name: "name", value: name.clone() }, Fact { name: "code", value: code.clone(), row }])
+}
+
+/// Ghidra's recorded answer to one question, for one command: each address as it was asked for, and what is there.
+pub fn wanted_of(c: Command, path: str, query: std.json.Value, answer: std.json.Value) -> Vec<(str, Said)> fails { Unreadable } {
+    match path {
+        "/disassemble_function" => {
+            let at = text(query, "address")?
+            if answer.get_view("error") is .Some(_) { return [(at, .Nothing)] }
+            let who = part(answer, "resolved_function")?
+            let facts: Vec<Fact> = [Fact { name: "function", value: address(text(who, "address")?) }, Fact { name: "name", value: text(who, "name")? }]
+            facts.append_move(in_order("instructions", [(address(text(i, "address")?), text(i, "instruction")?) for i in list(answer, "instructions")?]))
+            [(at, .Facts(facts))]
+        }
+        "/disassemble_bytes" => [(text(query, "start_address")?, .Facts(instructions(answer, "instructions")?))],
+        "/get_assembly_context" => {
+            let out: Vec<(str, Said)> = []
+            for at in text(query, "xref_sources")?.split(",") {
+                let v = part(answer, at)?
+                if v.get_view("error") is .Some(_) { out.push((at.clone(), .Nothing)); continue }
+                let before = list(v, "context_before")?
+                before.reverse()
+                let rows = [context_line(l)? for l in before]
+                rows.push((address(at), text(v, "instruction")?))
+                for l in list(v, "context_after")? { rows.push(context_line(l)?) }
+                out.push((at.clone(), .Facts(in_order("instructions", rows))))
+            }
+            out
+        }
+        "/get_xrefs_to" => {
+            if answer.get_view("references_by_address") is .Some(by) {
+                let .Object { keys, values } = by.to_owned() else { fail Unreadable { why: "\"references_by_address\" is no object" } }
+                return [(keys[i].clone(), .Facts(references(values[i], "from_address")?)) for i in 0..keys.len()]
+            }
+            [(text(query, "addresses")?, .Facts(references(part(answer, "references")?, "from_address")?))]
+        }
+        "/get_xrefs_from" => {
+            let rows: Vec<(str, str)> = []
+            for l in list(answer, "references")? {
+                // Such as "To 002e1ca4 to data XcSHAFinal_002E1CA4 [INDIRECTION]".
+                let words = (l.as_str() ?? "").split(" ")
+                let kind = words[words.len() - 1].clone()
+                if words.len() < 4 || words[0] != "To" || !kind.starts_with("[") || !kind.ends_with("]") { fail Unreadable { why: "a reference is '${l.as_str() ?? ""}'" } }
+                rows.push(("${address(words[1])} ${kind[1..kind.len() - 1]}", ""))
+            }
+            [(text(query, "address")?, .Facts(sorted("refs", rows)))]
+        }
+        "/search_instructions" => {
+            let rows = [(address(text(part(m, "address")?, "address")?), "${text_if(m, "function")?} ${operation(m)?}") for m in list(answer, "matches")?]
+            [("", .Facts(sorted("found", rows)))]
+        }
+        "/list_strings" => [("", .Facts(sorted("found", [(address(text(s, "address")?), text(s, "value")?) for s in list(answer, "strings")?])))],
+        "/find_functions" => [("", .Facts(sorted("found", [(address(text(f, "address")?), "${text(f, "name")?}${if yes(f, "is_thunk")? { " thunk" } else { "" }}") for f in list(answer, "functions")?])))],
+        "/find_code_gaps" => [("", .Facts(sorted("found", [(address(text(s, "start")?), address(text(s, "end")?)) for s in list(answer, "gaps")?])))],
+        "/get_functions" if c != .Dec => of_functions(c, text(query, "fields")?.split(","), part(answer, "functions")?)?,
+        "/force_decompile" if c == .Dec => {
+            let at = text(query, "function")?
+            if answer.get_view("error") is .Some(_) { return [(at, .Nothing)] }
+            [(at, dec_facts(address(text(answer, "address")?), text(answer, "name")?, text(answer, "decompiled")?))]
+        }
+        "/get_functions" if c == .Dec => {
+            let out: Vec<(str, Said)> = []
+            let .Object { keys, values } = part(answer, "functions")? else { fail Unreadable { why: "\"functions\" is no object" } }
+            for i in 0..keys.len() {
+                let f = values[i]
+                if f.get_view("error") is .Some(_) { out.push((keys[i].clone(), .Nothing)); continue }
+                out.push((keys[i].clone(), dec_facts(address(text(f, "address")?), text(f, "name")?, block_comments(text(f, "decompiled_code")?))))
+            }
+            out
+        }
+        "/read_memory" if c == .Mem => [(text(query, "address")?, .Facts([Fact { name: "hex", value: text(answer, "hex")? }]))],
+        _ => fail Unreadable { why: "nothing here reads the answers of $path" },
+    }
+}
+
+priv fn list(v: std.json.Value, name: str) -> Vec<std.json.Value> fails { Unreadable } {
+    let .List(items) = part(v, name)? else { fail Unreadable { why: "\"$name\" is no list" } }
+    [x.clone() for x in items.view_of()]
+}
+priv fn yes(v: std.json.Value, name: str) -> bool fails { Unreadable } { part(v, name)?.as_bool() ?? fail Unreadable { why: "\"$name\" is not true or false" } }
+
+/// "-" when Ghidra left it out.
+priv fn text_if(v: std.json.Value, name: str) -> str fails { Unreadable } { if v.get_view(name) is .Some(_) { text(v, name)? } else { "-" } }
+
+/// A list whose order counts.
+priv fn in_order(name: str, rows: Vec<(str, str)>) -> Vec<Fact> {
+    let out = [Fact { name: "$name ${r.0}", value: r.1.clone() } for r in rows]
+    out.push(Fact { name: name.clone(), value: "${rows.len()}" })
+    out
+}
+/// A list whose order says nothing.
+priv fn sorted(name: str, move rows: Vec<(str, str)>) -> Vec<Fact> {
+    rows.sort()
+    in_order(name, rows)
+}
+
+/// The endpoints with mnemonic and operands apart write "CL, 0x1", and the others "CL,0x1" like Ghidra's listing.
+priv fn operation(v: std.json.Value) -> str fails { Unreadable } { "${text(v, "mnemonic")?} ${text(v, "operands")?.replace(", ", ",")}".trim() }
+priv fn instructions(v: std.json.Value, name: str) -> Vec<Fact> fails { Unreadable } { in_order("instructions", [(address(text(i, "address")?), operation(i)?) for i in list(v, name)?]) }
+/// Such as "00220bb4: FCHS".
+priv fn context_line(v: std.json.Value) -> (str, str) fails { Unreadable } {
+    let l = v.as_str() ?? ""
+    if l.len() < 11 || l[8..10] != ": " { fail Unreadable { why: "a line of the context is '$l'" } }
+    (address(l[..8].clone()), l[10..].clone())
+}
+priv fn references(v: std.json.Value, from: str) -> Vec<Fact> fails { Unreadable } {
+    let .List(items) = v else { fail Unreadable { why: "the references are no list" } }
+    let rows: Vec<(str, str)> = []
+    for r in items.view_of() { rows.push(("${address(text(r, from)?)} ${text(r, "type")?}", text_if(r, "from_function")?)) }
+    sorted("refs", rows)
+}
+
+/// What /get_functions says to the commands other than dec.
+priv fn of_functions(c: Command, fields: Vec<str>, functions: std.json.Value) -> Vec<(str, Said)> fails { Unreadable } {
+    let .Object { keys, values } = functions else { fail Unreadable { why: "\"functions\" is no object" } }
+    let out: Vec<(str, Said)> = []
+    for i in 0..keys.len() {
+        let (key, f) = (keys[i].clone(), values[i].clone())
+        if f.get_view("error") is .Some(_) { out.push((key, if c == .Refs { .Unasked } else { .Nothing })); continue }
+        let cut = f.get_view("truncation")
+        let entry = address(text(f, "address")?)
+        match c {
+            .Dis => {
+                let facts = instructions(f, "disassembly")?
+                let is_cut = cut is .Some(t) && t.get_view("disassembly") is .Some(_)
+                if is_cut { facts.truncate(facts.len() - 1) }
+                out.push((key, if is_cut { .Cut { facts, of: "instructions", in_order: true } } else { .Facts(facts) }))
+            }
+            // These are references to the start. Those to another address in the function are another question.
+            .Refs => {
+                if cut is .Some(t) && t.get_view("xrefs") is .Some(_) { fail Unreadable { why: "the references are cut" } }
+                out.push((key, if address(key) == entry || !key.starts_with("0x") { .Facts(references(part(f, "xrefs")?, "from")?) } else { .Unasked }))
+            }
+            _ => {
+                let facts: Vec<Fact> = [Fact { name: "function", value: entry.clone() }, Fact { name: "name", value: text(f, "name")? }, Fact { name: "size", value: part(f, "size")?.encode() }]
+                let is_cut = false
+                for field in fields {
+                    match field {
+                        "entry_point" => if address(text(f, field)?) != entry { fail Unreadable { why: "$field is not the address" } },
+                        "body_start" => facts.push(Fact { name: "start", value: address(text(f, field)?) }),
+                        "body_end" => facts.push(Fact { name: "end", value: address(text(f, field)?) }),
+                        "signature" => facts.push(Fact { name: field.clone(), value: text(f, field)? }),
+                        "refs" => facts.append_move(sorted(field, [(std.text.join([address(a) for a in (r.as_str() ?? "").split("<")], "<"), "") for r in list(f, field)?])),
+                        "callers" | "callees" => {
+                            let rows = sorted(field, [(address(text(x, "address")?), "") for x in list(f, field)?])
+                            // The number is right also when the list is cut.
+                            rows[rows.len() - 1].value = part(f, "${field[..field.len() - 1]}_count")?.encode()
+                            if cut is .Some(t) && t.get_view(field) is .Some(_) { is_cut = true; if field != "callers" { fail Unreadable { why: "$field are cut" } } }
+                            facts.append_move(rows)
+                        }
+                        "decompiled_code" | "disassembly" | "xrefs" => {}
+                        _ => fail Unreadable { why: "nothing here reads the field $field" },
+                    }
+                }
+                out.push((key, if is_cut { .Cut { facts, of: "callers", in_order: false } } else { .Facts(facts) }))
+            }
+        }
+    }
+    out
+}
+
+/// /get_functions asks Ghidra for `// text`, and /force_decompile for `/* text */` (FunctionFacts.java:101), which hemo prints too. The 64 functions that the
+/// questions ask for in both ways are equal after this.
+priv fn block_comments(code: str) -> str {
+    let out: Vec<str> = []
+    for l in code.split("\n") {
+        let n: u64 = 0
+        while n < l.len() && l.byte(n) == ' ' { n += 1 }
+        out.push(if l[n..].starts_with("// ") { "${l[..n]}/* ${l[n + 3..]} */" } else { l.clone() })
+    }
+    std.text.join(out, "\n")
+}
+
+/// The same from one line of hemo's JSON, and for which address it is.
+pub fn said(c: Command, line: str) -> (str, Said) fails { Unreadable } {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => fail Unreadable { why: "no JSON: $line" } }
+    let at = text(v, "at")?
+    if v.get_view("error") is .Some(_) { return (at, .Nothing) }
+    (at, match c {
+        .Dec => dec_facts(text(v, "function")?, text(v, "name")?, text(v, "code")?),
+        .Mem => .Facts([Fact { name: "hex", value: text(v, "hex")? }]),
+        .Dis => {
+            let facts: Vec<Fact> = []
+            for name in ["function", "name"] { facts.push(Fact { name: name.clone(), value: text_or_dash(v, name)? }) }
+            facts.append_move(in_order("instructions", [(text(i, "address")?, text(i, "text")?) for i in list(v, "instructions")?]))
+            .Facts(facts)
+        }
+        .Func => {
+            let facts = [Fact { name: name.clone(), value: text(v, name)? } for name in ["function", "name", "start", "end", "signature"]]
+            facts.push(Fact { name: "size", value: part(v, "size")?.encode() })
+            for name in ["callers", "callees", "refs"] { facts.append_move(sorted(name, [(x.as_str() ?? "", "") for x in list(v, name)?])) }
+            .Facts(facts)
+        }
+        .Refs => {
+            let rows: Vec<(str, str)> = []
+            for r in list(v, "refs")? { rows.push(if r.get_view("to") is .Some(_) { ("${text(r, "to")?} ${text(r, "type")?}", "") } else { ("${text(r, "from")?} ${text(r, "type")?}", text_or_dash(r, "function")?) }) }
+            .Facts(sorted("refs", rows))
+        }
+        .Find | .Strings | .Funcs | .Pcode => fail Unreadable { why: "this command gives no facts for one address" },
+    })
+}
+priv fn text_or_dash(v: std.json.Value, name: str) -> str fails { Unreadable } { if part(v, name)? is .Null { "-" } else { text(v, name)? } }
+
+/// All lines of a command that gives one list.
+pub fn found(c: Command, lines: Vec<str>) -> Said fails { Unreadable } {
+    let rows: Vec<(str, str)> = []
+    for l in lines {
+        let v = std.json.Value.parse(l) catch { std.json.Bad { .. } => fail Unreadable { why: "no JSON: $l" } }
+        rows.push(match c {
+            .Find => (text(v, "address")?, "${text_or_dash(v, "function")?} ${text(v, "text")?}"),
+            .Strings => (text(v, "address")?, text(v, "text")?),
+            _ => if v.get_view("start") is .Some(_) { (text(v, "start")?, text(v, "end")?) } else { (text(v, "address")?, "${text(v, "name")?}${if yes(v, "thunk")? { " thunk" } else { "" }}") },
+        })
+    }
+    .Facts(sorted("found", rows))
+}
+
+/// Break one fact, to see that the comparison finds it.
+pub fn plant(c: Command, mut s: Said) {
+    let .Facts(facts) = s else { return }
+    let new = facts.clone()
+    let first = new.find_index { f => f.name.contains(" ") }
+    let last = new.len() - 1
+    let old = new[last].value.clone()
+    match c {
+        // A space before the first ";".
+        .Dec => { let i = old.find(";") ?? 0; new[last].value = "${old[..i]} ${old[i..]}" }
+        // One bit of the first byte.
+        .Mem => new[last].value = "${old[..1]}${if old.byte(1) == '0' { "1" } else { "0" }}${old[2..]}",
+        // The first instruction, text or function is missing.
+        .Dis | .Strings | .Funcs => if first is .Some(i) { new = [new[k].clone() for k in 0..new.len() if k != i] },
+        // Only the kind is another one.
+        .Refs => if first is .Some(i) { new[i].name = "${new[i].name[..new[i].name.rfind(" ") ?? 0]} PLANTED" },
+        .Find => if first is .Some(i) { new[i].value.push("x") },
+        .Func | .Pcode => new[1].value.push("x"),
+    }
+    s = .Facts(new)
+}

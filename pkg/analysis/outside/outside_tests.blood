@@ -1,0 +1,596 @@
+namespace analysis.outside
+
+// Pieces of code at made-up addresses. The rules are those of Ghidra, and data_tables check compares them with its log and with the whole game.
+
+/// A program that is mostly not there.
+priv struct Made {
+    memory: Vec<(u64, str)>
+    /// First and last address.
+    functions: Vec<(u64, u64)> = []
+    /// Those of them that never return.
+    endless: Vec<u64> = []
+    /// Memory without code begins here.
+    plain_from: u64 = 0x9000
+    /// What the code of functions refers to, if that is not to be found out.
+    references: Vec<analysis.Reference> = []
+}
+priv fn image(m: Made) -> listing.Image fails { std.Malformed } {
+    let memory = listing.Image {}
+    for (start, hex) in m.memory { let data = std.enc.hex_decode_vec(hex)?; memory.sections.push(listing.Section { start, size: data.len(), data: move data }) }
+    memory
+}
+priv fn facts(m: Made) -> program.Program {
+    let p = program.Program { core: program.core_types() }
+    for (start, hex) in m.memory { p.blocks.push(program.Block { name: "", span: program.Span { first: start, last: start + hex.len() / 2 - 1 }, write: true, execute: start < m.plain_from }) }
+    p.functions = [program.Function { entry: f.0, name: "f", body: [program.Span { first: f.0, last: f.1 }], no_return: m.endless.contains(f.0), purge: .Some(0) } for f in m.functions]
+    p.sort()
+    p
+}
+priv fn code_of(m: Made, env: ir.Env, memory: listing.Image) -> Vec<(u64, u32)> fails { listing.Bad } {
+    let d = listing.Decoder.of(env)
+    let code: Vec<(u64, u32)> = []
+    for (first, last) in m.functions { let at = first; while at <= last { let i = d.at(env.code[0], memory, at)?; code.push((at, i.length)); at += i.length.to_u64() } }
+    code
+}
+priv fn search(m: Made) -> Found needs { std.tasks.Tasks } fails { ir.BadEnv, std.Malformed, listing.Bad, program.engine.Failed } {
+    let (env, memory) = (builtin.env()?, image(m)?)
+    let code = code_of(m, env, memory)?
+    let g = Given { env: move env, memory: move memory, loaded: [], program: facts(m), code, switches: [], jumps: Map.new() }
+    if !m.references.is_empty() { g.inside = .Some(inside(g).with(m.references)) }
+    find(g)?
+}
+priv fn hex(n: u64) -> str { std.text.fmt_hex_u64(n, 1) }
+/// "FIRST-LAST" for each run of code that is in no function, with "!" behind an instruction that does not go on although it looks so.
+priv fn said(f: Found) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < f.code.len() {
+        let first = f.code[i].at
+        let end = first
+        let marks = ""
+        while i < f.code.len() && f.code[i].at == end { end += f.code[i].length.to_u64(); if f.code[i].over is .Some(_) { marks.push("!") }; i += 1 }
+        out.push("${hex(first)}-${hex(end - 1)}$marks")
+    }
+    std.text.join(out, " ")
+}
+priv fn say(m: Made) -> str needs { std.tasks.Tasks } fails { ir.BadEnv, std.Malformed, listing.Bad, program.engine.Failed } { said(search(m)?) }
+priv fn from(at: u64, to: u64, kind: analysis.Reference.Kind) -> analysis.Reference { analysis.Reference { from: at, to: .Memory(to), operand: .Some(1), kind, source: .Analysis, primary: true } }
+
+/// A function at 0x1000 that names 0x3000, and `code` there. MOV EAX,0x3000. RET
+priv fn named(code: str) -> Made { Made { memory: [(0x1000, "b800300000c3"), (0x3000, code.clone())], functions: [(0x1000, 0x1005)], references: [from(0x1000, 0x3000, .Data)] } }
+/// The same with 2 pointers to 0x3000 and 0x3000 at 0x8000 in place of the number.
+priv fn pointed(code: str) -> Made { let m = Made { memory: [(0x1000, "31c0c3"), (0x3000, code.clone()), (0x8000, "0030000000300000")], functions: [(0x1000, 0x1002)], references: [from(0x1000, 0x1000, .Data)] }; m }
+/// XOR EAX,EAX. RET
+priv const SIMPLE: str = "31c0c3cccccccccc"
+
+test "a number or a pointer leads to code" {
+    provide { std.tasks.PoolTasks } {
+        assert say(named(SIMPLE))? == "3000-3002"
+        assert say(pointed(SIMPLE))? == "3000-3002"
+        // The reference comes from the values of the function too.
+        let m = named(SIMPLE)
+        m.references = []
+        assert say(m)? == "3000-3002"
+        let f = search(named(SIMPLE))?
+        assert [(s.at, s.from) for s in f.starts] == ([(0x3000u64, 0x1000u64)])
+        assert f.code.all { x => x.begin == 0x3000 }
+    }
+}
+
+test "an instruction that uses the number names no code" {
+    provide { std.tasks.PoolTasks } {
+        for (code, last) in [("81c100300000c3", 0x1006u64), ("ff2500300000", 0x1005), ("e8fb1f0000c3", 0x1005)] {
+            // ADD ECX,0x3000. JMP [0x3000]. CALL 0x3000
+            let m = named(SIMPLE)
+            m.memory[0] = (0x1000, code.clone())
+            m.functions = [(0x1000, last)]
+            assert say(m)? == ""
+        }
+        // MOV [EAX],0x3000 only stores it.
+        let m = named(SIMPLE)
+        m.memory[0] = (0x1000, "c70000300000c3")
+        m.functions = [(0x1000, 0x1006)]
+        assert say(m)? == "3000-3002"
+        // MOV [0x3000],EAX uses the place, and so nothing else that names it leads to code.
+        let m = named(SIMPLE)
+        m.references = [from(0x1000, 0x3000, .Write)]
+        assert say(m)? == ""
+        m.references = [from(0x1000, 0x3000, .Data), from(0x1005, 0x3000, .Read)]
+        assert say(m)? == ""
+        // Only the first reference to a place counts.
+        m.memory[0] = (0x1000, "81c100300000b800300000c3")
+        m.functions = [(0x1000, 0x100b)]
+        m.references = [from(0x1000, 0x3000, .Data), from(0x1006, 0x3000, .Data)]
+        assert say(m)? == ""
+        m.references = [from(0x1006, 0x3000, .Data)]
+        assert say(m)? == "3000-3002"
+    }
+}
+
+test "a plain number leads to no code and is no use of a place" {
+    provide { std.tasks.PoolTasks } {
+        let m = named(SIMPLE)
+        m.references = [analysis.Reference { source: .Number, ..from(0x1000, 0x3000, .Data) }]
+        assert say(m)? == ""
+        // Another reference counts as if it came first.
+        m.memory[0] = (0x1000, "81c100300000b800300000c3")
+        m.functions = [(0x1000, 0x100b)]
+        m.references = [analysis.Reference { source: .Number, ..from(0x1000, 0x3000, .Data) }, from(0x1006, 0x3000, .Data)]
+        assert say(m)? == "3000-3002"
+        // One into the middle of the code does not stop it. In the end it is gone, because it goes to no place that begins.
+        m.references = [analysis.Reference { source: .Number, ..from(0x1000, 0x3001, .Data) }, from(0x1006, 0x3000, .Data)]
+        assert say(m)? == "3000-3002"
+        let f = search(m)?
+        assert !(f.references.any { r => r.source is .Number })
+        m.references[0].source = .Analysis
+        assert say(m)? == ""
+    }
+}
+
+/// Why no code begins at 0x3000, or "code". `m.references` count too.
+priv fn ask(m: Made, runs_on: bool, known: Vec<(u64, u32)>, targets: Vec<u64>, items: Vec<analysis.data.Item>) -> str fails { ir.BadEnv, std.Malformed } {
+    let memory = image(m)?
+    let (l, k, s) = (Look.new(builtin.env()?, memory), Known.of(facts(m)), analysis.data.Sheet.new(memory))
+    for (at, length) in known { s.set_code(analysis.data.Code { at, length, falls: false }) }
+    for i in items { s.add(i) }
+    for r in m.references { if r.to is .Memory(to) { s.refer(r.kind, to) } }
+    k.add(m.references)
+    for at in targets { s.refer(.Data, at); k.add([from(0x1000, at, .Data)]) }
+    let .Some(r) = l.refusal(k, s, 0x3000, runs_on) else { return "code" }
+    let why = match r.why { .Zeros => "zeros", .Unreadable => "unreadable", .Jump => "jump", .Memory => "memory", .Item => "item", .Code => "code", .Target => "target", .Endless => "endless", .Short => "short" }
+    "$why ${hex(r.at)}"
+}
+priv fn plainly(code: str) -> str fails { ir.BadEnv, std.Malformed } { ask(named(code), false, [], [], [])? }
+
+test "what the bytes of code must be" {
+    assert plainly(SIMPLE)? == "code"
+    assert plainly("0000000000000000c3")? == "zeros 3000"
+    assert plainly("00000000000000c3c3")? == "code"
+    // Fewer than 8 bytes
+    assert plainly("31c0c3")? == "zeros 3000"
+    // UD2 is an end without a return, 0F 04 is nothing.
+    assert plainly("31c00f04cccccccc")? == "unreadable 3002"
+    // 4 equal instructions, and 5
+    assert plainly("90909090c3cccccc")? == "code"
+    assert plainly("9090909090c3cccc")? == "unreadable 3004"
+    assert plainly("909090904090c3cc")? == "code"
+    // 5 times MOV EAX,ECX, whose bytes are not all the same
+    assert plainly("8bc18bc18bc18bc18bc1c3")? == "code"
+    // JMP to the next instruction, which Ghidra allows only when it is not the way on: a conditional one is wrong.
+    assert plainly("7400c3cccccccccc")? == "jump 3000"
+    // Only one instruction
+    assert plainly("c3cccccccccccccc")? == "short 3000"
+    assert ask(named("c3cccccccccccccc"), true, [], [], [])? == "code"
+    // Unless it goes to a function
+    assert plainly("e9fbdfffffcccccc")? == "code"
+}
+
+test "code has to come to an end" {
+    // JMP to itself
+    assert plainly("ebfecccccccccccc")? == "endless 3000"
+    // JZ over a RET to a loop: one way with an end is enough.
+    assert plainly("7401c3ebfecccccc")? == "code"
+    // A call of a function counts as one, and so does a jump to a function.
+    assert plainly("e8fbdfffffebfecc")? == "code"
+    assert plainly("40e9fadfffffcccc")? == "code"
+    // Not if the function never returns.
+    let m = named("e8fbdfffffc3cccc")
+    assert ask(m, false, [], [], [])? == "code"
+    m.endless = [0x1000]
+    assert ask(m, false, [], [], [])? == "endless 3000"
+    // What stands behind such a call does not count.
+    m.memory[1].1 = "7407e8f9dfffff0f0440c3cc"
+    assert ask(m, false, [], [], [])? == "code"
+    // JZ, and behind it a jump to the next instruction, which is wrong. If the JZ goes to a function, Ghidra does not go on behind it, unless an earlier jump leads there.
+    assert plainly("74037400c3c3cccc")? == "jump 3002"
+    assert plainly("0f84fadfffff7400c3cccc")? == "code"
+    // But bytes there that are no instruction are still wrong.
+    assert plainly("0f84fadfffff0f04cc")? == "unreadable 3006"
+    assert plainly("75060f84f8dfffff7400c3cccc")? == "jump 3008"
+    // HLT is an end, but no return.
+    assert plainly("40f4cccccccccccc")? == "endless 3000"
+    // CALL [0x9000], where the program holds the address of the function that never returns. And a function that only jumps to it.
+    let m = named("ff1500900000c3cc")
+    m.memory.push((0x9000, "00100000"))
+    assert ask(m, false, [], [], [])? == "code"
+    m.endless = [0x1000]
+    assert ask(m, false, [], [], [])? == "endless 3000"
+    let p = facts(m)
+    p.functions.push(program.Function { entry: 0x2000, name: "g", body: [program.Span { first: 0x2000, last: 0x2004 }], thunk: .Some(0x1000) })
+    assert Known.of(p).endless.contains(0x2000)
+    // The memory ends before the code does.
+    assert plainly("7401c34041404140")? == "unreadable 3008"
+    // JMP EAX may go anywhere.
+    assert plainly("40ffe0cccccccccc")? == "code"
+}
+
+test "a jump leads on, and the code behind it only when something goes there" {
+    // JMP over 2 bytes that are no code
+    assert plainly("eb020f04c3cccccc")? == "code"
+    // JZ to such bytes
+    assert plainly("7401c30f04cccccc")? == "unreadable 3003"
+    // RET, and behind it the target of an earlier jump
+    assert plainly("740140c30f04cccc")? == "code"
+    assert plainly("740240c30f04cccc")? == "unreadable 3004"
+    // Back to the place right behind the first instruction
+    assert plainly("eb0241c374fcc3cc")? == "code"
+    // A jump into the middle of an instruction: JZ to the number of the MOV
+    assert plainly("7401b8000000c3c3cc")? == "target 3003"
+}
+
+test "what stands in the way of code" {
+    let m = named("31c04031c0c3cccccc")
+    assert ask(m, false, [], [], [analysis.data.Item { at: 0x3003, size: 1, what: .Undefined }])? == "item 3003"
+    assert ask(m, true, [], [], [analysis.data.Item { at: 0x3003, size: 1, what: .Undefined }])? == "item 3003"
+    // Only a pointer in data may lead into known code.
+    assert ask(m, false, [(0x3002, 1)], [], [])? == "code 3002"
+    assert ask(m, true, [(0x3002, 1)], [], [])? == "code"
+    // A reference to the middle of an instruction. To the start of one only a pointer in data does not mind.
+    assert ask(m, true, [], [0x3001], [])? == "target 3001"
+    assert ask(m, false, [], [0x3002], [])? == "target 3002"
+    assert ask(m, true, [], [0x3002], [])? == "code"
+    assert ask(m, false, [], [0x3000], [])? == "code"
+    // A plain number is no such reference, but it hides none either.
+    let number = analysis.Reference { source: .Number, ..from(0x1000, 0x3001, .Data) }
+    m.references = [number]
+    assert ask(m, true, [], [], [])? == "code"
+    m.references = [from(0x1000, 0x3001, .Data), number]
+    assert ask(m, true, [], [], [])? == "target 3001"
+    m.references = [number, from(0x1000, 0x3001, .Data)]
+    assert ask(m, true, [], [], [])? == "target 3001"
+    m.references = [number]
+    m.memory.push((0x8000, "01300000"))
+    assert ask(m, true, [], [], [analysis.data.Item { at: 0x8000, size: 4, what: .Pointer }])? == "target 3001"
+    // The code of the game at 00206080, entered one byte too late. In the end it jumps back to 0x2fff, and that instruction holds the first one. The start of an
+    // instruction is no middle of another one.
+    let m = named(SIMPLE)
+    m.memory[1] = (0x2fff, "39501072078bc88b4008eb038b400c85c075edc3")
+    assert ask(m, true, [], [0x3000], [])? == "code"
+}
+
+test "code stands only in memory for code" {
+    provide { std.tasks.PoolTasks } {
+        let m = named(SIMPLE)
+        m.plain_from = 0x3000
+        assert ask(m, false, [], [], [])? == "memory 3000"
+        assert say(m)? == ""
+        // CALL [0x9000] where the known code there goes on from this one: the place of a pointer to a library has no code.
+        let m = Made { memory: [(0x1000, "c3"), (0x3000, "40ff1500900000c3"), (0x9000, "00000000")], functions: [(0x1000, 0x1000)] }
+        assert ask(m, true, [], [], [])? == "code"
+        let memory = image(m)?
+        let (l, k, s) = (Look.new(builtin.env()?, memory), Known.of(facts(m)), analysis.data.Sheet.new(memory))
+        k.add([from(0x3001, 0x9000, .Read), from(0x3001, 0x1000, .Data)])
+        assert l.refusal(k, s, 0x3000, true) == .Some(Refusal { at: 0x3001, why: .Memory })
+        // Ghidra asks only about memory that can be read.
+        for b in mut k.blocks { b.read = false }
+        k.blocks[1].execute = true
+        assert l.refusal(k, s, 0x3000, true) is .None
+        // JMP [0x9000] is the same.
+        let m = named("40ff2500900000cc")
+        m.memory.push((0x9000, "00000000"))
+        m.references = [from(0x3001, 0x9000, .Read)]
+        assert ask(m, true, [], [], [])? == "memory 3001"
+        // MOV EBX,0x9000. JMP EBX: the value leads to memory for data.
+        let m = named("bb00900000ffe3cc")
+        m.memory.push((0x9000, SIMPLE.clone()))
+        assert say(m)? == "3000-3006"
+    }
+}
+
+test "code goes on until something stands in the way" {
+    provide { std.tasks.PoolTasks } {
+        // INC EAX. JZ 0x3006. RET. -. INC ECX. CALL 0x3010. RET, and INC EDX. RET at 0x3010
+        let m = named("407403c3cccc41e804000000c3cccccc42c3")
+        assert say(m)? == "3000-3003 3006-300c 3010-3011"
+        // It runs into code of a function, when a pointer leads there.
+        let m = pointed("40404040c3cccccc")
+        m.functions.push((0x3002, 0x3004))
+        assert say(m)? == "3000-3001"
+        // The last byte of an instruction counts too: MOV EAX,number, with a function at its number
+        let m = pointed("40b831c0c3ccc3cc")
+        m.functions.push((0x3002, 0x3004))
+        assert say(m)? == "3000-3000"
+        // A jump to a function is a call and a return, and behind a call that does not come back is no code.
+        let m = named("40e9fadfffffcccc")
+        assert say(m)? == "3000-3005!"
+        let m = pointed("40e8fadfffff40c3")
+        assert say(m)? == "3000-3007"
+        let m = named("7406e8f9dfffffcc40c3cccc")
+        m.endless = [0x1000]
+        assert say(m)? == "3000-3006! 3008-3009"
+    }
+}
+
+/// What is laid from 0x3000 on, when it is certain that code begins there.
+priv fn laid(code: str) -> str fails { ir.BadEnv, std.Malformed } {
+    let m = named(code)
+    let memory = image(m)?
+    let (l, s) = (Look.new(builtin.env()?, memory), analysis.data.Sheet.new(memory))
+    std.text.join([hex(x.at) for x in l.lay(Known.of(facts(m)), mut s, [0x3000])], " ")
+}
+
+test "the first way has the bytes that two ways need" {
+    // JZ 0x3006. JNZ 0x3005. RET, and B8 40 40 40 40 C3: MOV EAX,number and RET from 0x3005 on, or INC EAX and RET from 0x3006 on. The lower address comes first.
+    assert laid("74047501c3b840404040c3")? == "3000 3002 3004 3005 300a"
+    // CALL 0x300a. JMP 0x300b, and the same bytes at 0x300a. The jump behind the call comes before the place that is called.
+    assert laid("e805000000eb04ccccccb840404040c3")? == "3000 3005 300b 300c 300d 300e 300f"
+    // JZ 0x3008. CALL 0x300a. MOV EAX,number at 0x3007 behind the call: the jump into it comes first.
+    assert laid("7406e803000000b840c3c3cc")? == "3000 3002 3008 3009 300a"
+}
+
+test "so many equal instructions are no code any more" {
+    // INC ECX, so many NOP and RET, when it is certain that code begins there
+    for (count, last) in [(16u64, 0x3010u64), (17, 0x3010), (20, 0x3010)] {
+        let bytes: str = "41"
+        for _ in 0..count { bytes.push("90") }
+        bytes.push("c3")
+        let memory = image(named(bytes))?
+        let (l, s) = (Look.new(builtin.env()?, memory), analysis.data.Sheet.new(memory))
+        let laid = l.lay(Known.of(facts(named(bytes))), mut s, [0x3000])
+        assert laid[laid.len() - 1].at == (if count == 16 { last + 1 } else { last })
+    }
+}
+
+test "the first instruction is not one of the equal ones" {
+    let nops: str = ""
+    for _ in 0..17 { nops.push("90") }
+    assert laid("${nops}c3")?.ends_with(" 3010 3011")
+    assert laid("90${nops}c3")?.ends_with(" 3010")
+}
+
+test "a run of pointers is looked at before the next one" {
+    provide { std.tasks.PoolTasks } {
+        // The code at 0x3000 is behind the first run. Without it the bytes in it, which are two addresses, would be a run themselves: MOV EAX,0x3020 twice.
+        let m = Made { memory: [(0x1000, "31c0c3"), (0x2000, "0030000000300000"), (0x3000, "404040b820300000bb20300000c3cccc")], functions: [(0x1000, 0x1002)], references: [from(0x1000, 0x1000, .Data)] }
+        let f = search(m)?
+        assert said(f) == "3000-300d"
+        assert [i.at for i in f.data.items] == ([0x2000u64, 0x2004])
+    }
+}
+
+test "new code leads to more data and more code" {
+    provide { std.tasks.PoolTasks } {
+        // 0x3000 names a text at 0x4000 and code at 0x5000: PUSH 0x4000. PUSH 0x5000. RET
+        let m = named("68004000006800500000c3")
+        m.memory.push((0x4000, "68656c6c6f00"))
+        m.memory.push((0x5000, SIMPLE.clone()))
+        let f = search(m)?
+        assert said(f) == "3000-300a 5000-5002"
+        assert [(i.at, i.size) for i in f.data.items] == ([(0x4000u64, 6u32)])
+        assert f.references.any { r => r.from == 0x3005 && r.to == .Memory(0x5000) }
+    }
+}
+
+test "a text is no code, but a pointer gives way to code" {
+    provide { std.tasks.PoolTasks } {
+        // "PXXXX", which is PUSH EAX and four times POP EAX, and a RET that is not in the text
+        let m = named("5058585858005058c3cccccc")
+        m.references = [from(0x1000, 0x3000, .Data)]
+        assert say(m)? == ""
+        // PUSH EAX. XOR [EAX],AL ... the bytes 50 30 00 00 are the address 0x3050 too.
+        let m = named("50300000c3c3cccc")
+        m.memory.push((0x3050, "01020304"))
+        let f = search(m)?
+        assert said(f) == "3000-3005"
+        assert f.data.items.is_empty()
+    }
+}
+
+test "a jump goes where the values lead" {
+    provide { std.tasks.PoolTasks } {
+        // MOV EBX,0x3010. JMP EBX, and code there
+        let m = named("bb10300000ffe3ccccccccccccccccccc3cccccc")
+        let f = search(m)?
+        assert said(f) == "3000-3006 3010-3010"
+        // A function jumps through EBX. Code outside comes into it with another value, and the jump gets a second target. A third one gives code but no reference.
+        let m = Made { memory: [(0x1000, "bb00300000eb09ccccccccccccccccccffe3"), (0x3000, "bb20300000e906e0ffff"), (0x3020, "bb40300000e9e6dfffff"), (0x3040, "c3")], functions: [(0x1000, 0x1006)] }
+        let p = facts(m)
+        p.functions[0].body.push(program.Span { first: 0x1010, last: 0x1011 })
+        let (env, memory) = (builtin.env()?, image(m)?)
+        let f = find(Given { env, memory, loaded: [], program: move p, code: [(0x1000, 5), (0x1005, 2), (0x1010, 2)], switches: [], jumps: Map.new() })?
+        assert said(f) == "3000-3009 3020-3029 3040-3040"
+        assert [(r.to, r.primary) for r in f.references if r.from == 0x1010] == ([(analysis.Reference.Target.Memory(0x3000), true), (analysis.Reference.Target.Memory(0x3020), false)])
+    }
+}
+
+test "the table of a switch in no function" {
+    provide { std.tasks.PoolTasks } {
+        // The switch of the game at 000110bc, with its function and its table at other places: MOV EAX,[ESP+4]. ADD EAX,3. CMP EAX,3. JA. JMP [EAX*4 + 0x3038]
+        let code = "8b44240483c00383f8037723ff248538300000d905b8212e00c3d905b4212e00c3d905b0212e00c3d905ac212e00c3d905a8212e00c3cccc28300000213000001a30000013300000"
+        let m = named(code)
+        let f = search(m)?
+        assert f.failed.is_empty()
+        assert said(f) == "3000-3035"
+        assert f.tables.len() == 1 && f.tables[0].at == 0x300c
+        assert [r.to for r in f.references if r.kind == .Flow(.ComputedJump)] == ([analysis.Reference.Target.Memory(0x3028), .Memory(0x3021), .Memory(0x301a), .Memory(0x3013)])
+        assert f.data.items.filter({ i => i.at >= 0x3038 && i.constant && i.what is .Pointer }).len() == 4
+        // The first case goes back to one more switch of this kind at 0x2f00. It is known only when the code of the case is.
+        let m = named(code.replace("38300000d905b8212e00c3", "38300000e9e8feffffcccc"))
+        let other = (0x2f00u64, code.replace("ff248538300000", "ff2485382f0000").replace("28300000213000001a30000013300000", "282f0000212f00001a2f0000132f0000"))
+        m.memory = [m.memory[0].clone(), other, m.memory[1].clone()]
+        let f = search(m)?
+        assert f.failed.is_empty()
+        assert [t.at for t in f.tables] == [0x2f0cu64, 0x300c]
+    }
+}
+
+/// The addresses and sizes of the data.
+priv fn items(f: Found) -> Vec<(u64, u32)> { [(i.at, i.size) for i in f.data.items] }
+/// Where the references of an instruction go.
+priv fn ways(f: Found, at: u64) -> Vec<analysis.Reference.Target> { [r.to for r in f.references if r.from == at] }
+
+test "a jump that is given leads to code, and a call to a place that something uses makes no text" {
+    provide { std.tasks.PoolTasks } {
+        // JMP 0x3000 out of a function
+        let m = named(SIMPLE)
+        m.memory[0] = (0x1000, "e9fb1f0000")
+        m.functions = [(0x1000, 0x1004)]
+        m.references = [from(0x1000, 0x3000, .Flow(.Jump))]
+        assert say(m)? == "3000-3002"
+        // MOV EAX,[0x9000]. CALL 0x9000, and letters there
+        let m = Made { memory: [(0x1000, "a100900000e8f67f0000c3"), (0x9000, "68656c6c6f00")], functions: [(0x1000, 0x100a)], references: [from(0x1005, 0x9000, .Flow(.Call))] }
+        assert items(search(m)?) == ([(0x9000u64, 4u32)])
+        // CALL EAX. MOV EAX,0x9000. Only the first reference to a place counts, and a call is no reason to look for a text.
+        let m = Made { memory: [(0x1000, "ffd0b800900000c3"), (0x9000, "68656c6c6f00")], functions: [(0x1000, 0x1007)], references: [from(0x1000, 0x9000, .Data), from(0x1002, 0x9000, .Data)] }
+        assert items(search(m)?).is_empty()
+        let _ = m.references.remove(0)?
+        assert items(search(m)?) == ([(0x9000u64, 6u32)])
+    }
+}
+
+test "code is laid in the order of its addresses" {
+    provide { std.tasks.PoolTasks } {
+        // JMP 0x3011 at 0x3000, and at 0x3010 MOV EAX,number, which has 0x3011 in it. 0x3010 is named first.
+        let code = "eb0fccccccccccccccccccccccccccccb840404040c3"
+        let m = named(code)
+        m.memory[0] = (0x1000, "b810300000b800300000c3")
+        m.functions = [(0x1000, 0x100a)]
+        m.references = [from(0x1000, 0x3010, .Data), from(0x1005, 0x3000, .Data)]
+        assert say(m)? == "3000-3001 3011-3015"
+        let m = pointed(code)
+        m.memory[2].1 = "1030000000300000"
+        assert say(m)? == "3000-3001 3011-3015"
+    }
+}
+
+test "one beginning, however many places lead to it" {
+    provide { std.tasks.PoolTasks } {
+        // A number, and a pointer that a number names: MOV EAX,0x3000. MOV EAX,0x8000. RET
+        let m = Made { memory: [(0x1000, "b800300000b800800000c3"), (0x3000, SIMPLE), (0x8000, "00300000")], functions: [(0x1000, 0x100a)] }
+        m.references = [from(0x1000, 0x3000, .Data), from(0x1005, 0x8000, .Data)]
+        assert [(s.at, s.from) for s in search(m)?.starts] == ([(0x3000u64, 0x1000u64)])
+        // Two pointers. The first one by address counts, not the one that is named first.
+        m.memory[0].1 = "b804800000b800800000c3"
+        m.memory[2].1 = "0030000000300000"
+        m.references = [from(0x1000, 0x8004, .Data), from(0x1005, 0x8000, .Data)]
+        assert [(s.at, s.from) for s in search(m)?.starts] == ([(0x3000u64, 0x8000u64)])
+    }
+}
+
+test "pointers take the place of bytes that something uses" {
+    provide { std.tasks.PoolTasks } {
+        // MOV EAX,[0x8002]
+        let m = pointed(SIMPLE)
+        m.memory[0].1 = "a102800000c3"
+        m.functions = [(0x1000, 0x1005)]
+        assert items(search(m)?) == ([(0x8000u64, 4u32), (0x8004, 4)])
+    }
+}
+
+test "what code outside functions refers to and uses counts for data" {
+    provide { std.tasks.PoolTasks } {
+        // MOV EAX,0x4002. MOV EAX,0x4000. RET. A text with a reference into it is none.
+        let m = named("b802400000b800400000c3")
+        m.memory.push((0x4000, "68656c6c6f00"))
+        assert items(search(m)?).is_empty()
+        // MOV EAX,0x5001. XOR EAX,EAX. PUSH 0x5000. RET. The plain number goes into the code at 0x5000 and does not stop it.
+        let m = named("b80150000031c06800500000c3")
+        m.memory.push((0x5000, SIMPLE))
+        assert say(m)? == "3000-300c 5000-5002"
+        // MOV EAX,[0x4000]
+        let m = named("a100400000c3cccc")
+        m.memory.push((0x4000, "01020304"))
+        let f = search(m)?
+        assert items(f) == ([(0x4000u64, 4u32)])
+        assert [(a.from, a.at) for a in f.accesses] == ([(0x3000u64, 0x4000u64)])
+        // INC EAX. JMP 0x1001 into a function that reads there. It is still one access.
+        let m = pointed("40e9fbdfffffcccc")
+        m.memory[0].1 = "90a100400000c3"
+        m.functions = [(0x1000, 0x1006)]
+        m.memory.push((0x4000, "01020304"))
+        let f = search(m)?
+        assert said(f) == "3000-3005"
+        assert [(a.from, a.at) for a in f.accesses] == ([(0x1001u64, 0x4000u64)])
+    }
+}
+
+/// MOV EBX,0x5000 and the switch of the test above at 0x3005. Its first case at 0x3018 is MOV EAX,[EBX]. RET
+priv const USING: str = "bb005000008b44240483c00383f8037723ff24853d3000008b03c390909090d905b4212e00c3d905b0212e00c3d905ac212e00c3d905a8212e00c3cccc2d300000263000001f30000018300000"
+
+test "values come from where the code begins" {
+    provide { std.tasks.PoolTasks } {
+        let used: [(u64, str); 1] = [(0x5000, "0102030405060708")]
+        // Into the case of a switch
+        let m = named(USING)
+        m.memory.push(used[0].clone())
+        assert ways(search(m)?, 0x3018) == [analysis.Reference.Target.Memory(0x5000)]
+        // Also when the case has a name of its own and comes before the switch: at 0x2f00.
+        let m = named(USING.replace("1f30000018300000", "1f300000002f0000"))
+        m.memory = [(0x1000, "b8002f0000b800300000c3"), (0x2f00, "8b03c3cccccccccc"), m.memory[1].clone(), used[0].clone()]
+        m.functions = [(0x1000, 0x100a)]
+        m.references = [from(0x1000, 0x2f00, .Data), from(0x1005, 0x3000, .Data)]
+        assert ways(search(m)?, 0x2f00) == [analysis.Reference.Target.Memory(0x5000)]
+        // MOV EAX,0x8000. MOV ECX,0x3005. JMP ECX. The jump leads into the code to which the pointer at 0x8000 goes: MOV EBX,0x5000 and MOV EAX,[EBX] at 0x3005.
+        let m = Made { memory: [(0x1000, "b800800000b905300000ffe1"), (0x3000, "bb005000008b03c3cc"), used[0].clone(), (0x8000, "00300000")], functions: [(0x1000, 0x100b)] }
+        assert ways(search(m)?, 0x3005) == [analysis.Reference.Target.Memory(0x5000)]
+        // Two ways to 0x3000, with 0x5000 and 0x5004 in EBX. The first one counts.
+        let m = Made { memory: [(0x1000, "b8002f0000b8102f0000c3"), (0x2f00, "bb00500000e9f6000000ccccccccccccbb04500000e9e6000000"), (0x3000, "8b03c3cccccccccc"), used[0].clone()], functions: [(0x1000, 0x100a)] }
+        m.references = [from(0x1000, 0x2f00, .Data), from(0x1005, 0x2f10, .Data)]
+        assert ways(search(m)?, 0x3000) == [analysis.Reference.Target.Memory(0x5000)]
+        // MOV EBX,0x3020. JMP 0x1000, which is a function: a call and a return. Its JMP EBX gets no target from here.
+        let far: str = "bb20300000e9f6dfffff"
+        for _ in 0..22 { far.push("cc") }
+        far.push("c3")
+        let m = Made { memory: [(0x1000, "90ffe3"), (0x3000, far)], functions: [(0x1000, 0x1002)], references: [from(0x1000, 0x3000, .Data)] }
+        let f = search(m)?
+        assert said(f) == "3000-3009!"
+        assert ways(f, 0x1001).is_empty()
+    }
+}
+
+test "two ways to one switch find its table once" {
+    provide { std.tasks.PoolTasks } {
+        // JMP 0x3000 at 0x2f00 and at 0x2f10
+        let m = Made { memory: [(0x1000, "b8002f0000b8102f0000c3"), (0x2f00, "e9fb000000cccccccccccccccccccccce9eb000000cccccc"), (0x3000, USING)], functions: [(0x1000, 0x100a)] }
+        m.references = [from(0x1000, 0x2f00, .Data), from(0x1005, 0x2f10, .Data)]
+        let f = search(m)?
+        assert [t.at for t in f.tables] == [0x3011u64]
+        assert f.references.filter({ r => r.kind == .Flow(.ComputedJump) }).len() == 4
+    }
+}
+
+test "the order of what is found" {
+    provide { std.tasks.PoolTasks } {
+        // The function is behind the code, and the engine looks for a table all the same.
+        let m = Made { memory: [(0x3000, USING), (0x4000, "b800300000c3")], functions: [(0x4000, 0x4005)], references: [from(0x4000, 0x3000, .Data)] }
+        let f = search(m)?
+        assert f.tables.len() == 1
+        assert f.references[f.references.len() - 1].from == 0x4000
+        // PUSH 0x3000. MOV ECX,0x3100. JMP ECX. Both places have PUSH 0x5000. RET, and the first one by address is the one that leads to 0x5000.
+        let m = Made { memory: [(0x1000, "6800300000b900310000ffe1"), (0x3000, "6800500000c3cccc"), (0x3100, "6800500000c3cccc"), (0x5000, SIMPLE)], functions: [(0x1000, 0x100b)] }
+        let f = search(m)?
+        assert said(f) == "3000-3005 3100-3105 5000-5002"
+        assert [(s.at, s.from) for s in f.starts] == ([(0x3000u64, 0x1000u64), (0x5000, 0x3000)])
+    }
+}
+
+test "what is known about functions counts" {
+    provide { std.tasks.PoolTasks } {
+        // CALL 0x1010, which never returns, and code that is in no function behind it. No instruction runs into that code, so the pointer at 0x8000 to it is one.
+        let m = Made { memory: [(0x1000, "e80b000000c3ccccccccccccccccccccebfeccccccccccccccccccccccccccccb800800000c3"), (0x8000, "05100000")] }
+        m.functions = [(0x1000, 0x1004), (0x1010, 0x1011), (0x1020, 0x1025)]
+        m.references = [from(0x1000, 0x1005, .Flow(.Jump)), from(0x1020, 0x8000, .Data)]
+        let (env, memory, p) = (builtin.env()?, image(m)?, facts(m))
+        p.flows = [(0x1000, .CallReturn)]
+        let code = code_of(m, env, memory)?
+        // A switch reads two numbers, which are the places where it goes.
+        memory.sections.push(listing.Section { start: 0x9000, size: 8, data: std.enc.hex_decode_vec("1010000020100000")? })
+        let s = analysis.data.Switch { at: 0x1000, to: [0x1010, 0x1020], reads: [(0x9000, 4, 2)] }
+        let g = Given { env, memory, loaded: [], program: p, code, switches: [s], jumps: Map.new() }
+        g.inside = .Some(inside(g).with(m.references))
+        let f = find(g)?
+        assert said(f) == "1005-1005"
+        assert [(i.at, i.constant) for i in f.data.items] == ([(0x8000u64, false), (0x9000, true), (0x9004, true)])
+    }
+}
+
+test "a run of pointers begins right behind another one" {
+    provide { std.tasks.PoolTasks } {
+        // Something refers to the third pointer.
+        let m = pointed(SIMPLE)
+        m.memory[2].1 = "00300000003000000030000000300000"
+        m.plain_from = 0x8000
+        m.references.push(from(0x1000, 0x8008, .Flow(.Jump)))
+        assert items(search(m)?) == ([(0x8000u64, 4u32), (0x8004, 4), (0x8008, 4), (0x800c, 4)])
+    }
+}

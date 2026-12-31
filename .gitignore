@@ -1,0 +1,12 @@
+# Reference output, game files and copies of them
+/ref/
+
+# Build output
+target/
+.blood/
+/tools/bin/
+.audit/
+.DS_Store
+__pycache__/
+/.claude/worktrees/
+/settings.json

@@ -1,0 +1,48 @@
+/// Files as an agent names them: a leading `~` is the home folder, and a failure says which path.
+namespace kit.files
+
+pub fn read(path: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let bytes = std.sys.Fs.read(kit.path.expand_home(path)) catch { std.sys.IoError { kind, .. } => fail kit.problem("cannot read $path: ${kind.message()}") }
+    std.bytes.Bytes.from_vec(move bytes)
+}
+
+/// The text of a file. Bytes that are no UTF-8 become the replacement character.
+pub fn read_text(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    std.text.from_utf8_lossy(read(path)?)
+}
+
+/// Writes a file in one step and makes its folder. It does not flush the disk, which `std.sys.Fs.write` does.
+pub fn write(path: str, bytes: [u8]) needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let target = kit.path.expand_home(path)
+    try {
+        std.sys.Fs.make_dir_all(kit.path.parent(target))?
+        std.sys.Fs.write_atomic(target, bytes)?
+    } catch { std.sys.IoError { kind, .. } => fail kit.problem("cannot write $path: ${kind.message()}") }
+}
+
+/// Writes a program in one step. A program that runs keeps its old file, except on Windows, which refuses the step.
+pub fn write_program(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o755)?
+    std.sys.AtomicFile.write_all(file, bytes) catch { problem => { std.sys.AtomicFile.abort(move file); fail problem } }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+/// The names in a folder, sorted.
+pub fn names(folder: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let entries = std.sys.Fs.list(kit.path.expand_home(folder)) catch { std.sys.IoError { path, kind } => fail kit.problem("cannot list $path: ${kind.message()}") }
+    let names = [entry.name.clone() for entry in entries]
+    names.sort()
+    names
+}
+
+/// Every file below a folder whose name ends with `ending`, sorted by its bytes: `B.log` comes before `a.log`.
+pub fn below(folder: str, ending: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let root = kit.path.expand_home(folder)
+    let entries = std.fs_ops.walk_dir(root) catch { std.sys.IoError { path, kind } => fail kit.problem("cannot list $path: ${kind.message()}") }
+    let found: Vec<str> = []
+    for entry in entries {
+        if !entry.is_dir && entry.path.ends_with(ending) { found.push(entry.path.clone()) }
+    }
+    found.sort()
+    found
+}

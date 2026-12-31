@@ -1,0 +1,205 @@
+namespace commands.code
+
+/// .text at 0x11000 (0x100 bytes) and .data at 0x12000 (0x40 bytes, 0x30 of them stored):
+///   11000  mov eax,[0x12000]; push eax; call 0x11020; add esp,4; ret
+///   11020  mov eax,[esp+4]; add eax,eax; ret
+///   11030  jmp 0x11020
+///   11040  push 0x12010; ret      in no function
+///   12000  the address of 12010, where "Hud\n" stands. At 12020 is "Lamp".
+priv fn game_file() -> Vec<u8> fails { std.Malformed } {
+    let d = Vec.filled<u8>(0x700, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    for (at, v) in [(0x104u64, 0x10000u32), (0x108, 0x500), (0x10C, 0x4000), (0x110, 0x178), (0x118, 0x10178), (0x11C, 2), (0x120, 0x10380), (0x128, 0x11000 ^ 0xA8FC_57AB), (0x158, 0x11080 ^ 0x5B6D_40B6), (0x178, 0x1D0)] { d.put_u32_le(at, v) }
+    let sections = [[0x6u32, 0x11000, 0x100, 0x500, 0x100, 0x10480], [0x1u32, 0x12000, 0x40, 0x600, 0x30, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { d.put_u32_le(0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.data\0", 0, 12)
+    d.put_u32_le(0x580, 0x8000_00BD)
+    for x in [(0x500u64, "a10020010050e81500000083c404c3"), (0x520, "8b44240401c0c3"), (0x530, "ebee"), (0x540, "6810200100c3"), (0x600, "10200100"), (0x610, "4875640a00"), (0x620, "4c616d7000")] { let bytes = std.enc.hex_decode_vec(x.1)?; for i in 0..bytes.len() { d[x.0 + i] = bytes[i] } }
+    d
+}
+priv const SYMBOLS: str = "address\tkind\tsize\tname\ttier\tevidence\n0x00011000\tfunction\t15\ttick\tsdk\tx\n0x00011020\tfunction\t7\tDouble\tstring\tstring:0x1\n0x00011030\tfunction\t2\tFUN_00011030\tauto\t\n0x00012000\tdata\t4\tg_Hud\tsdk\tx\n"
+priv const LIBRARY: str = "address\tkind\tvalue\tsource\n0x00011020\tsignature\tint __cdecl(int n)\tx\n"
+priv const TYPES: str = "name\tid\tdefinition\tsource\nint\t0x99\tint 4\tx\n"
+
+priv const INSTRUCTIONS: str = "00011000\t5\ta\tNONE\tft=.\tlen=.\n00011005\t1\ta\tNONE\tft=.\tlen=.\n00011006\t5\ta\tNONE\tft=.\tlen=.\n0001100b\t3\ta\tNONE\tft=.\tlen=.\n0001100e\t1\ta\tNONE\tft=.\tlen=.\n00011020\t4\ta\tNONE\tft=.\tlen=.\n00011024\t2\ta\tNONE\tft=.\tlen=.\n00011026\t1\ta\tNONE\tft=.\tlen=.\n00011030\t2\ta\tNONE\tft=.\tlen=.\n00011040\t5\ta\tNONE\tft=.\tlen=.\n00011045\t1\ta\tNONE\tft=.\tlen=.\n"
+priv const REFERENCES: str = "00011000\t00012000\t1\tREAD\tDEFAULT\tprimary\t-\n00011000\t00012020\t1\tDATA\tANALYSIS\t-\toffset=-4\n00011006\t00011020\t0\tUNCONDITIONAL_CALL\tDEFAULT\tprimary\t-\n0001100b\tEXTERNAL:00000001\t-1\tCOMPUTED_CALL\tANALYSIS\t-\t-\n00011020\tStack[0x4]\t1\tREAD\tANALYSIS\tprimary\t-\n00011024\tStack[-0x8]\t0\tWRITE\tANALYSIS\tprimary\t-\n00011030\t00011020\t0\tUNCONDITIONAL_JUMP\tDEFAULT\tprimary\t-\n00011040\t00012010\t0\tDATA\tANALYSIS\tprimary\t-\n00012000\t00012010\t0\tDATA\tDEFAULT\tprimary\t-\n"
+priv fn function_row(at: str, thunk: str) -> str { "$at\tn\tGlobal\tDEFAULT\t-\t$thunk${std.text.join(["\t" for _ in 0..11], "")}\n" }
+
+/// The files of the game, and a folder /m0 with Ghidra's tables for it.
+priv fn write_game() needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, project.Failed } {
+    for folder in ["/t", "/m0"] { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write("/g.xbe", game_file()?)?
+    std.sys.write_text("/s.txt", SYMBOLS)?
+    std.sys.write_text("/t/xbsymdb.tsv", "address\tlibrary\tname\tsource\n")?
+    std.sys.write_text("/t/library.tsv", LIBRARY)?
+    std.sys.write_text("/t/types.tsv", TYPES)?
+    let s = project.Sources.read(game_file()?, "g", project.Texts { symbols: project.Text { path: "s", text: SYMBOLS.clone() }, library: project.Text { path: "l", text: LIBRARY.clone() }, types: project.Text { path: "t", text: TYPES.clone() } })?
+    std.sys.Fs.write("/m0/program.txt", program.write(s.project([], project.Cache.off(""))?.program()).into_vec())?
+    std.sys.write_text("/m0/functions.tsv", "${function_row("00011000", "-")}${function_row("00011020", "-")}${function_row("00011030", "00011020")}${function_row("EXTERNAL:00000001", "-")}")?
+    std.sys.write_text("/m0/instructions.tsv", INSTRUCTIONS)?
+    std.sys.write_text("/m0/references.tsv", REFERENCES)?
+    std.sys.write_text("/m0/strings.tsv", "00012010\t5\tstring\tHud\\n\n")?
+}
+priv fn env(facts: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HEMO_GAME", "/g.xbe"), ("HEMO_SYMBOLS", "/s.txt"), ("HEMO_TABLES", "/t"), ("HEMO_FACTS", facts.clone())])? }
+
+/// The answer to a command with its parameters by name. A flag has the text "".
+priv fn ask(name: str, given: Vec<(str, str)>, json: bool = false) -> commands.Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { commands.Refused } {
+    let table = all()
+    let .Some(k) = table.find_index({ c => c.name == name }) else { fail commands.Refused { why: "no command $name" } }
+    let a = commands.Args.new()
+    a.json = json
+    for p in table[k].params {
+        let texts = [t.1.clone() for t in given if t.0 == p.name]
+        if !texts.is_empty() { a.put(p, texts)? }
+    }
+    let g = commands.Game.load(commands.Files.find("/", commands.Given {})?, table[k].reads(a))?
+    g.find_facts(table[k].reads(a), project.Cache { folder: "/cache", build: "a" })
+    let run = table[k].answer
+    let out = run(g, a)
+    out.close()
+    out.clone()
+}
+priv fn text(a: commands.Answer) -> str { std.text.from_utf8_lossy(a.out) }
+
+test "dis prints a function, some bytes or what is around an instruction" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        assert text(ask("dis", [("at", "Double")])?) == "0x00011020 Double 7 bytes, 3 instructions\n00011020  MOV EAX,dword ptr [ESP + 0x4]\n00011024  ADD EAX,EAX\n00011026  RET\n"
+        assert text(ask("dis", [("at", "0x11031"), ("bytes", "")])?) == "0x00011030 FUN_00011030 2 bytes, 1 instruction, with 0x00011031 in it\n00011030  ebee  JMP 0x00011020\n"
+        // Code in no function, code that nobody knows, and another function.
+        assert text(ask("dis", [("at", "0x11040"), ("around", "1")])?) == "0x00011040 8 bytes, 3 instructions, in no function\n00011030  JMP 0x00011020  ; in FUN_00011030\n00011040  PUSH 0x12010  ; in no function\n00011045  RET  ; in no function\n"
+        assert text(ask("dis", [("at", "0x11026"), ("len", "3")])?).ends_with(", in Double\n00011026  RET\n00011027  ADD byte ptr [EAX],AL  ; not known as code\n")
+        let j = std.json.Value.parse(text(ask("dis", [("at", "0x11045"), ("len", "1")], true)?).trim())?
+        assert j.encode() == r#"{"at":"0x11045","function":null,"name":null,"size":1,"instructions":[{"address":"0x00011045","text":"RET","mark":"in no function"}]}"#
+    }
+}
+
+test "dis says why it has no answer" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        let a = ask("dis", [("at", "0x11040"), ("at", "0x11050"), ("at", "0x11030")])?
+        assert a.code == commands.NOT_FOUND && a.errors.len() == 2 && text(a).starts_with("0x00011030 ")
+        assert a.errors[0].contains("use --len or --around") && !a.errors[1].contains("--len")
+        assert ask("dis", [("at", "0x11001"), ("around", "1")])?.errors[0].contains("inside the instruction at 0x00011000")
+        assert ask("dis", [("at", "0x110F0"), ("around", "1")])?.errors[0].contains("--len 16")
+        // The memory ends after 12 of 16 bytes: what is there is printed.
+        let cut = ask("dis", [("at", "0x12034"), ("len", "16")])?
+        assert cut.code == commands.NOT_FOUND && text(cut).lines().len() == 7 && cut.errors[0].contains("00012040")
+        assert text(ask("dis", [("at", "0x12034"), ("len", "${std.u64.MAX}")])?) == text(cut)
+        assert ask("dis", [("at", "0x11000"), ("len", "0")])?.code == commands.REFUSED && ask("dis", [("at", "0x11000"), ("len", "1"), ("around", "1")])?.code == commands.REFUSED
+    }
+}
+
+test "refs prints who refers to an address, and what one refers to" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        assert text(ask("refs", [("at", "Double"), ("at", "0x12010"), ("at", "0x11008")])?) == "0x00011020 Double 2\n  00011006  call  tick\n  00011030  jump  FUN_00011030\n0x00012010 DAT_00012010 2\n  00011040  data  -\n  00012000  data  -\n0x00011008 - 0\n"
+        assert text(ask("refs", [("at", "0x11000"), ("at", "0x1100B"), ("at", "0x11024"), ("from", "")])?) == "0x00011000 tick 2\n  00012000  read  g_Hud\n  00012020  data  -\n0x0001100B - 1\n  EXTERNAL:00000001  computed-call  ${xbe.KERNEL[0xBD]}\n0x00011024 - 1\n  Stack[-0x8]  write  -\n"
+        // The names are the same when hemo finds the facts itself. A text of 3 letters is none.
+        for facts in ["/m0", ""] {
+            let own = provide { std.sys.Env.Fixed(env(facts)?) } { ask("refs", [("at", "0x12010"), ("at", "0x11040"), ("at", "0x12000"), ("at", "0x12008")])? }
+            let first = [l.clone() for l in text(own).lines() if l.starts_with("0x")]
+            assert first == ["0x00012010 DAT_00012010 2", "0x00011040 - 0", "0x00012000 g_Hud 1", "0x00012008 - 0"]
+        }
+        assert text(ask("refs", [("at", "Double"), ("limit", "1")])?) == "0x00011020 Double 2\n... 2 more, use --limit 3\n"
+        assert text(ask("refs", [("at", "0x12020")], true)?) == "${r#"{"at":"0x12020","address":"0x00012020","name":null,"refs":[{"from":"0x00011000","type":"DATA","function":"tick","operand":1,"source":"ANALYSIS","primary":false,"offset":-4}]}"#}\n"
+    }
+}
+
+test "an address that an instruction has only as a number is a reference with a mark" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        let (file, mov_ecx_12020_nop_ret) = (game_file()?, std.enc.hex_decode_vec("b92020010090c3")?)
+        for i in 0..mov_ecx_12020_nop_ret.len() { file[0x520 + i] = mov_ecx_12020_nop_ret[i] }
+        std.sys.Fs.write("/g.xbe", file)?
+        assert text(ask("refs", [("at", "0x12020")])?) == "0x00012020 DAT_00012020 1\n  00011020  data  Double  ; number\n"
+        assert text(ask("refs", [("at", "0x12020")], true)?).contains(r#""primary":true,"number":true}]}"#) && !text(ask("refs", [("at", "0x12000")], true)?).contains("number")
+        assert text(ask("refs", [("at", "Double"), ("from", "")])?) == "0x00011020 Double 1\n  00012020  data  DAT_00012020  ; number\n"
+        assert text(ask("func", [("at", "Double")])?).contains("\nrefs      1: 0x00012020\n")
+        assert text(ask("strings", [("text", "Lamp"), ("by-func", "")])?) == "00011020  Double  00012020  Lamp\n"
+    }
+}
+
+test "func prints what is known of a function" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        assert text(ask("func", [("at", "tick")])?) == "0x00011000 tick 15 bytes 0x00011000..0x0001100E\ntier      sdk  x\nsignature unknown, see hemo dec\ncallers   none\ncallees   1: 0x00011020\nimports   1: ${xbe.KERNEL[0xBD]}\nrefs      3: 0x00012000 0x00012010<0x00012000 0x00012020\n"
+        assert text(ask("func", [("at", "0x11024")])?) == "0x00011020 Double 7 bytes 0x00011020..0x00011026, with 0x00011024 in it\ntier      string  string:0x1\nsignature int __cdecl Double(int n)\ncallers   2: 0x00011000 0x00011030\ncallees   none\nrefs      none\n"
+        assert text(ask("func", [("at", "0x11030")])?).contains("\nthunk of  0x00011020 Double\n")
+        let a = ask("func", [("at", "0x11040"), ("at", "0x11000")], true)?
+        assert a.code == commands.NOT_FOUND && text(a).contains(r#""signature":"undefined tick(void)""#) && text(a).contains(r#""refs":["0x00011020","0x00012000","0x00012010<0x00012000","0x00012020"]"#)
+    }
+}
+
+test "funcs and the gaps between them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        assert text(ask("funcs", [])?) == "00011000    15  sdk  tick\n00011020     7  string  Double\n00011030     2  auto  FUN_00011030  thunk of 0x00011020\n"
+        assert text(ask("funcs", [("text", "DOUB")], true)?) == "${r#"{"address":"0x00011020","name":"Double","size":7,"thunk":false,"target":null,"tier":"string"}"#}\n"
+        assert text(ask("funcs", [("gaps", "")])?) == "0001100F..0001101F  17\n00011027..0001102F  9\n00011032..000110FF  206\n"
+        assert ask("funcs", [("text", "nobody")])?.code == commands.NOT_FOUND && ask("funcs", [("text", "x"), ("gaps", "")])?.code == commands.REFUSED
+    }
+}
+
+priv fn piece(first: u32, last: u32) -> project.Piece { project.Piece { first, last, owner: 0 } }
+
+test "gaps go over blocks that touch, and begin and end with them" {
+    let blocks: Vec<program.Span> = [program.Span { first: 0x10, last: 0x1F }, program.Span { first: 0x20, last: 0x2F }, program.Span { first: 0x40, last: 0x4F }]
+    let found = gaps([piece(0x4, 0x5), piece(0x18, 0x18), piece(0x28, 0x2F), piece(0x40, 0x47)], blocks)
+    assert [(s.first, s.last) for s in found] == [(0x10, 0x17), (0x19, 0x27), (0x48, 0x4F)]
+    assert gaps([], blocks).len() == 2 && gaps([piece(0x10, 0x4F)], blocks).is_empty()
+}
+
+test "strings prints the texts, and those of each function" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        assert text(ask("strings", [])?) == "00012010  Hud\\n\n" && text(ask("strings", [("text", "hud")], true)?) == "${r#"{"address":"0x00012010","text":"Hud\n","type":"string","size":5}"#}\n"
+        // Nobody marked the text at 12020, and 12010 is used only outside functions.
+        assert text(ask("strings", [("by-func", "")])?) == "00011000  tick  00012020  Lamp\n"
+        assert ask("strings", [("text", "lamp")])?.code == commands.NOT_FOUND
+    }
+}
+
+test "find looks for instructions and bytes" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        assert text(ask("find", [("what", "ins"), ("pattern", "push")])?) == "00011005  tick  PUSH EAX\n00011040  -  PUSH 0x12010\n"
+        assert text(ask("find", [("what", "ins"), ("pattern", "Mov"), ("operands", "eax, dword ptr[ESP")], true)?) == "${r#"{"address":"0x00011020","function":"Double","text":"MOV EAX,dword ptr [ESP + 0x4]"}"#}\n"
+        // PUS is no mnemonic, but the start of one.
+        assert ask("find", [("what", "ins"), ("pattern", "PUS")])?.code == commands.NOT_FOUND
+        assert text(ask("find", [("what", "bytes"), ("pattern", "01c0 C3")])?) == "00011024  Double\n" && text(ask("find", [("what", "bytes"), ("pattern", "10200100")])?) == "00011041  -\n00012000  -\n"
+        for wrong in ["1", "xx", ""] { assert ask("find", [("what", "bytes"), ("pattern", wrong.clone())])?.code == commands.REFUSED }
+        assert (try ask("find", [("what", "text"), ("pattern", "x")])) is .Err(_)
+    }
+}
+
+test "places of bytes can overlap, and end where the file ends" {
+    let x = xbe.Image.parse(game_file()?)?
+    let zeros = places(x, [0, 0, 0])
+    assert zeros.contains(0x12029) && zeros.contains(0x1202A) && zeros.contains(0x1202D) && !zeros.contains(0x1202E)
+    assert places(x, [0x4c]) == [0x12020]
+}
+
+test "pcode prints each operation, or the short form in JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        assert text(ask("pcode", [("at", "0x11030")])?) == "0x00011030 FUN_00011030 1 instruction\n00011030  JMP 0x00011020\n  BRANCH ram:11020:4\n"
+        assert text(ask("pcode", [("at", "0x11040")], true)?).starts_with(r#"{"at":"0x11040","function":null,"name":null,"instructions":[{"address":"0x00011040","text":"PUSH 0x12010","pcode":""#)
+        assert text(ask("pcode", [("at", "0x11045")])?).starts_with("0x00011045 in no function, 1 instruction\n00011045  RET\n  EIP = LOAD ram ESP\n")
+        let high = text(ask("pcode", [("at", "Double"), ("high", "")])?)
+        assert high.starts_with("0x00011020 Double\n") && high.contains("return(") && high.contains(" * ")
+        assert ask("pcode", [("at", "0x11050")])?.code == commands.NOT_FOUND && ask("pcode", [("at", "0x11040"), ("high", "")])?.code == commands.NOT_FOUND
+    }
+}
+
+test "a command without its facts says what is missing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("/m0/program.txt")?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game()?
+        for a in [ask("refs", [("at", "tick")])?, ask("func", [("at", "tick")])?, ask("find", [("what", "ins"), ("pattern", "RET")])?] {
+            assert a.code == commands.FAILED && a.errors[0].starts_with("the facts about the code: they have no ") && text(a) == ""
+        }
+        std.sys.write_text("/m0/references.tsv", REFERENCES.replace("READ", "REED"))?
+        let bad = provide { std.sys.Env.Fixed(env("/m0")?) } { ask("func", [("at", "tick")])? }
+        assert bad.code == commands.FAILED && bad.errors[0].contains("/m0/references.tsv:1: 'REED' is no kind of reference")
+    }
+}

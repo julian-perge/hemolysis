@@ -1,0 +1,259 @@
+namespace fact_tables
+
+// Are kept facts the same as new ones, and does nothing break the cache?   tools/bin/slot heavy FACT_TABLES cache OUT
+//
+//   1. after each kind of change: the tables with a cache that has the facts of before, once more with it, and without one, byte for byte
+//   2. a renamed function: the time of the next answer. Then each function alone against the whole table
+//   3. 8 processes at once with an empty cache, and the end of the one that works while 3 others wait for it
+//   4. a folder that nobody can write to, one that cannot be made, and a cache that can only be read
+//   5. 200 damaged files, with hemo itself
+//
+// A full disk is a test of pkg/project, because no program can make a small disk on every system.
+
+/// What a run of "tables" said: whether its facts were new, how long it took, and its last words.
+pub struct Said { is_new: bool, ms: u64, text: str }
+
+pub fn Check.write(c: Check, program: str, cache: str, folder: str, out: str) -> Said needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Problem } {
+    let begin = std.sys.Clock.now()
+    let done = start(program, folder, cache, "tables", [out.clone()]).output()?
+    if !(done.status is .Code(0)) { fail kit.problem("tables ended with ${done.status}: ${done.stderr.trim()}") }
+    Said { is_new: !done.stderr.contains("from the cache"), ms: (std.sys.Clock.now() - begin) / 1_000_000, text: done.stderr.trim() }
+}
+
+/// The files of a folder with tables.
+priv const FILES: [str; 12] = ["functions", "variables", "symbols", "externals", "comments", "instructions", "references", "numbers", "data", "strings", "string-refs", "program"]
+
+/// Whether two folders have the same tables.
+pub fn Check.same(mut c: Check, wanted: str, found: str, what: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kit.Problem } {
+    for name in FILES {
+        let (a, b) = (kit.files.read("$wanted/${file_of(name)}")?, kit.files.read("$found/${file_of(name)}")?)
+        if a.view_of() == b.view_of() { continue }
+        let (x, y) = (std.text.from_utf8_lossy(a).lines(), std.text.from_utf8_lossy(b).lines())
+        let i: u64 = 0
+        while i < x.len() && i < y.len() && x[i] == y[i] { i += 1 }
+        c.wrong("$what: ${file_of(name)}:${i + 1}: '${if i < y.len() { y[i].clone() } else { "" }}' in the place of '${if i < x.len() { x[i].clone() } else { "" }}'")?
+    }
+}
+
+/// A change of the inputs, whether facts from the cache are still right after it, and the table that differs then.
+pub struct Case { what: str, changes: Vec<Change>, is_kept: bool, table: str }
+priv fn case(what: str, file: str, old: str, new: str, is_kept: bool, table: str) -> Case { Case { what: what.clone(), changes: [.Text { file: file.clone(), old: old.clone(), new: new.clone() }], is_kept, table: table.clone() } }
+priv fn cases() -> Vec<Case> {
+    [
+        case("a renamed function", "symbols.txt", "\tGetGameTitleString\t", "\tGetGameTitle\t", true, "functions")
+        case("a renamed data label", "symbols.txt", "\tg_XapiMountedMUs\t", "\tg_Mounted\t", true, "symbols")
+        case("a new data label", "symbols.txt", "address\tkind\tsize\tname\ttier\tevidence\n", "address\tkind\tsize\tname\ttier\tevidence\n0x003CB001\tdata\t0\tg_New\tsdk\tx\n", true, "data")
+        case("a new function start", "symbols.txt", "0x000110B0\tfunction", "0x000110C3\tfunction\t7\tFUN_000110c3\tauto\t\n0x000110B0\tfunction", false, "functions")
+        case("a removed start", "symbols.txt", "0x000111C0\tfunction", "0x000111C0\tdata", false, "functions")
+        case("a changed no-return function", "library.tsv", "0x002230FD\tnoreturn", "0x000120A0\tnoreturn", false, "instructions")
+        case("a changed type", "types.tsv", "struct 12 4 {", "struct 16 4 {", false, "program")
+        Case { what: "a changed byte in the game", changes: [.Bytes { at: 0x10e8, new: b"\xd1" }], is_kept: false, table: "references" }
+        // 00011196 is MOV dword ptr [EAX],0x2e21bc.
+        Case { what: "another address in an instruction", changes: [.Bytes { at: 0x1198, new: b"\xb8" }], is_kept: false, table: "references" }
+        // 00012783 is MOV ECX,dword ptr [ESP + 0xc].
+        Case { what: "a load of 1 byte and not 4 from the stack", changes: [.Bytes { at: 0x2783, new: b"\x8a" }], is_kept: false, table: "variables" }
+        Case { what: "a pointer that is 0", changes: [.Bytes { at: 0x2d2390, new: b"\x00\x00\x00\x00" }], is_kept: false, table: "data" }
+        Case { what: "a text that ends sooner", changes: [.Bytes { at: 0x2e1553, new: b"\x00" }], is_kept: false, table: "strings" }
+    ]
+}
+
+/// With the cache of before, once more, and without a cache.
+pub fn Check.changed(mut c: Check, x: Case, program: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let folder = "${c.out}/in"
+    c.inputs(folder)?
+    for y in x.changes { if !change(folder, y)? { fail kit.problem("the inputs have no place for ${x.what}") } }
+    let first = c.write(program, "${c.out}/cache", folder, "${c.out}/first")?
+    let second = c.write(program, "${c.out}/cache", folder, "${c.out}/second")?
+    let none = c.write(program, "off", folder, "${c.out}/none")?
+    if first.is_new == x.is_kept || second.is_new || !none.is_new { c.wrong("${x.what}: the first answer is ${shown(first)}, the second ${shown(second)}, and without a cache ${shown(none)}")? }
+    c.same("${c.out}/none", "${c.out}/first", "${x.what}: the first answer")?
+    c.same("${c.out}/none", "${c.out}/second", "${x.what}: the second answer")?
+    let file = file_of(x.table)
+    if x.table.is_empty() { c.same("${c.out}/base", "${c.out}/none", "${x.what}: nothing should change")? }
+        else { if kit.files.read("${c.out}/base/$file")?.view_of() == kit.files.read("${c.out}/none/$file")?.view_of() { c.wrong("${x.what} does not change $file")? } }
+    kit.say("${x.what}: ${shown(first)}, then ${shown(second)}, without a cache ${shown(none)}")?
+}
+priv fn shown(s: Said) -> str { "${if s.is_new { "new" } else { "kept" }} ${s.ms} ms" }
+
+/// The files of facts in a cache.
+priv fn kept_in(folder: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } { [n.clone() for n in kit.files.names(folder)? if n.ends_with(".facts")] }
+
+/// The time for one function after a new name, and all functions one by one.
+pub fn Check.alone(mut c: Check) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let folder = "${c.out}/in"
+    c.inputs(folder)?
+    let (name, times): (str, Vec<u64>) = ("GetGameTitleString", [])
+    for i in 1u64..=10 {
+        let new = "Title_$i"
+        let _ = change(folder, .Text { file: "symbols.txt", old: "\t$name\t", new: "\t$new\t" })?
+        name = move new
+        let begin = std.sys.Clock.now()
+        let done = start(c.program, folder, "${c.out}/cache", "function", ["0x00011610"]).output()?
+        times.push((std.sys.Clock.now() - begin) / 1_000_000)
+        if !done.stdout.starts_with("00011610\t$name\t") || !done.stderr.contains("from the cache") { c.wrong("after a new name the answer is '${done.stdout.trim()}', ${done.stderr.trim()}")? }
+    }
+    times.sort()
+    let ms = std.perf.stats.median_sorted([t.to_f64() for t in times])
+    if ms < 300.0 { kit.say("one function after a new name: ${std.text.fmt_f64_fixed(ms, 1)} ms, median of 10")? } else { c.wrong("one function after a new name takes ${std.text.fmt_f64_fixed(ms, 1)} ms")? }
+    c.inputs(folder)?
+    let rows = [l.clone() for l in kit.files.read_text("${c.out}/base/functions.tsv")?.lines() if !l.starts_with("EXTERNAL")]
+    let same: u64 = 0
+    let from: u64 = 0
+    // A command of Windows has at most 32,767 characters.
+    while from < rows.len() {
+        let some = rows.slice(from, std.num.min(from + 2500, rows.len()))
+        let done = start(c.program, folder, "${c.out}/cache", "function", [r.split("\t")[0].clone() for r in some]).output()?
+        let found = done.stdout.lines()
+        for i in 0..some.len() { if i < found.len() && found[i] == some[i] { same += 1 } else { c.wrong("a function alone has the row '${if i < found.len() { found[i].clone() } else { done.stderr.trim() }}', and in the table '${some[i]}'")?; break } }
+        from += some.len()
+    }
+    kit.say("$same of ${rows.len()} functions, each made alone, have the row that they have in the table")?
+}
+
+/// What to start for the tables in OUT/`name`.
+priv fn Check.command(c: Check, cache: str, name: str) -> std.sys.Command needs { std.sys.Env } {
+    let s = start(c.program, "${c.out}/in", cache, "tables", ["${c.out}/$name"])
+    let x = kit.run.command(s.words, s.folder)
+    x.env = .Some(kit.run.environment(s.env))
+    x
+}
+
+/// Whether one of several processes made the facts, and all have the right ones.
+priv fn Check.one_made(mut c: Check, what: str, name: str, all: Vec<std.sys.Output>, begin: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let ms = (std.sys.Clock.now() - begin) / 1_000_000
+    let made: u64 = 0
+    for i in 0..all.len() {
+        if !(all[i].status is .Code(0)) { c.wrong("$what: process $i ended with ${all[i].status}: ${all[i].stderr.trim()}")?; continue }
+        if !all[i].stderr.contains("from the cache") { made += 1 }
+        c.same("${c.out}/base", "${c.out}/$name$i", "$what: process $i")?
+    }
+    if made == 1 { kit.say("$what: one made the facts, all have the right ones, $ms ms")? } else { c.wrong("$what: $made made the facts")? }
+}
+
+/// Several processes at once.
+pub fn Check.together(mut c: Check, what: str, cache: str, count: u64) needs { kit.run.Together, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let begin = std.sys.Clock.now()
+    let all = kit.run.outputs([c.command(cache, "at$i") for i in 0..count])?
+    c.one_made(what, "at", all, begin)?
+}
+
+/// End a process while it makes the facts and 3 others wait for it.
+pub fn Check.ended(mut c: Check) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let cache = "${c.out}/ended"
+    let quiet = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let first = std.sys.spawn_io(c.command(cache, "dead"), quiet.clone()) catch { std.sys.IoError { kind, .. } => fail kit.problem("cannot start tables: ${kind.message()}") }
+    // Until it has the lock.
+    std.sys.Clock.sleep(std.time.seconds(1))
+    let begin = std.sys.Clock.now()
+    let waiting = Vec.new_linear<std.sys.IoChild>()
+    let failed: Vec<str> = []
+    for i in 0u64..3 {
+        match try std.sys.spawn_io(c.command(cache, "waited$i"), std.sys.SpawnOptions { stderr: .Capture, ..quiet.clone() }) { .Ok(x) => waiting.push_linear(move x), .Err(e) => failed.push(e.kind.message()) }
+    }
+    // Until they wait for the lock.
+    std.sys.Clock.sleep(std.time.millis(1500))
+    let is_working = (try first.wait_within(0)) is .Ok(.None)
+    std.sys.IoChild.abort(move first)
+    let nothing_kept = (try kept_in(cache)) is .Ok(names) && names.is_empty()
+    let all: Vec<std.sys.Output> = []
+    Vec.drain_with(move waiting) { move x => match try std.sys.IoChild.close(move x) { .Ok(o) => all.push(move o), .Err(e) => failed.push(e.kind.message()) } }
+    if !failed.is_empty() { fail kit.problem("3 processes that wait: ${std.text.join(failed, ", ")}") }
+    if !is_working || kit.path.is_there("${c.out}/dead") || !nothing_kept { c.wrong("the process that should end at work has ended before")? }
+    c.one_made("3 processes that wait for one that is ended", "waited", all, begin)?
+}
+
+/// The right facts, but nothing is kept and the answer says why.
+pub fn Check.no_place(mut c: Check, what: str, cache: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let said = c.write(c.program, cache, "${c.out}/in", "${c.out}/first")?
+    c.same("${c.out}/base", "${c.out}/first", what)?
+    if said.is_new && said.text.contains("not kept: cannot write") { kit.say("$what: ${shown(said)}, ${said.text[(said.text.find("not kept") ?? 0)..]}")? } else { c.wrong("$what: ${shown(said)}, ${said.text}")? }
+}
+
+/// Take the right to write into a folder away, or give it back.
+priv fn close(folder: str, is_closed: bool) needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    if std.os.target() is .Windows {
+        let user = "${std.sys.Env.var("USERDOMAIN") ?? "."}\\${std.sys.Env.var("USERNAME") ?? ""}"
+        let path = folder.replace("/", "\\")
+        let _ = kit.run.text(if is_closed { ["icacls", path, "/deny", "$user:(OI)(CI)(WD,AD,WEA,WA)"] } else { ["icacls", path, "/remove:d", user] })?
+    } else { let _ = kit.run.text(["chmod", if is_closed { "a-w" } else { "u+w" }, folder.clone()])? }
+}
+
+pub fn Check.closed(mut c: Check) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
+    let folder = "${c.out}/closed"
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }
+    close(folder, true)?
+    let r = try c.no_place("a folder without the right to write", folder)
+    close(folder, false)?
+    if r is .Err(x) { fail kit.problem(x.why) }
+    c.no_place("a folder that cannot be made", "${c.out}/in/default.xbe/below")?
+    close("${c.out}/cold", true)?
+    let said = try c.write(c.program, "${c.out}/cold", "${c.out}/in", "${c.out}/first")
+    close("${c.out}/cold", false)?
+    let .Ok(s) = said else { fail kit.problem("a cache that can only be read stops the program") }
+    c.same("${c.out}/base", "${c.out}/first", "a cache that can only be read")?
+    if s.is_new { c.wrong("a cache that can only be read, with the facts: ${shown(s)}")? } else { kit.say("a cache that can only be read, with the facts: ${shown(s)}")? }
+}
+
+/// hemo with facts of its own, and with 200 damaged files in their place.
+pub fn Check.damaged(mut c: Check) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let (folder, cache) = ("${c.out}/in", "${c.out}/hemo")
+    let info = c.hemo(folder, cache, ["info"])
+    let make = info.clone()
+    make.words.push("--facts")
+    if !info.output()?.stdout.contains("\nfacts      none kept") { c.wrong("hemo info without facts says something else")? }
+    let _ = make.output()?
+    let said = info.output()?.stdout
+    let lines = [l.clone() for l in said.lines() if l.starts_with("facts ") || l.starts_with("cache ")]
+    if lines.len() == 2 && lines[0].contains(" old, made ") && lines[0].contains(": 21741 functions, ") && lines[1].contains(", 1 file, ") { kit.say(std.text.join(lines, "\n"))? } else { c.wrong("hemo info does not say which facts it has: ${std.text.join(lines, "; ")}")? }
+    let names = kept_in(cache)?
+    if names.len() != 1 { return c.wrong("hemo keeps ${names.len()} files")? }
+    let path = "$cache/${names[0]}"
+    let whole = kit.files.read(path)?.into_vec()
+    let (x, used): (u64, u64) = (1, 0)
+    for i in 0u64..200 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        // Some of them in the last bytes, which say what the file is.
+        let at = if i % 10 > 1 { (x >> 20) % whole.len() } else { whole.len() - 1 - (x >> 20) % 80 }
+        let bad = whole.clone()
+        if i == 0 { bad.clear() } else { if i % 2 == 0 { bad.truncate(at) } else { bad[at] = bad[at] ^ (1 + (x >> 50) % 255).to_u8() } }
+        std.sys.Fs.write_atomic(path, bad) catch { std.sys.IoError { kind, .. } => fail kit.problem("$path: ${kind.message()}") }
+        let done = info.output()?
+        if !(done.status is .Code(0)) || !done.stdout.contains("\nfacts      none kept") { used += 1; c.wrong("damage $i at $at is used, or stops hemo: ${done.status}")? }
+    }
+    kit.say("200 damaged files, $used of them used")?
+    let _ = make.output()?
+    // The time in the file is the only thing that differs.
+    let again = kit.files.read(path)?.into_vec()
+    let n = whole.len() - std.num.min(whole.len(), 80)
+    if again.len() != whole.len() || again.view_of()[..n] != whole.view_of()[..n] { c.wrong("the file that is made in the place of a damaged one is another one")? }
+}
+
+priv fn check_cache(out: str) -> u8 needs { std.sys.Host, kit.run.Together } fails { kit.Problem } {
+    let c = Check.new(out, .All)?
+    let folder = "${c.out}/in"
+    c.inputs(folder)?
+    let _ = c.write(c.program, "off", folder, "${c.out}/base")?
+    c.changed(Case { what: "an empty cache", changes: [], is_kept: false, table: "" }, c.program)?
+    for x in cases() { c.changed(x, c.program)? }
+    // The same program with other bytes.
+    let .Some(blood) = kit.compiler.path(kit.path.home(), std.os.target() is .Windows) else { fail kit.problem("no blood on PATH, nor where its installer puts it") }
+    let other = "${c.out}/other${if std.os.target() is .Windows { ".exe" } else { "" }}"
+    let build = kit.run.command([blood, "build", "fact_tables.other.main", "--release", "-o", other.clone()], c.root)
+    build.env = .Some(kit.compiler.environment([]))
+    let built = kit.run.outputs([move build])?
+    if !(built[0].status is .Code(0)) { fail kit.problem("the other build fails: ${built[0].stdout}${built[0].stderr}") }
+    // Facts of a program that is not 2 seconds old are not kept.
+    std.sys.Clock.sleep(std.time.seconds(3))
+    c.changed(Case { what: "another build", changes: [], is_kept: false, table: "" }, other)?
+    // One for the empty cache and one for the other build, and for each of the two programs its processor.
+    let (wanted, count) = (4 + [x.what.clone() for x in cases() if !x.is_kept].len(), kept_in("${c.out}/cache")?.len())
+    if count != wanted { c.wrong("$wanted different files were made, and the cache has $count")? }
+    c.alone()?
+    c.together("8 processes with an empty cache", "${c.out}/cold", 8)?
+    c.ended()?
+    c.closed()?
+    c.damaged()?
+    if !c.passes { kit.say("NOT EQUAL, see above")?; return 1 }
+    kit.say("kept facts equal new ones after each change, and nothing breaks the cache")?
+    0
+}

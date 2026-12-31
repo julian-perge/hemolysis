@@ -1,0 +1,69 @@
+/// Makes vendor/ghidra: the files of Ghidra 12.2 that hemo reads for x86:LE:32:default with the compiler windows. And pkg/builtin/files.blood: the same
+/// files as text in the program, so that hemo needs no folder.
+namespace dev
+
+/// What the programs open, watched on 2026-12-30 with a library that logs each open(). The .ldefs file names the other three.
+priv const LANGUAGES: [str; 4] = ["x86.ldefs", "x86.sla", "x86.pspec", "x86win.cspec"]
+
+priv const LANGUAGE_FOLDER: str = "x86/data/languages"
+
+priv fn sha256(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn base64_lines(bytes: [u8]) -> str {
+    let text = std.enc.base64_str(bytes, .Standard)
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 140, text.len())
+        out.push("        ${text[at..end]}\n")
+        at = end
+    }
+    out
+}
+
+/// The archives of Ghidra have no NOTICE, but Homebrew puts it beside the program. Otherwise it comes from the sources of the same tag.
+priv fn notice(at: Place, ghidra: str) -> std.bytes.Bytes needs { Machine } fails { kit.Problem } {
+    let beside = "${kit.path.parent(ghidra)}/NOTICE"
+    kit.files.read(if kit.path.is_there(beside) { beside } else { "${at.set.reference.value}/ghidra-src/NOTICE" })?
+}
+
+/// Makes vendor/ghidra and pkg/builtin/files.blood in the folder `out`, from an installed Ghidra.
+priv fn make_ghidra(at: Place, ghidra: str, out: str) needs { Machine } fails { kit.Problem, std.sys.IoError } {
+    let properties = kit.files.read_text("$ghidra/Ghidra/application.properties")?.lines()
+    if !properties.contains("application.version=12.2") { fail kit.problem("$ghidra is not Ghidra 12.2") }
+    let to = "$out/vendor/ghidra"
+    if kit.path.is_there(to) { std.sys.Fs.remove_tree(to)? }
+    kit.files.write("$to/LICENSE", kit.files.read("$ghidra/LICENSE")?)?
+    kit.files.write("$to/NOTICE", notice(at, ghidra)?)?
+    let all: Vec<str> = ["LICENSE", "NOTICE"]
+    let packed = ""
+    for name in LANGUAGES {
+        let file = "$LANGUAGE_FOLDER/$name"
+        let bytes = kit.files.read("$ghidra/Ghidra/Processors/$file")?
+        kit.files.write("$to/$file", bytes)?
+        all.push(file)
+        packed.push("    File { name: \"$name\", sha256: \"${sha256(bytes)}\", base64: \"\"\"\n${base64_lines(bytes)}        \"\"\" },\n")
+    }
+    let sums = ["${sha256(kit.files.read("$to/$name")?)}  $name" for name in all]
+    kit.files.write("$to/UPSTREAM", std.bytes.of_str("""
+        https://github.com/NationalSecurityAgency/ghidra
+        version 12.2
+        tag Ghidra_12.2_build
+
+        Copied from the installed program by `dev vendor ghidra`, unchanged. x86.sla is compiled from x86.slaspec.
+        Do not edit. pkg/builtin/files.blood holds the same bytes, and its tests compare the two.
+
+        SHA-256:
+        ${std.text.join(sums, "\n")}
+
+        """))?
+    kit.files.write("$out/pkg/builtin/files.blood", std.bytes.of_str("""
+        namespace builtin
+
+        // Made by `dev vendor ghidra` from vendor/ghidra. Do not edit.
+
+        priv const FILES: [File; ${LANGUAGES.len()}] = [
+        $packed]
+
+        """))?
+}

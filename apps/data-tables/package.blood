@@ -1,0 +1,9 @@
+Package {
+    name: "data_tables"
+    entry: "data_tables.main"
+    deps: [
+        Dep { name: "ir" }, Dep { name: "sleigh" }, Dep { name: "builtin", caps: [.Fs] }, Dep { name: "listing" }, Dep { name: "xbe" }, Dep { name: "xbe.listing" }, Dep { name: "program" }, Dep { name: "names" }
+        Dep { name: "program.engine", caps: [.Process] }, Dep { name: "project", caps: [.Fs, .Env, .Clock, .Process] }
+        Dep { name: "analysis" }, Dep { name: "analysis.operand" }, Dep { name: "analysis.values" }, Dep { name: "analysis.constant" }, Dep { name: "analysis.switches", caps: [.Process] }, Dep { name: "analysis.data" }, Dep { name: "analysis.outside", caps: [.Process] }, Dep { name: "delink" }, Dep { name: "delink.tables", caps: [.Fs] }, Dep { name: "labels" }, Dep { name: "labels.records" }, Dep { name: "differences", caps: [.Fs] }, Dep { name: "settings" }
+    ]
+}

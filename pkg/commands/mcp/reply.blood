@@ -1,0 +1,38 @@
+namespace commands.mcp
+
+/// The most bytes of one answer. Clients refused answers of 54,000 characters.
+pub const LIMIT: u64 = 40_000
+
+/// How the program that answers a call came to its end.
+pub enum Ended {
+    Output(std.sys.Output)
+    /// It did not start, or the server stopped it.
+    Not(str)
+}
+
+/// What the client gets: the text of the command, then its errors, then what is missing. Each that is not empty is a text of its own.
+pub fn reply(words: Vec<str>, e: Ended) -> mcp.Tool.Result {
+    let o = match e { .Output(o) => o.clone(), .Not(why) => return mcp.Tool.Result.error("hemo: $why") }
+    let texts: Vec<str> = []
+    let end = shown(o.stdout)
+    if end > 0 { texts.push(o.stdout[..end].clone()) }
+    if !o.stderr.trim().is_empty() { texts.push(cut_errors(o.stderr)) }
+    if end < o.stdout.len() {
+        texts.push("hemo: this answer is cut. It has ${o.stdout.lines().len()} lines and ${o.stdout.len()} bytes, and these are the first ${o.stdout[..end].clone().lines().len()} lines. Ask for less, or get all of it in a shell: ${line(words)} > FILE")
+    }
+    let how: Option<str> = match o.status { .Code(n) => if n <= commands.FAILED { .None } else { .Some("exit code $n") }, .Signal(n) => .Some("signal $n"), .Unknown => .Some("an unknown end") }
+    if how is .Some(h) { texts.push("hemo: the program that worked on this call crashed ($h). Other calls still work. With several addresses, ask for each one alone") }
+    let failed = end == 0 || how is .Some(_) || o.status is .Code(commands.REFUSED) || o.status is .Code(commands.FAILED)
+    if texts.is_empty() { texts.push("hemo: the answer is empty") }
+    mcp.Tool.Result { content: [mcp.Content.Text(t.clone()) for t in texts], status: if failed { .Error } else { .Ok } }
+}
+
+/// How much of a text fits, in whole lines. If the first line is too long, a part of it.
+priv fn shown(text: str) -> u64 {
+    if text.len() <= LIMIT { return text.len() }
+    let end = LIMIT
+    while end > 0 && text.byte(end - 1) != '\n' { end -= 1 }
+    if end > 0 { end } else { text.floor_char_boundary(LIMIT) }
+}
+priv const ERRORS: u64 = 4_000
+priv fn cut_errors(text: str) -> str { if text.len() <= ERRORS { text.trim_end() } else { "${text[..text.floor_char_boundary(ERRORS)]}\n... ${text.len()} bytes of errors, these are the first" } }

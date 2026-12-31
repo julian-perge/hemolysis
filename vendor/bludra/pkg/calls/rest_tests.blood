@@ -1,0 +1,60 @@
+namespace calls
+
+// 0 -> 1 -> 2 and 0 -> 2. In 0 is a value, in 1 a call that leaves something in its register, in 2 both come together.
+priv fn joined(mut fd: ir.Fd) -> (u32, u32, u32) fails { ir.Lowlevel } {
+    let b0 = at(fd, 0)
+    let b1 = at(fd, 1)
+    let b2 = at(fd, 2)
+    fd.add_edge(b0, b2)
+    fd.add_edge(b0, b1)
+    fd.add_edge(b1, b2)
+    fd.structure_reset()?
+    let old = solid(mut fd, 0)?
+    let left = leftover(mut fd, 1)?
+    // The order in which flow comes into 2.
+    let first = fd.blocks[b2].ins[0].block == b0
+    let join = add(mut fd, 2, ir.opc.MULTIEQUAL, 8, if first { [old, left] } else { [left, old] })?
+    (old, left, join)
+}
+priv fn pair(mut fd: ir.Fd, bl: u64, of: u32) -> (u32, u32) fails { ir.Lowlevel } {
+    // `mov al,1`: the upper bytes of the register stay.
+    let one = fd.new_constant(4, 1)
+    let cut = add(mut fd, bl, ir.opc.SUBPIECE, 0, [of, one])?
+    let hi = fd.new_unique_out(3, cut)?
+    let lo = fd.new_constant(1, 1)
+    (add(mut fd, bl, ir.opc.PIECE, 8, [hi, lo])?, hi)
+}
+
+test "the bytes above a small number are 0 if a call has left them on one way" {
+    let fd = small(3)
+    let x = joined(mut fd)?
+    let p = pair(mut fd, 2, fd.ops[x.2].out)?
+    assert drop_rest(mut fd, ir.NONE, [(x.1, true)])?
+    assert fd.vars[fd.input(p.0, 0)].equals(fd, 0) && fd.vars[fd.input(p.0, 1)].equals(fd, 1)
+    // And what was there before the call is still there after it.
+    assert fd.input(x.2, 0) == x.0 && fd.input(x.2, 1) == x.0
+}
+test "the bytes above a small number stay if no call has left them" {
+    let fd = small(3)
+    let x = joined(mut fd)?
+    let p = pair(mut fd, 0, x.0)?
+    assert !drop_rest(mut fd, ir.NONE, [(x.1, false)])?
+    assert fd.input(p.0, 0) == p.1 && fd.input(x.2, 0) != fd.input(x.2, 1)
+}
+/// What a place of `size` bytes at `from` becomes with these inputs: where it begins, and how large it is. 0 if it has no end.
+priv fn reached(inputs: [(u64, u32)], from: u64, size: u32) -> (u64, u32) fails { ir.Lowlevel } {
+    let fd = small(1)
+    for x in inputs { let _ = fd.set_input_varnode(fd.new_varnode(x.1, reg(x.0))?)? }
+    let at = proto.Loc { space: reg(0).space, offset: from, size }
+    if reach_over(fd, mut at) { (at.offset, at.size) } else { (0, 0) }
+}
+test "a parameter takes in every input that sticks out of it, on both sides" {
+    // Nothing sticks out.
+    assert reached([(0x80, 4), (0x84, 4)], 0x80, 8)? == (0x80, 8)
+    // What goes on behind it: the original makes no C of that. And one on each side.
+    assert reached([(0x80, 4), (0x84, 16)], 0x80, 8)? == (0x80, 20)
+    assert reached([(0x7e, 4), (0x82, 2), (0x84, 16)], 0x80, 8)? == (0x7e, 22)
+    // What only touches is not taken.
+    assert reached([(0x78, 8), (0x80, 4), (0x84, 12), (0x90, 8)], 0x80, 8)? == (0x80, 16)
+    assert reached([(0x80, 4), (0x84, 0x1000)], 0x80, 8)? == (0, 0)
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "exact"
+    entry: "exact.main"
+    deps: [Dep { name: "ir" }, Dep { name: "pe" }, Dep { name: "symbols" }, Dep { name: "langs", caps: [.Fs] }, Dep { name: "decomp" }]
+}

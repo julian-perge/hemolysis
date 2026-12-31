@@ -1,0 +1,73 @@
+namespace commands.export
+
+/// The facts in the form for the delinker.
+priv fn input(g: commands.Game, p: project.Project) -> delink.Input {
+    let q = p.program()
+    let out = delink.Input { memory: xbe.listing.image(g.sources.image) }
+    out.instructions = [delink.Instruction { at: i.at.to_u64(), length: i.length } for i in p.code.instructions.all()]
+    for i in 0..q.functions.len() {
+        let f = q.functions[i]
+        // The decompiler does not get the namespace of a function that leads to the kernel.
+        let to_kernel = f.within.is_empty() && f.thunk is .Some(_) && q.behind(i) is .Some(to) && q.import_at(to) is .Some(_)
+        out.functions.push(delink.Function { entry: f.entry, name: f.name.clone(), within: if to_kernel { names.KERNEL } else { f.within.clone() }, body: f.body.clone() })
+    }
+    out.references = [r for r in p.code.references.all() if commands.is_shown(r)]
+    let texts: Map<u64, str> = Map.new()
+    for s in q.strings { texts.insert(s.at, s.ty.clone()) }
+    let known = Known.of(q)
+    for d in q.data {
+        // A place that has a name and where nothing is known to stand is no data for the delinker.
+        if known.is_undefined(d.ty) { continue }
+        // The decompiler gets a text as an array of letters.
+        let ty: delink.Type = if texts.get_cloned(d.at) is .Some(name) { .Plain(name.clone()) } else { known.shape(d.ty) }
+        out.data.push(delink.Data { at: d.at, size: d.size, ty })
+    }
+    for i in q.imports { out.data.push(delink.Data { at: i.at, size: program.POINTER.to_u32(), ty: .Pointer }) }
+    out.labels = [delink.Label { at: s.at.to_u64(), name: s.name.clone(), within: s.within.clone(), primary: s.primary } for s in p.names.symbols if s.kind != .Function]
+    for c in p.names.calls {
+        let at = c.at.to_u64()
+        if p.names.primary_at(at) is .Some(_) { continue }
+        if labels.Facts.given(p, at) is .Some(label) { out.labels.push(delink.Label { at, name: label.name.clone(), within: label.within.clone() }) }
+    }
+    out.sort()
+    out
+}
+
+/// The types of a program by their number.
+priv struct Known { by: Map<u64, program.Type> }
+
+priv fn Known.of(p: program.Program) -> Known {
+    let by: Map<u64, program.Type> = Map.new()
+    for t in p.core { if t is .Base { id, .. } { by.insert(id, t.clone()) } }
+    for t in p.types { if t is .Base { id, .. } | .Struct { id, .. } | .Typedef { id, .. } { by.insert(id, t.clone()) } }
+    Known { by }
+}
+
+/// A named type in place of its name.
+priv fn Known.whole(k: Known, ty: program.Type) -> program.Type {
+    if ty is .Named { id, .. } { k.by.get_cloned(id) ?? ty.clone() } else { ty.clone() }
+}
+
+priv fn Known.is_undefined(k: Known, ty: program.Type) -> bool { ty is .Named { name, .. } && name == "undefined" }
+
+priv fn Known.shape(k: Known, ty: program.Type) -> delink.Type {
+    match k.whole(ty) {
+        .Pointer { .. } => .Pointer
+        // A text of wide letters in a structure is an array only for the decompiler.
+        .Array { count, of, .. } => if k.name(of.view()) == "wchar_t" { .Plain("unicode") } else { .Array { count, of: Box.new(k.shape(of.view())) } }
+        .Struct { name, fields, .. } => .Struct { name: name.clone(), fields: [delink.Field { name: f.name.clone(), offset: f.offset, size: k.size(f.ty), ty: k.shape(f.ty) } for f in fields] }
+        .Named { name, .. } | .Base { name, .. } | .Typedef { name, .. } | .Function { name, .. } => .Plain(name.clone())
+        .Void => .Plain("void")
+    }
+}
+
+priv fn Known.name(k: Known, ty: program.Type) -> str { if k.shape(ty) is .Plain(name) { name } else { "" } }
+
+priv fn Known.size(k: Known, ty: program.Type) -> u32 {
+    match k.whole(ty) {
+        .Pointer { size, .. } | .Array { size, .. } | .Struct { size, .. } | .Base { size, .. } | .Function { size, .. } => size
+        .Typedef { of, .. } => k.size(of.view())
+        .Named { size, .. } => size ?? 0
+        .Void => 0
+    }
+}

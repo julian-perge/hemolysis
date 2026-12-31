@@ -1,0 +1,75 @@
+namespace dev
+
+pub struct Step {
+    name: str
+    is_heavy: bool = false
+    /// It holds all places of slot, so no other heavy job runs beside it.
+    is_alone: bool = false
+    /// The steps that have to end first, when they run too. They build the same programs, and the second build of one is short.
+    after: Vec<str> = []
+}
+
+/// Goes through `steps` to collect all of them, or to find the one that is wanted.
+pub struct Table { wanted: str = "", all: Vec<Step> = [] }
+
+pub fn Table.light(mut t: Table, name: str, after: Vec<str> = []) -> bool {
+    t.all.push(Step { name: name.clone(), after: after.clone() })
+    t.wanted == name
+}
+
+/// Takes a place of slot.
+pub fn Table.heavy(mut t: Table, name: str, after: Vec<str> = []) -> bool {
+    t.all.push(Step { name: name.clone(), after: after.clone(), is_heavy: true })
+    t.wanted == name
+}
+
+/// Takes all places of slot, when every step before it in the table has ended.
+pub fn Table.last(mut t: Table, name: str) -> bool {
+    let after = [step.name.clone() for step in t.all]
+    t.all.push(Step { name: name.clone(), after, is_heavy: true, is_alone: true })
+    t.wanted == name
+}
+
+/// What must always hold on `main`, one line for each step. A step says what it found in its last line, and ends with 0 when all is right.
+priv fn steps(mut t: Table, at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    if t.light("reference") { return is_reference(at.set, "m0")? }
+    if t.light("vendor") { return vendored(at)? }
+    if t.light("exact") { return only_exact(at.set.root)? }
+    if t.light("check") { return run_here(at, at.blood, ["check"])? }
+    if t.light("lint") { return linted(at)? }
+    if t.light("scripts") { return only_blood(at.set.root)? }
+    if t.light("slot") { return slot_tests(at)? }
+    if t.heavy("test", ["slot"]) { return run_here(at, at.blood, ["test"])? }
+    if t.heavy("datatests") { return datatests(at)? }
+    if t.heavy("bare-c") { return bare_c(at)? }
+    if t.heavy("listing") { return listing(at)? }
+    if t.heavy("languages", ["commands", "hemo", "listing", "facts-c"]) { return languages(at)? }
+    if t.heavy("xbe") { return xbe_tables(at)? }
+    if t.heavy("facts-c") { return same_c(at, "m0", [])? }
+    if t.heavy("facts-all", ["facts-c"]) { return same_c(at, "m0", ["all"])? }
+    if t.heavy("data") { return data(at)? }
+    if t.heavy("facts") { return facts(at)? }
+    if t.heavy("operand") { return operand(at)? }
+    if t.heavy("constant", ["facts"]) { return constant(at)? }
+    if t.heavy("stack", ["facts"]) { return stack(at)? }
+    if t.heavy("relocs") { return relocs(at)? }
+    if t.heavy("symbols", ["relocs"]) { return symbols(at)? }
+    if t.heavy("relink", ["relocs"]) { return relink(at)? }
+    if t.heavy("export", ["relocs", "relink"]) { return exported(at)? }
+    if t.heavy("hemo") { return hemo(at)? }
+    if t.light("list") { return run_here(at, tool(at, "check"), ["list"])? }
+    if t.heavy("planted") { return planted(at)? }
+    if t.heavy("commands") { return commands(at)? }
+    if t.heavy("answers", ["commands"]) { return answers(at)? }
+    if t.heavy("mcp") { return mcp(at)? }
+    if t.last("cache") { return cache(at)? }
+    if t.last("speed") { return speed(at)? }
+    fail kit.problem("no step ${t.wanted}")
+}
+
+priv fn table(at: Place) -> Vec<Step> needs { Machine } {
+    let t = Table {}
+    // No step has the empty name, so this only collects.
+    let _ = steps(mut t, at) ?? 0
+    t.all
+}

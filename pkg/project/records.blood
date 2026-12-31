@@ -1,0 +1,106 @@
+namespace project
+
+// The facts for `program.engine.OnDemand`. Only the rows that a function asks for are read.
+
+impl program.engine.Records for Project {
+    fn shared(r: Self) -> program.Program fails { program.engine.Failed } {
+        let w = r.code.whole
+        let q = program.Program { options: w.options.clone(), blocks: w.blocks.clone(), core: w.core.clone(), types: w.types.clone() }
+        if !r.named { r.names.put_into(r.types, mut q) }
+        q.flows = r.code.flows.all()
+        q
+    }
+    fn place(r: Self, at: u64) -> Option<str> fails { program.engine.Failed } { place_at(r, at) }
+    fn bodies(r: Self) -> Vec<program.Span> fails { program.engine.Failed } { [program.Span { first: b.first.to_u64(), last: b.last.to_u64() } for b in r.code.bodies.all()] }
+    fn take(r: Self, first: u64, last: u64, mut read: program.engine.Read, mut p: program.Program) -> u64 fails { program.engine.Failed } {
+        let end = first
+        let q = program.Program {}
+        for x in r.data(first, last, mut end) { if read.add(.Symbol, x.at) { q.data.push(x.clone()) } }
+        for x in around(r.code.imports, first, last, { x => x.at + program.POINTER - 1 }, mut end) { if read.add(.Symbol, x.at) { q.imports.push(x.clone()) } }
+        if r.named { q.labels = [x.clone() for x in r.code.labels.between(first, last) if read.add(.Symbol, x.at)] }
+        else { for at in symbols_in(r, first, last) { if labels.records.label(r, at) is .Some(x) && read.add(.Symbol, at) { q.labels.push(x.clone()) } } }
+        if !r.named { for d in mut q.data { labels.records.name_data(r, mut d) } }
+        p.data.append_move(move q.data)
+        p.imports.append_move(move q.imports)
+        p.labels.append_move(move q.labels)
+        for x in around(r.code.functions, first, last, { x => x.entry + program.FUNCTION_SYMBOL - 1 }, mut end) {
+            if read.add(.Function, x.entry) && r.function(x.entry) is .Some(f) { p.functions.push(f.clone()) }
+        }
+        for x in around(r.code.undefined, first, last, { x => x.last }, mut end) { for s in r.without_bytes(x) { read.add_undefined(s, first, last, mut p) } }
+        end
+    }
+}
+
+/// The name of the instruction at an address, as a goto to it prints it.
+priv fn place_at(p: Project, at: u64) -> Option<str> { if !p.named { labels.records.place(p, at) } else if p.code.places.at(at) is .Some(x) { .Some(x.1.clone()) } else { .None } }
+
+/// What the C calls the place at an address where no function begins: data, or an instruction with a label.
+pub fn Project.place_name(p: Project, at: u64) -> Option<str> {
+    let end = at
+    for d in p.data(at, at, mut end) {
+        if d.at != at { continue }
+        let named = d.clone()
+        if !p.named { labels.records.name_data(p, mut named) }
+        return .Some(labels.path(named.within, named.name))
+    }
+    if place_at(p, at) is .Some(name) { return .Some(name) }
+    if !p.named { if labels.records.label(p, at) is .Some(l) { .Some(l.name.clone()) } else { .None } } else if p.code.labels.at(at) is .Some(l) { .Some(l.name.clone()) } else { .None }
+}
+
+/// The row that begins at `first` or before it, if it reaches so far, and all that begin after it up to `last`.
+priv fn around<T: bind.Pack>(t: Table<T>, first: u64, last: u64, end_of: T -> u64, mut end: u64) -> Vec<T> {
+    let rows = t.between(first + 1, last)
+    let k = t.position(first + 1)
+    if k > 0 {
+        let x = t.row(k - 1)
+        let to = end_of(x)
+        if to >= first { end = std.num.max(end, to); rows.push(move x) }
+    }
+    rows
+}
+
+/// The data that begins from `first` to `last` or covers `first`, without names. A byte where nothing stands is data too when it has a name.
+priv fn Project.data(p: Project, first: u64, last: u64, mut end: u64) -> Vec<program.Data> {
+    let rows = around(p.code.data, first, last, { x => x.at + x.size.to_u64() - 1 }, mut end)
+    if p.named { return rows }
+    for at in p.bytes { if at >= first && at <= last { rows.retain { x => x.at != at }; rows.push(byte(at).data(labels.Facts.used(p, at) != .None, labels.Facts.is_constant(p, at))) } }
+    let k = program.position(p.names.symbols.len(), first) { k => p.names.symbols[k].at.to_u64() }
+    while k < p.names.symbols.len() && p.names.symbols[k].at.to_u64() <= last {
+        let at = p.names.symbols[k].at.to_u64()
+        k += 1
+        if labels.Facts.is_memory(p, at) && !p.code.has(at) && !(rows.any { x => x.at == at }) { rows.push(program.Data { at, size: 1, name: "", constant: labels.Facts.is_constant(p, at), ty: program.undefined() }) }
+    }
+    rows
+}
+/// Whether an address is one of `bytes`.
+priv fn is_byte(p: Project, at: u64) -> bool { let k = program.position(p.bytes.len(), at) { k => p.bytes[k] }; k < p.bytes.len() && p.bytes[k] == at }
+priv fn byte(at: u64) -> analysis.data.Item { analysis.data.Item { at, size: 1, what: .Undefined } }
+/// The parts of a range in which none of `bytes` is.
+priv fn Project.without_bytes(p: Project, s: program.Span) -> Vec<program.Span> {
+    let out: Vec<program.Span> = []
+    let first = s.first
+    for at in p.bytes {
+        if at < first || at > s.last { continue }
+        if at > first { out.push(program.Span { first, last: at - 1 }) }
+        first = at + 1
+    }
+    if first <= s.last { out.push(program.Span { first, last: s.last }) }
+    out
+}
+/// Bring data and undefined bytes of a whole program in line with `bytes`.
+priv fn put_bytes(p: Project, mut q: program.Program) {
+    let end: u64 = 0
+    q.data = p.data(0, std.u32.MAX.to_u64(), mut end)
+    let undefined: Vec<program.Span> = []
+    for s in q.undefined { undefined.append_copy(p.without_bytes(s)) }
+    q.undefined = move undefined
+    q.sort()
+}
+
+/// What stands where there is no code, in order of address.
+pub fn Project.items(p: Project) -> Vec<analysis.data.Item> {
+    let out = p.code.items.all()
+    for at in p.bytes { out.push(byte(at)) }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}

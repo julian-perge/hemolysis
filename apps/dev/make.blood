@@ -1,0 +1,227 @@
+/// Runs of Ghidra that make reference data:
+///   dev reference make [NAME]       everything in m0, from the game file and the text files of bustin-out-decomp, in one new project. It lands in NAME (default
+///                                   m0) of the setting "ref", and NAME-work keeps the project and the logs. It takes about 6 minutes
+///     functions variables instructions data strings references symbols comments bookmarks types externals blocks (.tsv)
+///     program.txt   what Ghidra tells its decompiler, see HemoProgram.java     pcode.tsv   raw p-code of every instruction
+///     c/            the C of every function, as ghidra-mcp's force_decompile gives it
+///     build/        what the decomp has in its build/: strings.tsv and target/{relocs.tsv,symbols.tsv,text.obj,units.txt,units/}
+///     symbols.txt   the decomp's config/symbols.txt, which all this comes from
+///     c.sha256, units.sha256   the SHA-256 of every file in c/ and in build/target/units/
+///   dev reference xbe NAME FILE     what ghidra-xbe makes of an XBE, without any analysis. In xbe/NAME: loader/ after the loader, xtlid/ the symbols after its
+///                                   XTLID analyzer too, the names inside the extension, import.log, and file.xbe, the file
+/// Both refuse to write over data that is there. Ghidra's settings are new ones in the work folder, with copies of the extensions.
+namespace dev
+
+priv const GAME_SHA1: str = "cd46fd3bf40471823076ca795fec9b1feda4f984"
+
+priv const NAME_OF_DATA: Option<regex.Matcher> = kit.re.compiled(r"^[a-z0-9-]+$")
+
+/// A line of a script in Ghidra's log.
+priv const SCRIPT_LINE: Option<regex.Matcher> = kit.re.compiled(r"^INFO  (.*) \(GhidraScript\) *$")
+
+priv const LOADER_LINE: str = "Using Loader: Xbox Executable Format"
+
+/// An installed Ghidra and the folder that a run of it may write to.
+pub struct Ghidra { set: settings.Settings, work: str, env: Vec<(str, str)> }
+
+/// An argument file for java. In quotes it takes `\` as the start of an escape.
+priv fn java_arguments(words: Vec<str>) -> str {
+    std.text.join(["\"${word.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"\n" for word in words], "")
+}
+
+/// A new work folder with an empty project and settings.
+priv fn new_ghidra(set: settings.Settings, work: str) -> Ghidra needs { Machine } fails { kit.Problem } {
+    std.sys.Fs.remove_tree(work) catch { e => fail broken(e) }
+    std.sys.Fs.make_dir_all("$work/project") catch { e => fail broken(e) }
+    for name in ["ghidra-xbe", "ghidra-delinker-extension"] {
+        copy_folder("${set.extensions.value}/$name", "$work/config/ghidra/ghidra_12.2_PUBLIC/Extensions/$name")?
+    }
+    Ghidra { set: set.clone(), work: work.clone(), env: [("XDG_CONFIG_HOME", "$work/config"), ("XDG_CACHE_HOME", "$work/cache"), ("PYTHONDONTWRITEBYTECODE", "1")] }
+}
+
+/// Starts java. Its output is $work/NAME.log. Windows ends a line in another way, and the reference has the way of the other systems.
+priv fn Ghidra.java(g: Ghidra, name: str, words: Vec<str>) -> std.sys.IoChild needs { Machine } fails { kit.Problem } {
+    let file = "${g.work}/$name.args"
+    // Outside of the home folder, Ghidra would put the name of the user into the path of its settings, and not find the extensions.
+    let all: Vec<str> = ["-Dline.separator=\n", "-Duser.home=${g.work}"]
+    for word in words { all.push(word.clone()) }
+    kit.files.write(file, std.bytes.of_str(java_arguments(all)))?
+    let command = kit.run.command([g.set.java.value.clone(), "@$file"], "")
+    command.env = .Some(kit.run.environment(g.env))
+    let streams = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "${g.work}/$name.log", append: false }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(command, streams) catch { e => fail broken(e) }
+}
+
+/// What support/analyzeHeadless does, but for the search for a JDK.
+pub fn Ghidra.headless(g: Ghidra, name: str, more: Vec<str>) needs { Machine } fails { kit.Problem } {
+    let home = g.set.ghidra.value.clone()
+    let words = kit.run.text([g.set.java.value.clone(), "-cp", "$home/support/LaunchSupport.jar", "LaunchSupport", home.clone(), "-vmargs"])?.lines()
+    words.append_move(["-Xmx2G", "-XX:ParallelGCThreads=2", "-XX:CICompilerCount=2", "-cp", "$home/Ghidra/Framework/Utility/lib/Utility.jar"])
+    words.append_move(["ghidra.Ghidra", "ghidra.app.util.headless.AnalyzeHeadless", "${g.work}/project", "P"])
+    for word in more { words.push(word.clone()) }
+    let run = g.java(name, words)?
+    let exit = std.sys.IoChild.wait(move run) catch { e => fail broken(e) }
+    let log = kit.files.read_text("${g.work}/$name.log")?
+    // Ghidra ends with 0 when a script fails.
+    if !(exit is .Code(0)) || log.contains("SCRIPT ERROR") || log.contains("Import failed") { fail kit.problem("Ghidra failed ($exit), see ${g.work}/$name.log: ${log.lines().get_cloned(0) ?? "it is empty"}") }
+    for line in log.lines() { if kit.re.groups(SCRIPT_LINE, line) is .Some(found) { kit.say("  ${found[1]}")? } }
+}
+
+priv fn step_line(text: str) needs { Machine } fails { kit.Problem } {
+    kit.say("${std.time.format_civil(std.time.local(std.sys.Clock.wall()) catch { _ => fail kit.problem("this computer has no local time") }, "%H:%M:%S")} $text")?
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { kit.Problem } {
+    try {
+        let socket = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.local_port(socket)?
+    } catch { e => fail broken(e) }
+}
+
+/// A question to the server of ghidra-mcp.
+priv fn post(url: str, body: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    kit.run.output(["curl", "-sf", "-m", "900", "-X", "POST", url.clone(), "-H", "Content-Type: application/json", "-d", body.clone()])?
+}
+
+/// Runs a module of the decomp, whose exit code has to be 0.
+priv fn bodecomp(folder: str, words: str, env: Vec<(str, str)>) needs { Machine } fails { kit.Problem } {
+    let all: Vec<str> = ["python3", "-m"]
+    all.append_move("bodecomp.$words".split(" "))
+    let done = kit.run.Start { words: all, folder: folder.clone(), env: env.clone() }.output()?
+    kit.say("${done.stdout}${done.stderr}".trim())?
+    if !(done.status is .Code(0)) { fail kit.problem("bodecomp.$words ended with ${done.status}") }
+}
+
+/// Puts the names of symbols.txt into the project with `bodecomp.sync`, which asks a server of ghidra-mcp.
+priv fn apply_names(g: Ghidra, decomp: str) needs { Machine } fails { kit.Problem } {
+    let home = g.set.ghidra.value.clone()
+    let url = "http://127.0.0.1:${free_port()?}"
+    let jars: Vec<str> = [g.set.mcp.value.clone()]
+    for part in ["Framework", "Features", "Processors"] { jars.append_move([path.clone() for path in kit.files.below("$home/Ghidra/$part", ".jar")? if path.replace("\\", "/").contains("/lib/")]) }
+    jars.append_move([path.clone() for path in kit.files.below(g.set.extensions.value, ".jar")? if path.replace("\\", "/").contains("/lib/")])
+    let separator = if std.os.target() is .Windows { ";" } else { ":" }
+    let server = g.java("server", ["-Xmx4g", "-Dghidra.home=$home", "-Dapplication.name=GhidraMCP", "-classpath", std.text.join(jars, separator), "com.xebyte.headless.GhidraMCPHeadlessServer",
+        "--bind", "127.0.0.1", "--port", url[url.rfind(":") ?? 0..].clone().replace(":", ""), "--project", "${g.work}/project/P.gpr"])?
+    defer std.sys.IoChild.abort(move server)
+    let tries: u64 = 0
+    while !(kit.run.output(["curl", "-s", "-m", "2", "$url/check_connection"])?.status is .Code(0)) {
+        tries += 1
+        if tries > 180 { fail kit.problem("the ghidra-mcp server does not answer, see ${g.work}/server.log") }
+        std.sys.Clock.sleep(std.time.nanos(500_000_000))
+    }
+    let opened = post("$url/open_program", r#"{"path": "/default.xbe", "auto_analyze": false}"#)?
+    if !(opened.status is .Code(0)) { fail kit.problem("the ghidra-mcp server did not open the program, see ${g.work}/server.log") }
+    let env: Vec<(str, str)> = [("GHIDRA_MCP_URL", url.clone()), ("PYTHONDONTWRITEBYTECODE", "1")]
+    bodecomp(decomp, "sync apply", env)?
+    bodecomp(decomp, "sync check", env)?
+    // It closes the project before it ends.
+    let _ = post("$url/exit_ghidra", "{}")?
+    let _ = server.wait_within(60_000_000_000) catch { e => fail broken(e) }
+}
+
+/// The folder for new data, which may not be there yet.
+priv fn place_for(set: settings.Settings, name: str) -> str needs { Machine } fails { kit.Problem } {
+    let out = "${set.reference.value}/$name"
+    if !kit.re.matches(NAME_OF_DATA, kit.path.name(out)) { fail kit.problem("$name is no name for reference data, use a to z, 0 to 9 and -") }
+    if kit.path.is_there(out) { fail kit.problem("$out is there already, and nothing here writes over it") }
+    out
+}
+
+priv fn make_all(set: settings.Settings, name: str) -> u8 needs { Machine } fails { kit.Problem } {
+    let out = place_for(set, name)?
+    let game = "${set.reference.value}/default.xbe"
+    if std.enc.hex_str(std.crypto.sha1(kit.files.read(game)?)) != GAME_SHA1 { fail kit.problem("$game is not the game file") }
+    let work = "$out-work"
+    let g = new_ghidra(set, work)?
+    let (new, decomp) = ("$work/new", "$work/decomp")
+    copy_decomp(set, decomp)?
+    kit.files.write("$decomp/orig/default.xbe", kit.files.read(game)?)?
+    for folder in ["$new/c", "$decomp/build/target", "$decomp/ghidra"] { std.sys.Fs.make_dir_all(folder) catch { e => fail broken(e) } }
+
+    step_line("import and analysis")?
+    g.headless("import", ["-import", game.clone()])?
+    if !kit.files.read_text("$work/import.log")?.contains(LOADER_LINE) { fail kit.problem("the XBE loader was not used, see $work/import.log") }
+
+    step_line("functions from symbols.txt")?
+    let starts = ["${c[0][2..]}\n" for c in cells_of("$decomp/config/symbols.txt")? if c[1] == "function"]
+    kit.files.write("$work/starts.txt", std.bytes.of_str(std.text.join(starts, "")))?
+    let folders = "${set.root}/tools/reference/ghidra_scripts;$decomp/tools/ghidra_scripts"
+    g.headless("functions", ["-process", "default.xbe", "-noanalysis", "-scriptPath", folders.clone(), "-postScript", "CreateFunctions.java", "$work/starts.txt", "$work/rejected.txt", "starts"])?
+    if kit.files.read("$work/rejected.txt")?.len() > 0 { fail kit.problem("some functions could not be created, see $work/rejected.txt") }
+
+    step_line("names from symbols.txt")?
+    apply_names(g, decomp)?
+    for file in kit.files.names("$work/project")? { if file.contains(".lock") { std.sys.Fs.remove("$work/project/$file") ?? () } }
+
+    step_line("exports")?
+    let target = "$decomp/build/target"
+    // ExportTextObject.java turns thunks into functions, so it and the tables of the delinker come last.
+    g.headless("export", ["-process", "default.xbe", "-readOnly", "-noanalysis", "-scriptPath", folders,
+        "-postScript", "HemoSwitchLabels.java", "-postScript", "HemoTables.java", new.clone(), "-postScript", "HemoProgram.java", new.clone(), "-postScript", "HemoC.java", "$new/c",
+        "-postScript", "ExportStringRefs.java", "$decomp/build/strings.tsv",
+        "-postScript", "ExportTextObject.java", "$target/text.obj", "-postScript", "ExportDelinkTables.java", "$target/relocs.tsv", "$target/symbols.tsv"])?
+    for step in ["split", "unitsplit"] { bodecomp(decomp, step, [("PYTHONDONTWRITEBYTECODE", "1")])? }
+    std.sys.Fs.rename("$decomp/build", "$new/build") catch { e => fail broken(e) }
+    kit.files.write("$new/symbols.txt", kit.files.read("$decomp/config/symbols.txt")?)?
+    kit.files.write("$new/c.sha256", std.bytes.of_str(hashes("$new/c")?))?
+    kit.files.write("$new/units.sha256", std.bytes.of_str(hashes("$new/build/target/units")?))?
+    std.sys.Fs.rename(new, out) catch { e => fail broken(e) }
+    step_line("done: $out")?
+    0
+}
+
+priv fn make_xbe(set: settings.Settings, name: str, file: str) -> u8 needs { Machine } fails { kit.Problem } {
+    let out = place_for(set, "xbe/$name")?
+    let bytes = kit.files.read(file)?
+    // Ghidra writes the name of the file into its tables, and those in the reference have default.xbe or file.xbe.
+    let g = new_ghidra(set, "$out-work")?
+    let new = "${g.work}/new"
+    std.sys.Fs.make_dir_all("$new/loader") catch { e => fail broken(e) }
+    g.headless("import", ["-import", file.clone(), "-noanalysis", "-scriptPath", "${set.root}/apps/xbe-tables/ghidra_scripts;${set.root}/tools/reference/ghidra_scripts",
+        "-postScript", "HemoTables.java", "$new/loader", "-postScript", "XbeLoaderTables.java", new.clone()])?
+    let log = kit.files.read("${g.work}/import.log")?
+    if !std.text.from_utf8_lossy(log).contains(LOADER_LINE) { fail kit.problem("the XBE loader was not used for $file, see ${g.work}/import.log") }
+    kit.files.write("$new/import.log", log)?
+    kit.files.write("$new/file.xbe", bytes)?
+    std.sys.Fs.rename(new, out) catch { e => fail broken(e) }
+    std.sys.Fs.remove_tree(g.work) ?? ()
+    kit.say("$out: ${line_count(kit.files.read("$out/loader/symbols.tsv")?)} symbols, ${line_count(kit.files.read("$out/loader/data.tsv")?)} data items")?
+    0
+}
+
+/// Runs this command again in a place of slot, or returns `.None` when it has one.
+priv fn in_slot(set: settings.Settings) -> Option<u8> needs { Machine } fails { kit.Problem } {
+    if std.sys.Env.var_non_empty("HEMO_SLOT_HELD").is_some() { return .None }
+    let _ = build(set, ["slot"])?
+    let words: Vec<str> = ["${set.root}/tools/bin/slot${ending()}", "heavy", std.sys.Process.self_path() catch { e => fail broken(e) }]
+    words.append_move(std.os.args())
+    .Some(kit.run.attached(words)?)
+}
+
+/// `dev vendor xbe-names`: pkg/xbe/kernel.blood and pkg/xbe/xtlid.blood, from the tables inside ghidra-xbe that `dev reference xbe default` wrote.
+priv fn make_xbe_names(set: settings.Settings, out: str) -> u8 needs { Machine } fails { kit.Problem } {
+    let from = "${set.reference.value}/xbe/default"
+    let (kernel, xtlid) = (cells_of("$from/kernel.tsv")?, cells_of("$from/xtlid.tsv")?)
+    let exports = std.text.join(["    \"${c[1]}\", // ${c[0]}\n" for c in kernel], "")
+    let functions = std.text.join(["    (0x${c[0]}, \"${c[1]}\", \"${c[2].replace("$", "$$")}\"),\n" for c in xtlid], "")
+    kit.files.write("$out/kernel.blood", std.bytes.of_str("""
+        // Made by `dev vendor xbe-names`.
+        namespace xbe
+
+        /// What the Xbox kernel exports, by ordinal. An empty name means that the loader knows none.
+        pub const KERNEL: [str; ${kernel.len()}] = [
+        $exports]
+
+        """))?
+    kit.files.write("$out/xtlid.blood", std.bytes.of_str("""
+        // Made by `dev vendor xbe-names`.
+        namespace xbe
+
+        /// Functions of the libraries by the number that .XTLID gives them, in order: number, library, name.
+        pub const XTLID: [(u32, str, str); ${xtlid.len()}] = [
+        $functions]
+
+        """))?
+    0
+}

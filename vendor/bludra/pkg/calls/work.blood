@@ -1,0 +1,42 @@
+namespace calls
+
+/// Memory that is used again for each call and each function. Nothing in it means anything between two passes.
+pub struct Work {
+    pub frame_read: bool = false
+    pub frame_state: u64 = 0
+    pub ancestors: Ancestors = Ancestors {}
+    /// Do everything the original does, also what leaves no trace in the C: constants in place of trials that go at once, numbers of
+    /// trials for gaps. For comparisons of whole states after each action; `decomp` turns it off.
+    pub exact: bool = true
+    /// Do it the original's way, and fail if the short way would have come to another result.
+    pub checking: bool = false
+    pub alias: expr.AliasChecker = expr.AliasChecker {}
+    /// The original has asked `alias` by now, for a trial that was not looked at here. It is worked out before an input of a call goes that
+    /// could be a pointer into the stack, because that would change the answer.
+    pub alias_due: bool = false
+    /// What is known of the present function: no call looks for its inputs any more; which calls are indirect, as long as
+    /// there are `count` calls, because none is ever added or becomes indirect later.
+    pub settled: bool = false
+    /// Which pass of heritage `clear_rest` has looked at.
+    pub rested: i32 = -1
+    pub count: u64 = 0
+    pub indirect: Vec<u32> = []
+    /// An address at which the program has no function. With Control Flow Guard all virtual calls go to one like that.
+    pub nowhere: Option<u64> = .None
+    /// `taken_by` of the call that is looked at. See better.blood.
+    pub taken: u32 = 0
+    /// Varnodes for the inputs and outputs of a call.
+    pub ins: Vec<u32> = []
+    pub outs: Vec<u32> = []
+    /// Ops to destroy, varnodes marked, and the like.
+    pub ops: Vec<u32> = []
+    pub vars: Vec<u32> = []
+    pub solver: StackSolver = StackSolver {}
+    pub refs: Vec<InputRef> = []
+    pub spare_refs: Vec<InputRef> = []
+    pub active: proto.Active
+}
+/// Before each function, and when it is started again. Without it a Work must be `exact`.
+pub fn Work.reset(mut w: Work) { w.frame_read = false; w.settled = false; w.rested = -1; w.count = 0; w.indirect.clear(); w.nowhere = .None }
+pub fn Work.default() -> Work { Work { active: proto.Active.new(false) } }
+

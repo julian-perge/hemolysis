@@ -1,0 +1,226 @@
+namespace analysis.operand
+
+// The references that Ghidra gives an instruction when it puts it into a program, before any analysis. Ported from
+// CodeManager.addReferencesForInstruction, RefTypeFactory and SleighInstructionPrototype.
+//
+// Only addresses in the space of the code count. Ghidra also has references to other spaces of memory, and none to an address that has the name of a
+// register. x86 has no such names, HCS12 and PIC do.
+
+/// The references of one instruction. `over` is what the instruction does in place of what it looks like, as `Program.flows` has it.
+pub fn references(s: sleigh.Sla, i: listing.Instruction, over: Option<program.Flow>) -> Vec<analysis.Reference> {
+    let out: Vec<analysis.Reference> = []
+    // Which targets an operand has shown.
+    let shown = Vec.filled(i.targets.len(), false)
+    // How many flows wait for an operand. A reference to data counts too, so it can end below zero.
+    let wait = i.targets.len().to_i64()
+    for n in 0..i.operands.len() {
+        let o = i.operands[n]
+        let any = false
+        for h in o.shown {
+            let .Some(at) = address(s, h) else { continue }
+            any = true
+            wait -= 1
+            add(mut out, i, .Some(n.to_u32()), at, operand_kind(s, i, o.handle, at, mut shown))
+        }
+        if any || wait <= 0 || !o.handle.fresh { continue }
+        if address(s, o.handle) is .Some(at) { wait -= 1; add(mut out, i, .Some(n.to_u32()), at, operand_kind(s, i, o.handle, at, mut shown)) }
+    }
+    for k in 0..i.targets.len() {
+        if shown[k] { continue }
+        let at = i.targets[k]
+        let kind = flow_to(i, i.kind, at)
+        // A jump to the next instruction is no reference.
+        if kind is .Jump | .ConditionalJump && at == i.addr + i.length.to_u64() && i.kind.falls() { continue }
+        add(mut out, i, .None, at, .Flow(kind))
+    }
+    if over is .Some(v) { apply(i, v, mut out) }
+    out
+}
+
+/// What Instruction.setFlowOverride does with the references that are there.
+priv fn apply(i: listing.Instruction, over: program.Flow, mut out: Vec<analysis.Reference>) {
+    // Ghidra finds no target then, and leaves the reference as it is.
+    if over is .Return && i.targets.len() == 1 { return }
+    for r in mut out {
+        let .Flow(old) = r.kind else { continue }
+        let .Memory(at) = r.to else { continue }
+        if i.kind.is_call() && old.is_call() || i.kind.is_jump() && old.is_jump() { r.kind = .Flow(flow_to(i, overridden(i.kind, over), at)) }
+    }
+}
+
+/// The address that stands there, if it is one and not a place that is computed.
+priv fn address(s: sleigh.Sla, h: sleigh.Hand) -> Option<u64> {
+    if h.space == s.code && h.ptr_space == sleigh.NONE { .Some(h.offset & s.spaces[s.code].highest) } else { .None }
+}
+
+priv fn add(mut out: Vec<analysis.Reference>, i: listing.Instruction, operand: Option<u32>, at: u64, kind: analysis.Reference.Kind) {
+    let primary = true
+    for r in mut out {
+        if r.operand != operand { continue }
+        if r.to == analysis.Reference.Target.Memory(at) { r.kind = r.kind.join(kind); return }
+        primary = false
+    }
+    out.push(analysis.Reference { from: i.addr, to: .Memory(at), operand, kind, source: .Default, primary })
+}
+
+/// The kind of a reference from an operand. A target of the instruction is marked in `shown`, and is one flow only once.
+priv fn operand_kind(s: sleigh.Sla, i: listing.Instruction, h: sleigh.Hand, at: u64, mut shown: Vec<bool>) -> analysis.Reference.Kind {
+    if i.targets.contains(at) {
+        for k in 0..i.targets.len() { if i.targets[k] == at && !shown[k] { shown[k] = true; return .Flow(flow_to(i, i.kind, at)) } }
+        return .Data
+    }
+    let (read, write) = uses(s, i.pcode, at)
+    if read && write { return .ReadWrite }
+    if read { return if goes_on(i.pcode, h) { .Indirection } else { .Read } }
+    if write { return .Write }
+    number_kind(s, i.pcode, at) ?? .Data
+}
+
+/// The kind of a reference to an address that the instruction has only as a number. RefTypeFactory.getDefaultMemoryRefType. `kind` is the flow of the
+/// instruction, with the one that the program says it has.
+pub fn kind_of_number(s: sleigh.Sla, i: listing.Instruction, kind: listing.FlowKind, at: u64) -> analysis.Reference.Kind {
+    if number_kind(s, i.pcode, at) is .Some(k) { return k }
+    let flow: listing.FlowKind = match kind {
+        .ConditionalComputedJump | .ConditionalComputedCall | .ConditionalJump | .ConditionalCall => kind,
+        .ComputedJump => kind,
+        .ComputedCall | .ComputedCallTerminator => .ComputedCall,
+        .Jump | .JumpTerminator => .Jump,
+        .Call | .CallTerminator => .Call,
+        _ => return .Data,
+    }
+    .Flow(flow)
+}
+
+/// The kind of flow to one of the targets. RefTypeFactory.getDefaultFlowType.
+priv fn flow_to(i: listing.Instruction, kind: listing.FlowKind, at: u64) -> listing.FlowKind {
+    if kind != .Invalid && i.targets.len() <= 1 {
+        return match kind {
+            .Jump | .JumpTerminator => .Jump,
+            .Call | .CallTerminator => .Call,
+            .ConditionalJump | .ConditionalCall => kind,
+            _ => .Invalid,
+        }
+    }
+    for op in i.pcode.ops {
+        if (op.code == BRANCH || op.code == CBRANCH || op.code == CALL) && i.pcode.vars[op.first].offset == at {
+            return if op.code == CALL { .ConditionalCall } else { .ConditionalJump }
+        }
+    }
+    .Invalid
+}
+
+/// FlowOverride.getModifiedFlowType.
+pub fn overridden(kind: listing.FlowKind, over: program.Flow) -> listing.FlowKind {
+    if kind is .FallThrough | .Invalid { return kind }
+    match over {
+        .Branch => match kind {
+            .ConditionalTerminator => .ConditionalComputedJump,
+            .ConditionalCall | .ConditionalComputedCall => .ConditionalJump,
+            .Call => .Jump,
+            .ComputedCall | .ComputedCallTerminator | .CallTerminator | .Terminator => .ComputedJump,
+            _ => kind,
+        },
+        .Call => match kind {
+            .ConditionalTerminator => .ConditionalComputedCall,
+            .ConditionalJump | .ConditionalComputedJump => .ConditionalCall,
+            .ComputedJump | .Terminator => .ComputedCall,
+            .JumpTerminator => .CallTerminator,
+            .Jump => .Call,
+            _ => kind,
+        },
+        .CallReturn => match kind {
+            .ConditionalComputedJump | .ConditionalComputedCall => .ConditionalComputedCall,
+            .ConditionalJump | .ConditionalCall => kind,
+            .Jump | .Call => .CallTerminator,
+            _ => .ComputedCallTerminator,
+        },
+        .Return => match kind {
+            .Jump | .ComputedJump | .Call | .ComputedCall | .Terminator | .JumpTerminator | .CallTerminator | .ComputedCallTerminator => .Terminator,
+            _ => .ConditionalTerminator,
+        },
+    }
+}
+
+// The numbers of operations.
+priv const COPY: u8 = 1
+priv const LOAD: u8 = 2
+priv const STORE: u8 = 3
+priv const BRANCH: u8 = 4
+priv const CBRANCH: u8 = 5
+priv const BRANCHIND: u8 = 6
+priv const CALL: u8 = 7
+priv const CALLIND: u8 = 8
+priv const RETURN: u8 = 10
+priv const ZEXT: u8 = 17
+
+priv fn is_at(s: sleigh.Sla, v: sleigh.Var, at: u64) -> bool { v.space == s.code && v.offset == at }
+/// The constant address of a LOAD or STORE.
+priv fn points_at(s: sleigh.Sla, p: sleigh.Pcode, op: sleigh.Op, at: u64) -> bool {
+    let to = p.vars[op.first + op.outs.to_u32() + 1]
+    p.vars[op.first + op.outs.to_u32()].offset == s.code.to_u64() && s.spaces[to.space].kind is .Constant && to.offset == at
+}
+
+/// Whether the instruction reads what was at an address before it, and whether it writes there. getInputObjects and getResultObjects.
+priv fn uses(s: sleigh.Sla, p: sleigh.Pcode, at: u64) -> (bool, bool) {
+    let (read, write) = (false, false)
+    for op in p.ops {
+        let from = op.first + op.outs.to_u32()
+        if !read && !write && op.code != CALL && op.code != BRANCH {
+            // The first input of these is no value.
+            let skip: u32 = if op.code == CBRANCH || op.code == LOAD || op.code == STORE { 1 } else { 0 }
+            for k in from + skip..from + op.ins.to_u32() { if is_at(s, p.vars[k], at) { read = true } }
+            if op.code == LOAD && points_at(s, p, op, at) { read = true }
+        }
+        if op.code == STORE && points_at(s, p, op, at) || op.outs > 0 && is_at(s, p.vars[op.first], at) { write = true }
+    }
+    (read, write)
+}
+
+/// Whether the program goes on at what an operand holds. The part of getOperandRefType that decides between READ and INDIRECTION.
+priv fn goes_on(p: sleigh.Pcode, h: sleigh.Hand) -> bool {
+    if !h.fresh { return false }
+    for op in p.ops {
+        let to = op.code == BRANCH || op.code == CBRANCH || op.code == CALL
+        let through = op.code == BRANCHIND || op.code == CALLIND || op.code == RETURN
+        if !to && !through { continue }
+        let v = p.vars[op.first]
+        if v.size != h.size { continue }
+        if through && h.ptr_space != sleigh.NONE && v.space == h.tmp_space && v.offset == h.tmp_offset { return true }
+        if h.ptr_space == sleigh.NONE && v.space == h.space && v.offset == h.offset { return through }
+    }
+    false
+}
+
+/// What the p-code does with a number that equals the address. RefTypeFactory.getMemRefType. Ghidra looks for STORE too, but compares the numbers of two
+/// different spaces there, so it never finds one.
+priv fn number_kind(s: sleigh.Sla, p: sleigh.Pcode, at: u64) -> Option<analysis.Reference.Kind> {
+    let kind: Option<analysis.Reference.Kind> = .None
+    let pointer: Option<sleigh.Var> = .None
+    let value: Option<sleigh.Var> = .None
+    for op in p.ops {
+        if op.ins == 0 { continue }
+        let from = op.first + op.outs.to_u32()
+        let first = p.vars[from]
+        if (op.code == COPY || op.code == ZEXT) && s.spaces[first.space].kind is .Constant && first.offset == at {
+            pointer = .Some(p.vars[op.first])
+            kind = .Some(.Data)
+            continue
+        }
+        if op.code == LOAD {
+            let v = p.vars[from + 1]
+            if first.offset == s.code.to_u64() && (v.offset == at || pointer is .Some(q) && same(v, q)) {
+                kind = .Some(.Read)
+                value = .Some(p.vars[op.first])
+            }
+        } else if op.code != STORE {
+            for k in from..from + op.ins.to_u32() {
+                let v = p.vars[k]
+                if kind is .None && s.spaces[v.space].kind is .Constant && v.offset == at { kind = .Some(.Data) }
+                if is_at(s, v, at) { kind = .Some(.Read) }
+            }
+        }
+        if op.code >= BRANCH && op.code <= CALLIND && value is .Some(v) && same(first, v) { return .Some(.Indirection) }
+    }
+    kind
+}
+priv fn same(a: sleigh.Var, b: sleigh.Var) -> bool { a.space == b.space && a.offset == b.offset && a.size == b.size }

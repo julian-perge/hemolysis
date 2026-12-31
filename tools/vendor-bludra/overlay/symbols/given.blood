@@ -1,0 +1,79 @@
+namespace symbols
+
+/// A function that Ghidra has told of, as FunctionSymbol::decode makes it: with the name to print, its id, and as many bytes as it says, up to 8.
+pub fn Table.add_given_function(mut t: Table, base: Table, a: proto.Arch, j: proto.Joins, mut f: types.Factory, s: u32, at: proto.Addr, name: str, display: str, id: u64, size: i32) -> u32 fails { Bad } {
+    let x = function_symbol(s, f.code(), if size > 1 && size <= 8 && size > a.min_function { size } else { a.min_function })
+    x.id = id
+    let y = t.enter(base, f, x, name, display)?
+    let _ = t.add_entry(base, a, j, f, y, at, proto.Addr {})?
+    y
+}
+
+/// ScopeLocal::collectNameRecs: symbols of the function's scope with a locked name but no locked type become recommendations, and go if they are no parameters.
+pub fn Table.collect_names(mut t: Table, base: Table, f: types.Factory) {
+    t.local.names.clear()
+    t.local.hashes.clear()
+    let list: Vec<u32> = []
+    let y = t.first_by_name(base, t.mine)
+    while y != NONE { list.push(y); y = t.next_by_name(base, y) }
+    for y in list {
+        let s = t.symbol(base, y).to_owned()
+        if !s.is_name_locked() || s.is_type_locked() || s.first == NONE { continue }
+        let e = t.entry(base, s.first).to_owned()
+        let name = t.name(base, y).to_owned()
+        if s.show & show.THIS != 0 && !e.is_dynamic() && f.at(s.ty).meta == types.TYPE_PTR && f.at(f.at(s.ty).elem).meta == types.TYPE_STRUCT { t.local.types.push(TypeHint { at: e.addr(), ty: s.ty }) }
+        if e.is_dynamic() { t.local.hashes.push(HashHint { using: e.first_use(), hash: e.hash(), id: s.id, name }) } else { t.local.names.push(NameHint { at: e.addr(), using: e.first_use(), size: e.size, id: s.id, name }) }
+        if s.category < 0 { t.remove_symbol(base, y) }
+    }
+}
+
+/// Make a symbol just read known to its namespace, which then owns its places: ScopeGhidraNamespace::addMapInternal. And make its name to print legal in C.
+pub fn Table.settle_given(mut t: Table, base: Table, s: u32, y: u32) {
+    if s != t.global { let e = t.symbol(base, y).first; while e != NONE { let x = t.entry(base, e).to_owned(); if !x.is_dynamic() { t.add_range(base, s, x.space, x.offset, x.end()) }; e = t.next_entry_of(base, e) } }
+    if is_legal(t.display(base, y)) { return }
+    let shown = legal_name(t.display(base, y))
+    let x = t.symbol(base, y).to_owned()
+    let (at, len) = t.keep_text(shown)
+    x.display_at = at
+    x.display_len = len
+    t.set_symbol(y, x)
+}
+
+priv const AFTER_FIRST: u8 = 1
+priv const IN_TEMPLATE: u8 = 2
+priv const IN_OPERATOR: u8 = 4
+priv const AT_FIRST: u8 = 8
+priv fn legal_places(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return 7 }
+    match c {
+        '_' => 15,
+        '*' | '(' | ')' | '[' | ']' | '&' => 6,
+        ':' | ',' => 2,
+        '+' | '-' | '|' | '=' | '!' | '/' | '%' | '^' => 4,
+        '~' => 14,
+        _ => 0,
+    }
+}
+priv fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c >= 128 }
+/// Nothing in it that Java's printer would replace, but for names with templates or operators, which `legal_name` looks at.
+pub fn is_legal(s: [u8]) -> bool {
+    for i in 0..s.len() { let c = s[i]; if !(is_letter(c) || c == '_' || i > 0 && c >= '0' && c <= '9') { return false } }
+    true
+}
+/// IllegalCharCppTransformer of Ghidra's Java side, which goes over names of functions, variables, types, fields and labels as they are printed:
+/// what cannot stand in a name of C++ becomes `_`.
+pub fn legal_name(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let depth: u32 = 0
+    for i in 0..d.len() {
+        let c = d[i]
+        let ok = is_letter(c)
+        if c == '<' { depth += 1; ok = true } else if c == '>' { if depth > 0 { depth -= 1 }; ok = true } else if !ok {
+            let k = legal_places(c)
+            ok = k & AFTER_FIRST != 0 && i > 0 || k & AT_FIRST != 0 && i == 0 || k & IN_TEMPLATE != 0 && depth > 0 || k & IN_OPERATOR != 0 && i >= 8 && i <= 10 && s.starts_with("operator")
+        }
+        out.push_byte(if ok { c } else { '_' })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

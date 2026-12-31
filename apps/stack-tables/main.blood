@@ -1,0 +1,188 @@
+namespace stack_tables
+
+priv const USAGE: str = """
+    stack_tables ghidra FILE.xbe M0 JUMPS.tsv OUT [PROGRAM.txt]
+        Write what hemo finds out about the stack with Ghidra's other facts: the records, functions.tsv and instructions.tsv of the folder M0, which is like
+        ref/m0, and in JUMPS.tsv the jumps through a table and their targets, as rows of references.tsv in the order in which they were found.
+        The folder OUT gets, in the form of ref/m0:
+            references.tsv  the references to the stack from code in functions
+            variables.tsv   the variables that follow from them
+            functions.tsv   the frame of each function, and "?" in the other columns
+            program.txt     PROGRAM.txt with these variables in place of those that it has
+    stack_tables causes FILE.xbe SYMBOLS.txt GAME OUT.tsv M0 JUMPS.tsv
+        Why a row that follows from our own facts, which apps/fact-tables writes, is another one than that of ghidra. One function at a time gets Ghidra's body,
+        purge, thunk and so on in place of ours, and OUT.tsv has each row that becomes Ghidra's by that: its table, its key with "|" between the columns, and the
+        function. A row that no function explains has "-". GAME is a folder of games/.
+    stack_tables check OUT FACT_TABLES [--update]
+        Are the references to the stack, the variables and the frames Ghidra's, and is each reason in docs/differences.tsv one that a run gives? In the root of
+        the repo, with the folder OUT, which must be new, and the program of apps/fact-tables.
+        set ghidra-stack  with Ghidra's bodies, purges, fixups, flows and tables of jumps: every reference to the stack, every variable that is no parameter of a
+                          known signature, every frame, and the records for the decompiler, byte for byte.
+        set own           with what hemo finds out by itself: the reasons. They come from "causes" and from ref/c5 (dev reference again). fact_tables check
+                          compares the rows, and data_tables check has the reasons of the C.
+        Each row that is tested gets a wrong reason first, so a row that nothing tests keeps it and fails. Then wrong inputs, which have to change the rows that
+        are named there. --update puts new rows and their reasons into docs/differences.tsv first.
+    """
+
+priv struct Wrong { why: str }
+
+/// What the work on the functions needs.
+priv struct Facts {
+    scene: analysis.values.Scene
+    /// The targets of the jumps through a table, by the address of the jump.
+    tables: Map<u64, Vec<u64>>
+}
+
+/// What the work on one function finds.
+priv struct Found { references: Vec<analysis.Reference>, locals: Vec<program.Local> }
+
+/// How many functions, or instructions, one thread takes at once.
+priv const SHARE: u64 = 32
+priv const CODE_SHARE: u64 = 10_000
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Wrong } { std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Wrong { why: "$path: the text is not UTF-8" }, _ => ? } }
+priv fn hex(s: str) -> u64 fails { Wrong } { std.num.parse_u64_radix(s, 16) catch { _ => fail Wrong { why: "'$s' is no address" } } }
+priv fn decimal(s: str) -> u64 fails { Wrong } { std.num.parse_u64(s) catch { _ => fail Wrong { why: "'$s' is no number" } } }
+priv fn image(path: str) -> xbe.Image needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    xbe.Image.parse(std.sys.Fs.read(path)?) catch { xbe.Error { field, why } => fail Wrong { why: "$path: $field: $why" }, _ => ? }
+}
+priv fn records(path: str) -> program.Program needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    program.read(std.sys.Fs.read(path)?) catch { program.Bad { line, why } => fail Wrong { why: "$path:$line: $why" }, _ => ? }
+}
+
+/// The facts of a program whose code is known, by address and length.
+priv fn facts(x: xbe.Image, move p: program.Program, code: Vec<(u64, u32)>, move tables: Map<u64, Vec<u64>>) -> Facts needs { std.tasks.Tasks } fails { Wrong } {
+    let env = builtin.env() catch { ir.BadEnv { why } => fail Wrong { why } }
+    let m = xbe.listing.image(x)
+    let named = std.tasks.par_map([k * CODE_SHARE for k in 0..code.len() / CODE_SHARE + 1]) { from => analysis.values.names(env, m, code[from..std.num.min(from + CODE_SHARE, code.len())]) }
+    Facts { scene: analysis.values.Scene.new(move env, move m, move p, code, named), tables: move tables }
+}
+
+priv fn ghidra(file: str, m0: str, jumps: str) -> Facts needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Wrong } {
+    let p = records("$m0/program.txt")?
+    // The records say only of functions with parameters that they are thunks.
+    let thunks: Map<u64, u64> = Map.new()
+    for l in text_of("$m0/functions.tsv")?.lines() {
+        let w = l.split("\t")
+        if w[5] != "-" && !w[0].contains(":") { thunks.insert(hex(w[0])?, if w[5].starts_with("EXTERNAL:") { p.imports[hex(w[5]["EXTERNAL:".len()..])? - 1].at } else { hex(w[5])? }) }
+    }
+    for f in mut p.functions { f.thunk = thunks.lookup(f.entry) }
+    let code: Vec<(u64, u32)> = []
+    for l in text_of("$m0/instructions.tsv")?.lines() { let w = l.split("\t"); code.push((hex(w[0])?, decimal(w[1])?.to_u32())) }
+    let tables: Map<u64, Vec<u64>> = Map.new()
+    for l in text_of(jumps)?.lines() { let w = l.split("\t"); tables.push_entry(hex(w[0])?, hex(w[1])?) }
+    facts(image(file)?, move p, code, move tables)?
+}
+
+priv fn table(path: str) -> project.Text needs { std.sys.Fs } fails { std.sys.IoError, Wrong } { project.Text { path: path.clone(), text: text_of(path)? } }
+/// Our own facts about functions, and what those say about the stack.
+priv fn own(file: str, symbols: str, game: str) -> (Facts, project.Facts) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Wrong } {
+    try {
+        let s = project.Sources.read(std.sys.Fs.read(file)?, file, project.Texts {
+            symbols: table(symbols)?, database: table("$game/xbsymdb.tsv")?, library: table("$game/library.tsv")?, types: table("$game/types.tsv")?
+        })?
+        let all = s.project([], project.Cache.here())?
+        for x in all.code.whole.problems { fail Wrong { why: "${x.step}: ${hex8(x.at)}: ${x.why}" } }
+        let tables: Map<u64, Vec<u64>> = Map.new()
+        for t in all.code.switches.all() { if all.code.owner(t.at) is .Some(_) { tables.insert(t.at, analysis.switches.targets(t)) } }
+        let p = all.program()
+        p.flows.retain { x => all.code.owner(x.0) is .Some(_) }
+        let code = [(i.at.to_u64(), i.length) for i in all.code.instructions.all() if i.owner is .Some(_)]
+        (facts(s.image, move p, code, move tables)?, all.code.clone())
+    } catch { project.Failed { why } => fail Wrong { why }, _ => ? }
+}
+/// Whether this is what a project has about the stack.
+priv fn is_in(found: Vec<Found>, all: project.Facts) -> bool {
+    let (rows, theirs) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let references: Vec<analysis.Reference> = []
+    for i in 0..found.len() {
+        references.append_copy(found[i].references)
+        let f = all.functions.row(i)
+        for x in variables(f.entry, found[i].locals) { rows.push_str(x) }
+        for x in variables(f.entry, f.locals) { theirs.push_str(x) }
+    }
+    references.sort_by { a, b => a.from.cmp(b.from) }
+    rows.view_of() == theirs.view_of() && references == [r for r in all.references.all() if r.to is .Stack(_)]
+}
+
+priv fn look(f: Facts, mut d: listing.Decoder, i: u64) -> Found {
+    let b = analysis.values.Body.of(f.scene, mut d, i)
+    let c = analysis.constant.Constants {}
+    let flow = analysis.constant.references(f.scene, b, f.tables, mut c)
+    let locals = analysis.stack.analyze(f.scene, b, mut flow)
+    let out: Vec<analysis.Reference> = []
+    for list in flow.refs { for r in list { if r.to is .Stack(_) { out.push(r) } } }
+    Found { references: move out, locals: move locals }
+}
+priv fn look_at_all(f: Facts) -> Vec<Found> needs { std.tasks.Tasks } {
+    let n = f.scene.program.functions.len()
+    let out: Vec<Found> = []
+    let shares = std.tasks.par_map_dynamic([k * SHARE for k in 0..n / SHARE + 1], 1) { from =>
+        let d = listing.Decoder.of(f.scene.env)
+        [look(f, mut d, i) for i in from..std.num.min(from + SHARE, n)]
+    }
+    for s in shares { out.append_cloned(s) }
+    out
+}
+
+priv fn hex8(x: u64) -> str { std.text.fmt_hex_u64(x, 8) }
+
+/// The lines of variables.tsv for the variables of a function.
+priv fn variables(entry: u64, all: Vec<program.Local>) -> Vec<str> { names.Types.new().variables(program.Function { entry, name: "", body: [], locals: all.clone() }) }
+priv fn frame_row(address: str, x: analysis.stack.Frame) -> str { "$address${"\t?".repeat(13)}\t${x.cell()}\t?\t?\n" }
+
+priv fn reference_row(r: analysis.Reference) -> str { let o = std.bytes.Bytes.new(); r.push_row(mut o); o.into_str_lossy() }
+
+priv fn write(f: Facts, found: Vec<Found>, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = f.scene.program.clone()
+    let (references, rows, functions) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in 0..found.len() {
+        p.functions[i].locals = found[i].locals.clone()
+        for r in found[i].references { r.push_row(mut references) }
+        for row in variables(p.functions[i].entry, found[i].locals) { rows.push_str(row) }
+    }
+    for i in 0..p.functions.len() { functions.push_str(frame_row(hex8(p.functions[i].entry), analysis.stack.frame(f.scene.env.arch, p, i))) }
+    for i in 0..p.imports.len() { if p.imports[i].function { functions.push_str(frame_row("EXTERNAL:${hex8(i + 1)}", analysis.stack.frame_of_import(f.scene.env.arch))) } }
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write("$out/references.tsv", references.into_vec())?
+    std.sys.Fs.write("$out/variables.tsv", rows.into_vec())?
+    std.sys.Fs.write("$out/functions.tsv", functions.into_vec())?
+}
+
+/// The records of `path` with these variables.
+priv fn write_records(f: Facts, found: Vec<Found>, path: str, out: str) needs { std.sys.Fs } fails { std.sys.IoError, Wrong } {
+    let q = records(path)?
+    for g in mut q.functions {
+        let .Some(i) = f.scene.program.function_at(g.entry) else { fail Wrong { why: "$path has the function ${hex8(g.entry)}, which the facts do not have" } }
+        g.locals = found[i].locals.clone()
+    }
+    std.sys.Fs.write(out, program.write(q).into_vec())?
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Wrong } {
+    if a[0] == "causes" {
+        let (f, all) = own(a[1], a[2], a[3])?
+        let found = look_at_all(f)
+        if !is_in(found, all) { fail Wrong { why: "with all flows known, the functions do other things with the stack than the facts of pkg/project say" } }
+        return write_causes(mut f, found, ghidra(a[1], a[5], a[6])?, a[4])?
+    }
+    let f = ghidra(a[1], a[2], a[3])?
+    let start = std.sys.Clock.now()
+    let found = look_at_all(f)
+    std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1_000_000} ms for the references and the variables")
+    write(f, found, a[4])?
+    if a.len() == 6 { write_records(f, found, a[5], "${a[4]}/program.txt")? }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() is 3 | 4 && a[0] == "check" && (a.len() == 3 || a[3] == "--update") {
+        return provide { std.tasks.PoolTasks } { kit.finish("stack_tables", try check_all(a[1], a[2], a.len() == 4)) }
+    }
+    let wanted = if a.is_empty() { false } else { match a[0] { "ghidra" => a.len() is 5 | 6, "causes" => a.len() == 7, _ => false } }
+    if !wanted { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try { provide { std.tasks.PoolTasks } { run(a)? }; 0 } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+        Wrong { why } => { std.sys.Stdio.eprintln(why); 2 }
+    }
+}

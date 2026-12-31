@@ -1,0 +1,237 @@
+/// Does apps/check see an error in every kind of table of the reference, and in the C? Copies of the real files get one planted error each.
+namespace dev
+
+priv const TABLE: Option<regex.Matcher> = kit.re.compiled(r"^  ([a-z-]+) \((.*)\): ([^|]*) \| (.*)$")
+
+priv const TOGETHER: u64 = 8
+
+/// One run of check, which has to end with `code` and say `text`. `file` is one that goes afterwards, or empty.
+priv struct Run { words: Vec<str>, code: u8, text: str, file: str }
+
+/// The runs, and the list of differences for the next one.
+priv struct Planter { check: str, m0: str, ours: str, list: str, waiting: Vec<Run> = [], runs: u64 = 0, bad: u64 = 0 }
+
+priv fn finish_runs(mut p: Planter) needs { Machine } fails { kit.Problem } {
+    let commands: Vec<std.sys.Command> = []
+    for run in p.waiting {
+        let words: Vec<str> = [p.check.clone()]
+        for word in run.words { words.push(word.clone()) }
+        commands.push(kit.run.command(words, ""))
+    }
+    let done = std.sys.run_batch(commands, TOGETHER) catch { e => fail broken(e) }
+    for i in 0..done.len() {
+        let run = p.waiting[i]
+        let said = "${done[i].stdout}${done[i].stderr}"
+        if !(done[i].status is .Code(c) && c == run.code && said.contains(run.text)) {
+            p.bad += 1
+            let lines = said.lines()
+            kit.say("check ${std.text.join(run.words, " ")}: ${done[i].status}, wanted ${run.code} and '${run.text}'. It said:\n${std.text.join(lines.slice(0, std.num.min(lines.len(), 5)), "\n")}")?
+        }
+        if run.file != "" { std.sys.Fs.remove(run.file) ?? () }
+    }
+    p.runs += done.len()
+    p.waiting = []
+}
+
+priv fn expect(mut p: Planter, code: u8, text: str, words: Vec<str>, file: str = "") needs { Machine } fails { kit.Problem } {
+    let all: Vec<str> = []
+    for word in words { all.push(word.clone()) }
+    all.append_move(["--reference", p.m0.clone(), "--differences", p.list.clone()])
+    p.waiting.push(Run { words: all, code, text: text.clone(), file: file.clone() })
+    if p.waiting.len() >= TOGETHER { finish_runs(mut p)? }
+}
+
+priv fn put_parts(path: str, parts: Vec<view [u8]>) needs { Machine } fails { kit.Problem } {
+    let bytes = std.bytes.Bytes.new()
+    for part in parts { bytes.push_bytes(part) }
+    kit.files.write(path, bytes)?
+}
+
+/// The same with these parts as the file under test.
+priv fn expect_of(mut p: Planter, code: u8, text: str, kind: Vec<str>, parts: Vec<view [u8]>) needs { Machine } fails { kit.Problem } {
+    let file = "${p.ours}-${p.runs + p.waiting.len()}"
+    put_parts(file, parts)?
+    let words: Vec<str> = []
+    for word in kind { words.push(word.clone()) }
+    words.push(file.clone())
+    expect(mut p, code, text, words, file)?
+}
+
+/// Where each line begins, and the end of the last one.
+priv fn line_starts(bytes: [u8]) -> Vec<u64> {
+    let all: Vec<u64> = [0]
+    for i in 0..bytes.len() { if bytes[i] == '\n' { all.push(i + 1) } }
+    all
+}
+
+/// A table of the reference, with the row that gets the errors.
+priv struct Sheet { name: str, keys: u64, columns: Vec<str>, bytes: std.bytes.Bytes, start: u64, end: u64, line: u64 }
+
+priv fn Sheet.row(t: Sheet) -> str { std.text.from_utf8_lossy(t.bytes.view_of()[t.start..t.end]) }
+
+/// The key of the row as check writes it.
+priv fn Sheet.key(t: Sheet) -> str { std.text.join(t.row().split("\t").slice(0, t.keys), "|") }
+
+priv fn sheet(name: str, file: str, keys: u64, columns: Vec<str>, line_of: Vec<u64> -> u64) -> Sheet needs { Machine } fails { kit.Problem } {
+    let bytes = kit.files.read(file)?
+    let starts = line_starts(bytes)
+    let line = line_of(starts)
+    Sheet { name: name.clone(), keys, columns: columns.clone(), start: starts[line - 1], end: starts[line] - 1, line, bytes }
+}
+
+/// The table with `row` in the place of its row.
+priv fn expect_row(mut p: Planter, text: str, t: Sheet, row: str) needs { Machine } fails { kit.Problem } {
+    let new = std.bytes.of_str(row)
+    expect_of(mut p, 1, text, ["table", t.name.clone()], [t.bytes.view_of()[..t.start], new.view_of(), t.bytes.view_of()[t.end..]])?
+}
+
+/// One run for each column behind the key, with a new value in it.
+priv fn change_columns(mut p: Planter, t: Sheet) needs { Machine } fails { kit.Problem } {
+    for i in 0..t.columns.len() {
+        let cells = t.row().split("\t")
+        cells[t.keys + i] = "${cells[t.keys + i]}~"
+        expect_row(mut p, "not listed: ${t.name}/${t.key()} ${t.columns[i]}", t, std.text.join(cells, "\t"))?
+    }
+}
+
+priv fn plant_table(mut p: Planter, t: Sheet) needs { Machine } fails { kit.Problem } {
+    let kind: Vec<str> = ["table", t.name.clone()]
+    let all = t.bytes.view_of()
+    let (row, key) = (t.row(), t.key())
+    expect_of(mut p, 0, " equal, 0 lost, 0 extra, 0 changed. 0 differences, 0 listed", kind, [all])?
+    expect_of(mut p, 1, "not listed: ${t.name}/$key lost", kind, [all[..t.start], all[t.end + 1..]])?
+    // In program.txt the first cell is the kind of the record, so there the second cell gets the new value.
+    let cells = row.split("\t")
+    cells[if t.name == "program" { 1 } else { 0 }] = "planted"
+    let new_key = std.text.join(cells.slice(0, t.keys), "|")
+    let new_row = std.bytes.of_str("${std.text.join(cells, "\t")}\n")
+    expect_of(mut p, 1, "not listed: ${t.name}/$new_key extra", kind, [all, new_row.view_of()])?
+    // Of the records of program.txt only a string has all columns.
+    if t.name == "program" { change_columns(mut p, Sheet { columns: ["value"], ..t.clone() })? } else { change_columns(mut p, t)? }
+    expect_of(mut p, 3, "the key $key is already in line ${t.line}", kind, [all, all[t.start..t.end + 1]])?
+    expect_of(mut p, 3, "is empty", kind, [])?
+    expect_of(mut p, 3, ":${t.line}: the file is cut", kind, [all[..t.end - 2]])?
+}
+
+priv fn plant_tables(mut p: Planter) needs { Machine } fails { kit.Problem } {
+    let count: u64 = 0
+    for line in kit.run.text([p.check.clone(), "--help"])?.lines() {
+        let .Some(found) = kit.re.groups(TABLE, line) else { continue }
+        count += 1
+        // The number of lines is one less than that of their starts and the end.
+        plant_table(mut p, sheet(found[1], "${p.m0}/${found[2]}", found[3].split_whitespace().len(), found[4].split_whitespace()) { starts => starts.len() / 2 }?)?
+    }
+    if count == 0 { fail kit.problem("check --help names no table") }
+    let file = "${p.m0}/program.txt"
+    let text = kit.files.read_text(file)?.lines()
+    let line = (text.find_index({ l => l.starts_with("string\t") }) ?? 0) + 1
+    change_columns(mut p, sheet("program", file, 2, ["value", "length", "text"]) { _ => line }?)?
+    finish_runs(mut p)?
+}
+
+/// Another list for the next runs: the one in the file `from`, whose rows get these words as reason and evidence.
+priv fn use_list(mut p: Planter, from: str, name: str, words: (str, str)) needs { Machine } fails { kit.Problem } {
+    p.list = "$from-$name"
+    let out = ""
+    for line in kit.files.read_text(from)?.lines() {
+        out.push(if line.ends_with("\t\t") { "${line[..line.len() - 1]}${words.0}\t${words.1}\n" } else { "$line\n" })
+    }
+    kit.files.write(p.list, std.bytes.of_str(out))?
+}
+
+/// One more answer for `a`, and two for a function that the reference does not have.
+priv fn extra_answers(a: str, one: str, two: str) -> Vec<u8> { std.bytes.of_str("=== $a 1\n$one\n=== ffffffff 1\nA\n=== ffffffff 1\n$two\n") }
+
+/// The C, as one file and as a folder. `folder` is for the copy.
+priv fn plant_c(mut p: Planter, folder: str) needs { Machine } fails { kit.Problem, std.sys.IoError } {
+    let kind: Vec<str> = ["c"]
+    std.sys.Fs.make_dir_all(folder)?
+    let bytes = std.bytes.Bytes.new()
+    let (at, next): (u64, u64) = (0, 0)
+    let a = ""
+    for name in kit.files.names("${p.m0}/c")? {
+        // The answer of the first function from 0x00120000 on gets the errors.
+        if a != "" && next == 0 { next = bytes.len() }
+        let text = kit.files.read("${p.m0}/c/$name")?
+        let _ = std.sys.Fs.copy_file("${p.m0}/c/$name", "$folder/$name")?
+        if a == "" && name.starts_with("0012") {
+            a = name.replace(".c", "")
+            at = bytes.len()
+        }
+        bytes.push_str("=== ${name.replace(".c", "")} ${text.len()}\n")
+        bytes.push_bytes(text)
+        bytes.push_byte('\n')
+    }
+    let all = bytes.view_of()
+    let whole = "${p.ours}-all"
+    kit.files.write(whole, all)?
+    expect(mut p, 0, "21741 rows, 21741 equal", ["c", whole.clone()])?
+    // The second line of its C.
+    let text = std.bytes.find_byte(all, at, all.len(), '\n') + 1
+    let line_2 = std.bytes.find_byte(all, text, all.len(), '\n') + 1
+    expect_of(mut p, 1, "not listed: c/$a text", kind, [all[..line_2], b"~"[..], all[line_2 + 1..]])?
+    expect_of(mut p, 1, "not listed: c/$a lost", kind, [all[..at], all[next..]])?
+    expect_of(mut p, 1, "not listed: c/$a doubled", kind, [all, all[at..next]])?
+    let failed = std.bytes.of_str("=== $a failed planted\n")
+    expect_of(mut p, 1, "not listed: c/$a failed", kind, [all[..at], failed.view_of(), all[next..]])?
+    expect_of(mut p, 3, "the file is cut", kind, [all[..all.len() - 9]])?
+    expect_of(mut p, 3, "is empty", kind, [])?
+    let copy: Vec<str> = ["c", folder.clone()]
+    expect(mut p, 0, "21741 rows, 21741 equal", copy)?
+    finish_runs(mut p)?
+    put_parts("$folder/$a.c", [all[text..line_2], b"~"[..], all[line_2 + 1..next - 1]])?
+    expect(mut p, 1, "not listed: c/$a text", copy)?
+    finish_runs(mut p)?
+    std.sys.Fs.remove("$folder/$a.c")?
+    expect(mut p, 1, "not listed: c/$a lost", copy)?
+
+    finish_runs(mut p)?
+
+    // Two lists: one for the function that is missing in the folder, and one for a function of the reference with an extra answer and one that is not in the
+    // reference, ffffffff. A row for several answers holds all of them.
+    let empty = p.list.clone()
+    let (extra, first, second) = (extra_answers(a, "A", "B"), extra_answers(a, "C", "B"), extra_answers(a, "A", "C"))
+    let several = "${p.ours}-several"
+    put_parts(several, [all, extra.view_of()])?
+    use_list(mut p, empty, "lost", ("", ""))?
+    let lost = p.list.clone()
+    expect(mut p, 1, "is updated", ["c", folder.clone(), "--update"])?
+    use_list(mut p, empty, "extra", ("", ""))?
+    let doubled = p.list.clone()
+    expect(mut p, 1, "not listed: c/ffffffff extra", ["c", several.clone(), "--update"])?
+    finish_runs(mut p)?
+
+    p.list = lost.clone()
+    expect(mut p, 1, "listed, but it has no reason: c/$a lost", copy)?
+    use_list(mut p, lost, "2", ("order", ""))?
+    expect(mut p, 1, "listed, but it has no evidence: c/$a lost", copy)?
+    use_list(mut p, lost, "3", ("order", "planted"))?
+    expect(mut p, 0, "1 differences, 1 listed", copy)?
+    expect(mut p, 1, "listed, but equal now: c/$a lost", ["c", whole.clone()])?
+
+    use_list(mut p, doubled, "2", ("order", "planted"))?
+    expect(mut p, 0, "2 differences, 2 listed", ["c", several.clone()])?
+    expect_of(mut p, 1, "listed, but differs in another way now: c/$a doubled", kind, [all, first.view_of()])?
+    expect_of(mut p, 1, "listed, but differs in another way now: c/ffffffff extra", kind, [all, second.view_of()])?
+    let line = line_count(all[..at]) + 1
+    expect_of(mut p, 3, ":$line: behind the address stands more than a plain length", kind, [all[..text - 1], b" more"[..], all[text - 1..]])?
+    p.list = "$empty-nothing"
+    kit.files.write(p.list, b"")?
+    expect(mut p, 3, "nothing is empty", ["c", whole.clone()])?
+    p.list = "$empty-gone"
+    expect(mut p, 2, "gone: ", ["c", whole.clone()])?
+    finish_runs(mut p)?
+}
+
+priv fn planted(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let p = Planter { check: tool(at, "check"), m0: "${at.set.reference.value}/m0", ours: "${at.scratch}/ours", list: "${at.scratch}/list" }
+    kit.files.write(p.list, b"table\tkey\tset\twhat\treference\tours\treason\tevidence\n")?
+    plant_tables(mut p)?
+    plant_c(mut p, "${at.scratch}/c") catch {
+        kit.Problem { why } => fail kit.problem(why),
+        e => fail broken(e),
+    }
+    if p.bad > 0 { return 1 }
+    kit.say("${p.runs} runs on copies of the real files, each with the wanted answer")?
+    0
+}

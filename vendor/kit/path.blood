@@ -1,0 +1,30 @@
+/// Paths as an agent writes them.
+namespace kit.path
+
+/// The home folder. Windows sets USERPROFILE, and only its bash also sets HOME.
+pub fn home() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "~")
+}
+
+/// `path` with a leading `~` as the home folder. Another user's `~name` stays as it is.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" { return home() }
+    if path.starts_with("~/") || path.starts_with("~\\") { std.path.join(home(), path[2..].clone()) } else { path.clone() }
+}
+
+/// Whether `path` leads to a file or a folder, also through links. A dangling link does not.
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+/// The folder that holds `path`, or `.` when it names none.
+pub fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "." }
+
+/// The last part of `path`.
+pub fn name(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }

@@ -1,0 +1,113 @@
+namespace project
+
+// The names of places. The facts have none, and each is made when somebody asks for it, from the names of symbols.txt and the tables and from what stands
+// there. So a new name costs no analysis, and one answer does not wait for the names of all places.
+
+impl labels.Facts for Project {
+    /// A call with a prototype of its own has a label in a namespace below its function.
+    fn given(f: Self, at: u64) -> Option<labels.Given> {
+        if f.names.primary_at(at) is .Some(s) { return .Some(labels.Given { name: s.name.clone(), within: s.within.clone() }) }
+        let k = program.position(f.names.calls.len(), at) { k => f.names.calls[k].at.to_u64() }
+        if k == f.names.calls.len() || f.names.calls[k].at != at { return .None }
+        let entry = f.code.holder(at)?
+        .Some(labels.Given { name: names.call_label(at.to_u32(), f.names.calls[k].signature), within: "${f.function_path(entry)}::override" })
+    }
+    fn used(f: Self, at: u64) -> labels.Use {
+        let best = labels.Use.None
+        for x in f.code.referenced.between(at, at) {
+            best = std.num.max(best, labels.use_of(f.code.references.row(x.1.to_u64()).kind))
+            if best == .Call { break }
+        }
+        best
+    }
+    fn unit(f: Self, at: u64) -> Option<u64> {
+        let i = f.code.instructions.position(at + 1)
+        if i > 0 { let x = f.code.instructions.row(i - 1); if at < x.at.to_u64() + x.length.to_u64() { return .Some(x.at.to_u64()) } }
+        if f.item(at) is .Some(i) { .Some(i.at) } else { .None }
+    }
+    fn data(f: Self, at: u64) -> Option<delink.Data> { if f.item(at) is .Some(i) { .Some(delink.Data { at: i.at, size: i.size, ty: f.shape(i.data(false, false).ty) }) } else { .None } }
+    fn pointee(f: Self, at: u64) -> Option<u64> { labels.pointee_of(f.code.references.between(at, at)) }
+    fn word(f: Self, at: u64) -> u64 { f.memory.word(at) }
+    fn holder(f: Self, at: u64) -> Option<labels.Holder> { if f.code.holder(at) is .Some(entry) { .Some(labels.Holder { entry, path: f.function_path(entry) }) } else { .None } }
+    fn is_memory(f: Self, at: u64) -> bool { f.code.whole.blocks.any { b => b.span.first <= at && at <= b.span.last } }
+    fn is_constant(f: Self, at: u64) -> bool {
+        f.code.whole.blocks.any({ b => b.span.first <= at && at <= b.span.last && !b.write }) && !(f.code.references_to(at).any { r => r.kind is .Write | .ReadWrite })
+    }
+}
+/// The path of the function that begins at an address, or "".
+priv fn Project.function_path(p: Project, entry: u64) -> str { if p.names.primary_at(entry) is .Some(f) { labels.path(f.within, f.name) } else { "" } }
+
+/// What stands at an address where there is no code.
+priv fn Project.item(p: Project, at: u64) -> Option<analysis.data.Item> {
+    let k = p.code.items.position(at + 1)
+    if k > 0 { let x = p.code.items.row(k - 1); if at < x.at + x.size.to_u64() { return .Some(x) } }
+    if is_byte(p, at) { .Some(byte(at)) } else { .None }
+}
+
+/// A type of the decompiler in the form for the rules of names. The decompiler gets a text as an array of letters.
+priv fn Project.shape(p: Project, ty: program.Type) -> delink.Type {
+    match ty {
+        .Pointer { .. } => .Pointer,
+        .Array { count, of, .. } => {
+            let of = p.shape(of.view())
+            if of is .Plain(name) && name == "wchar_t" { .Plain("unicode") } else { .Array { count, of: Box.new(move of) } }
+        }
+        .Struct { name, fields, .. } => .Struct { name: name.clone(), fields: [delink.Field { name: f.name.clone(), offset: f.offset, size: size_of(f.ty), ty: p.shape(f.ty) } for f in fields] },
+        .Named { name, id, .. } => {
+            for t in p.code.whole.types { if t is .Struct { id: other, .. } { if other == id { return p.shape(t) } } }
+            .Plain(name.clone())
+        }
+        .Base { name, .. } | .Typedef { name, .. } | .Function { name, .. } => .Plain(name.clone()),
+        .Void => .Plain("void"),
+    }
+}
+/// The fields of the structures of a file are numbers, pointers and arrays of them.
+priv fn size_of(ty: program.Type) -> u32 { match ty { .Base { size, .. } | .Pointer { size, .. } | .Array { size, .. } | .Struct { size, .. } => size, _ => 0 } }
+
+/// Every address from `first` to `last` that has a name or to which something refers, in order.
+priv fn symbols_in(p: Project, first: u64, last: u64) -> Vec<u64> {
+    let all = [p.code.referenced.address(i) for i in p.code.referenced.position(first)..p.code.referenced.position(last + 1)]
+    let k = program.position(p.names.symbols.len(), first) { k => p.names.symbols[k].at.to_u64() }
+    while k < p.names.symbols.len() && p.names.symbols[k].at.to_u64() <= last { all.push(p.names.symbols[k].at.to_u64()); k += 1 }
+    for c in p.names.calls { if c.at.to_u64() >= first && c.at.to_u64() <= last { all.push(c.at.to_u64()) } }
+    all.sort()
+    let out: Vec<u64> = []
+    for at in all { if out.is_empty() || out[out.len() - 1] != at { out.push(at) } }
+    out
+}
+
+/// Keep only the types that something in a program refers to. Ghidra gives the decompiler no others, and here those of `core` are among them.
+priv fn put_types(mut q: program.Program) {
+    let wanted: Vec<(str, u64)> = []
+    for d in q.data { refer(d.ty, mut wanted) }
+    for f in q.functions {
+        if f.returns is .Some(r) { refer(r.ty, mut wanted) }
+        for x in f.params { refer(x.ty, mut wanted) }
+        for x in f.locals { refer(x.ty, mut wanted) }
+        for c in f.calls { refer_all(c.1, mut wanted) }
+    }
+    let known = q.types.clone()
+    known.append_cloned(q.core)
+    q.types = []
+    let i: u64 = 0
+    while i < wanted.len() {
+        if known.find_index({ t => t.key() == wanted[i] }) is .Some(k) { refer_inside(known[k], mut wanted); q.types.push(known[k].clone()) }
+        i += 1
+    }
+}
+/// Add the names of types that a type refers to, each once.
+priv fn refer(ty: program.Type, mut wanted: Vec<(str, u64)>) {
+    if ty is .Named { name, id, .. } { if !(wanted.any { w => w.1 == id && w.0 == name }) { wanted.push((name.clone(), id)) } } else { refer_inside(ty, mut wanted) }
+}
+priv fn refer_inside(ty: program.Type, mut wanted: Vec<(str, u64)>) {
+    match ty {
+        .Pointer { to: of, .. } | .Array { of, .. } | .Typedef { of, .. } => refer(of.view(), mut wanted),
+        .Struct { fields, .. } => for f in fields { refer(f.ty, mut wanted) },
+        .Function { signature, .. } => refer_all(signature.view(), mut wanted),
+        .Void | .Named { .. } | .Base { .. } => {}
+    }
+}
+priv fn refer_all(s: program.Signature, mut wanted: Vec<(str, u64)>) {
+    refer(s.returns, mut wanted)
+    for x in s.params { refer(x.1, mut wanted) }
+}

@@ -1,0 +1,148 @@
+namespace names
+
+@derive(Copy, Eq)
+pub enum SymbolKind { Function, Label }
+
+@derive(Copy, Eq)
+pub enum Source { Default, Analysis, Imported, User }
+
+pub struct Symbol {
+    pub at: u32
+    pub name: str
+    pub within: str = ""
+    pub kind: SymbolKind = .Label
+    pub source: Source
+    pub primary: bool = false
+    pub entry: bool = false
+}
+
+pub struct Call { pub at: u32, pub signature: program.Signature }
+
+pub struct Names {
+    pub symbols: Vec<Symbol> = []
+    pub functions: Vec<program.Function> = []
+    pub calls: Vec<Call> = []
+}
+
+pub struct Tables {
+    pub database: Database
+    pub library: Library
+    pub types: Types
+    pub symbols: SymbolsFile
+    /// Names that the analysis of the code gives, such as those of switches. The names of the other tables come before them.
+    pub labels: Vec<program.Label> = []
+}
+
+priv fn candidates(x: xbe.Image, t: Tables, labels: Vec<program.Label>) -> Vec<Symbol> {
+    let all: Vec<Symbol> = [Symbol { at: x.entry, name: "entry", source: .Imported }]
+    for m in x.imports { if !m.name.is_empty() { all.push(Symbol { at: m.address, name: m.name.clone(), source: .Imported }) } }
+    for d in t.database.names { all.push(Symbol { at: d.at, name: d.name.clone(), within: d.library.clone(), source: .Analysis }) }
+    for n in x.library_names { if n.name is .Some(known) { all.push(Symbol { at: n.target, name: known.1.clone(), within: known.0.clone(), source: .Analysis }) } }
+    for f in t.library.facts { if f.fact is .Name(name) { all.push(Symbol { at: f.at, name: name.clone(), source: .Analysis }) } }
+    for l in labels { all.push(Symbol { at: l.at.to_u32(), name: l.name.clone(), within: l.within.clone(), source: .Analysis }) }
+    let order = [i for i in 0..all.len()]
+    order.sort_by { a, b => if all[a].at == all[b].at { a.cmp(b) } else { all[a].at.cmp(all[b].at) } }
+    [all[i].clone() for i in order]
+}
+
+priv fn is_default_function(s: SymbolsFile, e: Entry) -> bool {
+    if e.name == "FUN_${hex(e.at)}" { return true }
+    if e.name.len() != "thunk_FUN_00000000".len() || !e.name.starts_with("thunk_FUN_") { return false }
+    let target = std.num.parse_u64_radix(e.name["thunk_FUN_".len()..], 16) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    match s.at(target.to_u32()) { .Some(other) => e.name == "thunk_${other.name}" && other.name == "FUN_${hex(other.at)}", .None => false }
+}
+
+priv fn is_default_data(x: xbe.Image, e: Entry) -> bool {
+    for prefix in ["BYTE", "WORD", "DWORD", "DAT"] { if e.name == "${prefix}_${hex(e.at)}" { return true } }
+    for p in x.structures { if p.address == e.at && e.name == "${x.layout(p.kind).name}_${hex(e.at)}" { return true } }
+    false
+}
+
+priv fn settle(x: xbe.Image, s: SymbolsFile, entry: Option<view Entry>, move found: Vec<Symbol>) -> Vec<Symbol> {
+    let group: Vec<Symbol> = []
+    for c in found { if !group.any({ g => g.name == c.name && g.within == c.within }) { group.push(c.clone()) } }
+    if entry is .Some(e) {
+        if group.is_empty() {
+            let is_default = if e.kind == .Function { is_default_function(s, e) } else { is_default_data(x, e) }
+            if is_default && e.kind == .Data { return group }
+            group.push(Symbol { at: e.at, name: e.name.clone(), source: if is_default { .Default } else { .User } })
+        } else if group[0].name != e.name {
+            let within = group[0].within.clone()
+            group.retain { g => g.name != e.name || g.within != within }
+            group[0].name = e.name.clone()
+            group[0].source = .User
+        }
+        if e.kind == .Function { group[0].kind = .Function }
+    }
+    group[0].primary = true
+    if group[0].at == x.entry {
+        group[0].kind = .Function
+        for g in mut group { g.entry = true }
+    }
+    group
+}
+
+priv fn bad_fact(l: Library, f: LibraryFact, why: str) -> Bad { Bad { file: l.file.clone(), line: f.line, why: why.clone() } }
+
+priv fn Names.add_facts(mut n: Names, l: Library, types: Types) fails { Bad } {
+    for f in l.facts {
+        let at = f.at.to_u64()
+        let i = program.position(n.functions.len(), at) { k => n.functions[k].entry }
+        let is_function = i < n.functions.len() && n.functions[i].entry == at
+        if !(f.fact is .Call(_)) && !is_function { fail bad_fact(l, f, "there is no function at ${shown(f.at)}") }
+        try {
+            match f.fact {
+                .Name(_) => {}
+                .Call(text) => n.calls.push(Call { at: f.at, signature: call_signature(declared(types, text)?)? }),
+                .Signature(text) => give(declared(types, text)?, mut n.functions[i])?,
+                .Fixup(name) => n.functions[i].fixup = .Some(name.clone()),
+                .NoReturn => n.functions[i].no_return = true,
+                .Comment(text) => n.functions[i].comments.push(program.Comment { at, place: .Header, text: text.clone() }),
+            }
+        } catch { Unreadable { why } => fail bad_fact(l, f, why) }
+    }
+    n.calls.sort_by { a, b => a.at.cmp(b.at) }
+}
+
+pub fn join(x: xbe.Image, t: Tables) -> Names fails { Bad } {
+    let n = Names {}
+    let named = candidates(x, t, [])
+    let (i, k) = (0u64, 0u64)
+    while i < named.len() || k < t.symbols.entries.len() {
+        let at = std.num.min(if i < named.len() { named[i].at } else { std.u32.MAX }, if k < t.symbols.entries.len() { t.symbols.entries[k].at } else { std.u32.MAX })
+        let found: Vec<Symbol> = []
+        while i < named.len() && named[i].at == at { found.push(named[i].clone()); i += 1 }
+        let entry = t.symbols.at(at)
+        if entry is .Some(_) { k += 1 }
+        let group = settle(x, t.symbols, entry, move found)
+        for g in group {
+            if g.kind == .Function { n.functions.push(program.Function { entry: at.to_u64(), name: g.name.clone(), within: g.within.clone(), body: [] }) }
+        }
+        n.symbols.append_move(move group)
+    }
+    n.add_facts(t.library, t.types)?
+    if t.labels.is_empty() { n } else { n.with_labels(x, t) }
+}
+
+/// The names that `join` gives for the same tables without labels, and now with those of `t`. Only their addresses are joined again.
+pub fn Names.with_labels(n: Names, x: xbe.Image, t: Tables) -> Names {
+    let out = n.clone()
+    let places: Set<u32> = Set.new()
+    for l in t.labels { let _ = places.insert(l.at.to_u32()) }
+    out.symbols.retain { s => !places.contains(s.at) }
+    let named = candidates(x, t, t.labels)
+    let i: u64 = 0
+    while i < named.len() {
+        let at = named[i].at
+        let found: Vec<Symbol> = []
+        while i < named.len() && named[i].at == at { found.push(named[i].clone()); i += 1 }
+        if !places.contains(at) { continue }
+        let group = settle(x, t.symbols, t.symbols.at(at), move found)
+        let k = program.position(out.functions.len(), at.to_u64()) { k => out.functions[k].entry }
+        for g in group { if g.kind == .Function { out.functions[k].name = g.name.clone(); out.functions[k].within = g.within.clone() } }
+        out.symbols.append_move(move group)
+    }
+    // The names at one address keep their order, because the sort is stable.
+    out.symbols.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}

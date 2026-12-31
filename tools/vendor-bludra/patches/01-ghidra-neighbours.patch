@@ -1,0 +1,72 @@
+--- a/pkg/rules/scopes.blood
++++ b/pkg/rules/scopes.blood
+@@ -40,6 +40,21 @@
+     let h = held(fd, e)
+     types.Sub { ty: h.ty, off: at.offset.wrapping_sub(h.first).to_i64() + h.skipped.to_i64() }
+ }
++/// `findSymbolAfter` and `findSymbolBefore` of ScopeGhidra: only the next address that is a multiple of 8 is looked at.
++@overflow(wrap)
++priv fn sparse_neighbour(fd: ir.Traced, s: u32, at: proto.Addr, after: bool) -> u32 {
++    let e = fd.now.syms.query_container(fd.now.base, s, at, 1, proto.Addr {})
++    let off = at.offset
++    if e != ir.NONE { let x = fd.now.syms.entry(fd.now.base, e); off = if after { x.offset + x.size.to_u64() - 1 } else { x.offset } }
++    if after {
++        off = (off & ~7u64) + 8
++        if off < at.offset || off > fd.now.spaces[at.space].highest { return ir.NONE }
++    } else {
++        if off == 0 { return ir.NONE }
++        off = if off & 7 == 0 { off - 8 } else { off & ~7u64 }
++    }
++    fd.now.syms.query_container(fd.now.base, s, proto.Addr { space: at.space, offset: off }, 1, proto.Addr {})
++}
+ /// `nearestArrayedComponentForward` (`after`) and `Backward`.
+ priv fn scope_nearest(mut fd: ir.Traced, ty: u32, off: i64, after: bool) -> Option<types.Nearest> {
+     let (s, at) = scope_place(fd, ty, off)
+@@ -55,7 +70,7 @@
+     }
+     let next = at
+     loop {
+-        let e = if after { fd.now.syms.find_after(fd.now.base, s, next, proto.Addr {}) } else { fd.now.syms.find_before(fd.now.base, s, next, proto.Addr {}) }
++        let e = if fd.now.base.sparse && s == fd.now.base.global_scope() { sparse_neighbour(fd, s, next, after) } else { if after { fd.now.syms.find_after(fd.now.base, s, next, proto.Addr {}) } else { fd.now.syms.find_before(fd.now.base, s, next, proto.Addr {}) } }
+         fd.ask_nearest(s, next, after, e)
+         if e == ir.NONE || held(fd, e).skipped != 0 { return .None }
+         let h = held(fd, e)
+--- a/pkg/symbols/model.blood
++++ b/pkg/symbols/model.blood
+@@ -202,6 +202,8 @@
+ pub struct Table {
+     /// There is a table below, which callers pass as `base`. It cannot be a field: `ir.Fd` must not hold a `view`.
+     layered: bool = false
++    /// The table stands for ScopeGhidra, which finds the neighbours of an address in steps of 8 bytes.
++    pub sparse: bool = false
+     /// How much of each kind the table below has. Numbers from here on are in this one.
+     first_symbol: u32 = 0
+     first_entry: u32 = 0
+--- a/pkg/symbols/copy.blood
++++ b/pkg/symbols/copy.blood
+@@ -76,6 +76,7 @@
+ pub fn Table.copy_from(mut t: Table, o: Table) {
+     t.version += 1
+     t.layered = o.layered
++    t.sparse = o.sparse
+     t.first_symbol = o.first_symbol
+     t.first_entry = o.first_entry
+     t.first_scope = o.first_scope
+--- a/pkg/symbols/copy_tests.blood
++++ b/pkg/symbols/copy_tests.blood
+@@ -38,7 +38,7 @@
+     let x = Next { n: from }
+     let yes = from > 1000
+     let t = Table {
+-        layered: yes, first_symbol: x.u(), first_entry: x.u(), first_scope: x.u(), first_text: x.u(), first_limit: x.u(),
++        layered: yes, sparse: yes, first_symbol: x.u(), first_entry: x.u(), first_scope: x.u(), first_text: x.u(), first_limit: x.u(),
+         symbols: [Symbol { flags: x.u(), show: x.u(), ty: x.u(), scope: x.u(), kind: .Label, category: x.i(), id: x.w(), value: x.w(), extra: x.u() } for _ in 0..n],
+         entries: [Entry { offset: x.w(), space: x.u(), size: x.i(), op: x.u(), piece: true, placed: true } for _ in 0..n], links: [Link { prev: x.u(), next: x.u(), sibling: x.u() } for _ in 0..n],
+         text: x.s(), limits: [x.ranges(n) for _ in 0..n], limit_count: n.to_u32(), scopes: [x.scope(n) for _ in 0..n], scope_count: n.to_u32(), new_scopes: [(x.u(), x.u()) for _ in 0..n],
+@@ -76,5 +76,5 @@
+     let sizes = [std.mem.size_of<Table>(), std.mem.size_of<Scope>(), std.mem.size_of<Map>(), std.mem.size_of<Names>(), std.mem.size_of<Local>()]
+     let text = "${sizes[0]} ${sizes[1]} ${sizes[2]} ${sizes[3]} ${sizes[4]}"
+     // `Local.stamp` is 0 in a copy on purpose: what pkg/locals keeps by it belongs to the function that was copied.
+-    assert text == "1176 328 232 104 128"
++    assert text == "1184 328 232 104 128"
+ }

@@ -1,0 +1,28 @@
+namespace analysis.stack
+
+// What an instruction does with the place on the stack that an operand names. After RefTypeFactory.getDefaultStackRefType, which looks at the registers and
+// numbers that the operand shows. This looks at its p-code alone, and gives the same for every reference of the game.
+
+/// `Data` for an operand that is not the sum of one register and a number, because Ghidra looks no farther there.
+priv fn kind_of(s: analysis.values.Scene, x: analysis.values.Step, n: u32) -> analysis.Reference.Kind {
+    let p = x.code()
+    for op in p.ops {
+        if op.code != num.INT_ADD { continue }
+        let (sum, a, b) = (p.vars[op.first], p.vars[op.first + 1], p.vars[op.first + 2])
+        let is_wanted = a.space == s.registers() && b.space == 0 || a.space == 0 && b.space == s.registers()
+        // The instruction adds to the stack pointer too.
+        if is_wanted && x.i.operands[n].writes.any({ w => is_same(w, sum) }) { return through(p, sum) }
+    }
+    .Data
+}
+
+/// What loads and stores do with the memory whose address a place has. RefTypeFactory.getLoadStoreRefType.
+priv fn through(p: sleigh.Pcode, place: sleigh.Var) -> analysis.Reference.Kind {
+    let (read, write) = (false, false)
+    for op in p.ops {
+        if op.code == num.LOAD && is_same(p.vars[op.first + 2], place) { read = true }
+        if op.code == num.STORE && is_same(p.vars[op.first + 1], place) { write = true }
+    }
+    if read && write { .ReadWrite } else if read { .Read } else if write { .Write } else { .Data }
+}
+priv fn is_same(a: sleigh.Var, b: sleigh.Var) -> bool { a.space == b.space && a.offset == b.offset }

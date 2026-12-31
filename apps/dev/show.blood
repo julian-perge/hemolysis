@@ -1,0 +1,18 @@
+namespace dev
+
+priv fn show(set: settings.Settings, memory: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kit.Problem } {
+    kit.say("checkout   ${set.root}")?
+    kit.say("main       ${set.main}")?
+    for one in set.all() {
+        let value = one.value.clone()
+        if one.name == "slots" {
+            let .Some(places) = set.places(memory) else { fail kit.problem("slots (${one.from}) is $value, not a number from 1 to 64") }
+            value = "$places"
+        }
+        let is_missing = value.contains("/") && !kit.path.is_there(value)
+        let line = ""
+        std.text.push_pad_end(mut line, one.name, 10, std.text.Char(' '))
+        kit.say("$line $value  [${one.from}]${if is_missing { "  MISSING" } else { "" }}  ${one.what}, ${one.variable}")?
+    }
+    0
+}

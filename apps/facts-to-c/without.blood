@@ -1,0 +1,46 @@
+namespace facts_to_c
+
+// Leave one kind of fact out, to see that it reaches the engine and how much of the C depends on it. docs/research/bludra.md, section 4, has the numbers.
+
+priv fn leave_out(mut p: program.Program, kind: str) -> bool {
+    match kind {
+        "nothing" => {}
+        "data" => p.data.clear(),
+        "data-types" => for d in mut p.data { d.ty = program.undefined() },
+        "structures" => for d in mut p.data { if is_structure(d.ty) { d.ty = program.undefined() } },
+        "fields" => for i in 0..p.types.len() { p.types[i] = other_fields(p.types[i]) },
+        "locals" => for f in mut p.functions { f.locals.clear() },
+        "flows" => p.flows.clear(),
+        "function-names" => for f in mut p.functions { if !is_thunk_name(f.name) { f.name = "FUN_${address(f.entry)}" } },
+        "purge" => for f in mut p.functions { f.purge = .None },
+        "constant" => {
+            for b in mut p.blocks { b.write = true }
+            for d in mut p.data { d.constant = false }
+            for l in mut p.labels { l.constant = false }
+            p.undefined.clear()
+        }
+        "places" => p.places.clear(),
+        "imports" => p.imports.clear(),
+        "fixups" => for f in mut p.functions { f.fixup = .None },
+        "prototypes" => for f in mut p.functions { f.params.clear(); f.returns = .None; f.convention = .None; f.takes_nothing = false; f.varargs = false },
+        "labels" => p.labels.clear(),
+        "comments" => for f in mut p.functions { f.comments.clear() },
+        "calls" => for f in mut p.functions { f.calls.clear() },
+        "no-return" => for f in mut p.functions { f.no_return = false },
+        "undefined" => p.undefined.clear(),
+        _ => return false,
+    }
+    true
+}
+
+priv fn other_fields(t: program.Type) -> program.Type {
+    let .Struct { name, id, size, align, fields } = t else { return t.clone() }
+    .Struct { name: name.clone(), id, size, align, fields: [program.Field { name: "x_${f.name}", offset: f.offset, ty: f.ty.clone() } for f in fields] }
+}
+/// `thunk_FUN_` and an address, which is a name that Ghidra makes itself.
+priv fn is_thunk_name(name: str) -> bool { name.starts_with("thunk_FUN_") && name.len() == 18 }
+/// A structure or an array of them.
+priv fn is_structure(t: program.Type) -> bool {
+    match t { .Named { id, .. } => id >> 56 == 1, .Struct { .. } => true, .Array { of, .. } => is_structure(of.view()), _ => false }
+}
+priv fn address(at: u64) -> str { let o = std.bytes.Bytes.new(); o.push_hex(at, 8, .Lower); o.into_str_lossy() }

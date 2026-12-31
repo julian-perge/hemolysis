@@ -1,0 +1,95 @@
+namespace names
+
+@derive(Copy, Eq)
+pub enum EntryKind { Function, Data }
+
+@derive(Copy, Eq)
+pub enum Tier { Auto, Sdk, String, Gc, Matched }
+
+pub struct Entry {
+    pub line: u64
+    pub at: u32
+    pub kind: EntryKind
+    pub size: u32
+    pub name: str
+    pub tier: Tier
+    pub evidence: str
+}
+
+pub struct SymbolsFile { pub file: str, pub entries: Vec<Entry> }
+
+priv fn tier_of(cell: str) -> Option<Tier> {
+    match cell { "auto" => .Some(.Auto), "sdk" => .Some(.Sdk), "string" => .Some(.String), "gc" => .Some(.Gc), "matched" => .Some(.Matched), _ => .None }
+}
+
+priv const COLUMNS: str = "address\tkind\tsize\tname\ttier\tevidence"
+
+pub fn SymbolsFile.read(file: str, text: str) -> SymbolsFile fails { Bad } {
+    let (s, wrong) = SymbolsFile.sift(file, text)
+    if !wrong.is_empty() { fail wrong[0].clone() }
+    s
+}
+
+/// Every row that says where something is, and all that is wrong with the file. A row whose name, size or tier is wrong keeps its address. Of two rows for one
+/// address, the first one counts.
+pub fn SymbolsFile.sift(file: str, text: str) -> (SymbolsFile, Vec<Bad>) {
+    let entries: Vec<Entry> = []
+    let (t, wrong) = readable_rows(file, text, COLUMNS) catch { bad => return (SymbolsFile { file: file.clone(), entries }, [bad]) }
+    let lines: Map<str, (u64, u32)> = Map.new()
+    for row in t.rows {
+        let e = entry_of(t, row, mut wrong) catch { bad => { wrong.push(bad); continue } }
+        if e.name.is_empty() {} else if lines.lookup(e.name) is .Some(other) { wrong.push(bad_row(t, row.line, "the name ${e.name} is at ${shown(e.at)} here and at ${shown(other.1)} in line ${other.0}. A name belongs to one address")) }
+        else { lines.insert(e.name.clone(), (row.line, e.at)) }
+        entries.push(move e)
+    }
+    entries.sort_by { a, b => if a.at == b.at { a.line.cmp(b.line) } else { a.at.cmp(b.at) } }
+    let once: Vec<Entry> = []
+    for e in move entries {
+        if once.len() > 0 && once[once.len() - 1].at == e.at { wrong.push(bad_row(t, e.line, "the address ${shown(e.at)} is already in line ${once[once.len() - 1].line}")); continue }
+        once.push(move e)
+    }
+    (SymbolsFile { file: file.clone(), entries: once }, wrong)
+}
+
+/// Fails when the row does not say what is where. Anything else goes to `wrong`.
+priv fn entry_of(t: Table, row: Row, mut wrong: Vec<Bad>) -> Entry fails { Bad } {
+    for cell in row.cells {
+        if cell.starts_with("\"") { wrong.push(bad_row(t, row.line, "a column begins with a quote, which bodecomp would take away")) }
+    }
+    let at = address_cell(t, row, 0)?
+    let kind: EntryKind = match row.cells[1] {
+        "function" => .Function,
+        "data" => .Data,
+        other => fail bad_row(t, row.line, "'$other' is not a kind. The kinds are function and data"),
+    }
+    let e = Entry { line: row.line, at, kind, size: 0, name: row.cells[3].clone(), tier: .Auto, evidence: row.cells[5].clone() }
+    if number(row.cells[2]) is .Some(size) {
+        if kind == .Function && size == 0 { wrong.push(bad_row(t, row.line, "a function has at least 1 byte")) }
+        if at.to_u64() + size.to_u64() > 0x1_0000_0000 { wrong.push(bad_row(t, row.line, "$size bytes from ${shown(at)} on go past the end of memory")) } else { e.size = size }
+    } else { wrong.push(bad_row(t, row.line, "'${row.cells[2]}' is not a size in decimal digits")) }
+    if (try name_cell(t, row, 3)) is .Err(bad) { wrong.push(bad) }
+    if tier_of(row.cells[4]) is .Some(tier) { e.tier = tier } else { wrong.push(bad_row(t, row.line, "'${row.cells[4]}' is not a tier. The tiers are auto, sdk, string, gc and matched")) }
+    if e.tier != .Auto && e.evidence.is_empty() { wrong.push(bad_row(t, row.line, "the name ${e.name} has no evidence")) }
+    e
+}
+
+/// The text of a file with the same places and nothing wrong, for `read`. The rows in the lines of `wrong` get another name, and a function begins at each of
+/// `starts`.
+pub fn SymbolsFile.mended(s: SymbolsFile, wrong: Vec<Bad>, starts: Vec<u32>) -> str {
+    let bad: Set<u64> = Set.new()
+    for w in wrong { let _ = bad.insert(w.line) }
+    let out: str = "$COLUMNS\n"
+    for e in s.entries {
+        if starts.contains(e.at) { continue }
+        let kind = if e.kind == .Function { "function" } else { "data" }
+        out.push("${shown(e.at)}\t$kind\t${std.num.max(e.size, 1)}\t")
+        out.push(if bad.contains(e.line) { "line:${e.line}\tsdk\tx\n" } else { "${e.name}\tsdk\tx\n" })
+    }
+    for at in starts { out.push("${shown(at)}\tfunction\t1\tstart:${hex(at)}\tsdk\tx\n") }
+    out
+}
+
+pub fn SymbolsFile.at(s: SymbolsFile, at: u32) -> Option<view Entry> {
+    let i = program.position(s.entries.len(), at.to_u64()) { k => s.entries[k].at.to_u64() }
+    if i < s.entries.len() && s.entries[i].at == at { s.entries.get_view(i) } else { .None }
+}

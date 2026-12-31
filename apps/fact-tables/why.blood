@@ -1,0 +1,196 @@
+namespace fact_tables
+
+// The reasons in docs/differences.tsv for the records of set own. A record that is not Ghidra's is made again, with Ghidra's facts about one address in place of
+// ours, or about a few. When it is Ghidra's then, the row follows from the listed row about that address. Each reason is tested here again each time. A record
+// for which this does not work gets none, and then the check fails.
+
+/// Both sides, and the rows of the list.
+priv struct Both {
+    ours: view project.Project
+    p: program.Program
+    theirs: view labels.Tables
+    /// Ghidra's records.
+    g: program.Program
+    /// The rows of set own, as TABLE/KEY.
+    listed: Set<str>
+    /// The first listed reference to each address, the first listed symbol there, and the first listed variable of each function.
+    to: Map<u64, str>
+    symbols: Map<u64, str>
+    variables: Map<u64, str>
+}
+
+/// Our facts, but Ghidra's about the addresses `back`.
+priv struct Mixed { ours: view project.Project, theirs: view labels.Tables, back: Vec<u64> }
+impl labels.Facts for Mixed {
+    fn given(f: Self, at: u64) -> Option<labels.Given> { if f.back.contains(at) { labels.Facts.given(f.theirs, at) } else { labels.Facts.given(f.ours, at) } }
+    fn used(f: Self, at: u64) -> labels.Use { if f.back.contains(at) { labels.Facts.used(f.theirs, at) } else { labels.Facts.used(f.ours, at) } }
+    fn unit(f: Self, at: u64) -> Option<u64> { if f.back.contains(at) { labels.Facts.unit(f.theirs, at) } else { labels.Facts.unit(f.ours, at) } }
+    fn data(f: Self, at: u64) -> Option<delink.Data> { if f.back.contains(at) { labels.Facts.data(f.theirs, at) } else { labels.Facts.data(f.ours, at) } }
+    fn pointee(f: Self, at: u64) -> Option<u64> { if f.back.contains(at) { labels.Facts.pointee(f.theirs, at) } else { labels.Facts.pointee(f.ours, at) } }
+    fn word(f: Self, at: u64) -> u64 { labels.Facts.word(f.ours, at) }
+    fn holder(f: Self, at: u64) -> Option<labels.Holder> { if f.back.contains(at) { labels.Facts.holder(f.theirs, at) } else { labels.Facts.holder(f.ours, at) } }
+    fn is_memory(f: Self, at: u64) -> bool { labels.Facts.is_memory(f.ours, at) }
+    fn is_constant(f: Self, at: u64) -> bool { if f.back.contains(at) { labels.Facts.is_constant(f.theirs, at) } else { labels.Facts.is_constant(f.ours, at) } }
+}
+
+priv fn both_sides(ours: project.Project, theirs: labels.Tables, move g: program.Program, rows: Vec<check.Listed>) -> Both fails { std.Malformed, std.Overflow } {
+    let c = Both { ours, p: ours.program(), theirs, g: move g, listed: Set.new(), to: Map.new(), symbols: Map.new(), variables: Map.new() }
+    for d in rows {
+        if d.set != "own" || d.table == "program" { continue }
+        let key = "${d.table}/${d.key}"
+        let cells = check.split_cells(d.key)
+        if d.table == "references" && cells[1].len() == 8 { let at = std.num.parse_u64_radix(cells[1], 16)?; if !c.to.contains(at) { c.to.insert(at, key.clone()) } }
+        if d.table == "symbols" && cells[0].len() == 8 { let at = std.num.parse_u64_radix(cells[0], 16)?; if !c.symbols.contains(at) { c.symbols.insert(at, key.clone()) } }
+        if d.table == "variables" { let at = std.num.parse_u64_radix(cells[0], 16)?; if !c.variables.contains(at) { c.variables.insert(at, key.clone()) } }
+        let _ = c.listed.insert(move key)
+    }
+    c
+}
+
+/// The line of one kind that a program with only one thing in it has.
+priv fn line(p: program.Program, kind: str) -> str {
+    for l in std.text.from_utf8_lossy(program.write(p)).lines() { if l.starts_with("$kind\t") { return l.clone() } }
+    ""
+}
+priv fn data_at(p: program.Program, at: u64) -> Option<program.Data> {
+    let i = program.position(p.data.len(), at) { k => p.data[k].at }
+    if i < p.data.len() && p.data[i].at == at { .Some(p.data[i].clone()) } else { .None }
+}
+priv fn data_line(d: Option<program.Data>) -> str { if d is .Some(x) { line(program.Program { data: [x.clone()] }, "data") } else { "" } }
+priv fn label_line(l: Option<program.Label>) -> str { if l is .Some(x) { line(program.Program { labels: [x.clone()] }, "label") } else { "" } }
+priv fn place_line(at: u64, name: Option<str>) -> str { if name is .Some(n) { line(program.Program { places: [(at, n.clone())] }, "name") } else { "" } }
+
+/// The record of a place as one side has it, or "".
+priv fn record_of(p: program.Program, kind: str, at: u64) -> str {
+    match kind {
+        "data" => data_line(data_at(p, at)),
+        "label" => { let i = program.position(p.labels.len(), at) { k => p.labels[k].at }; label_line(if i < p.labels.len() && p.labels[i].at == at { .Some(p.labels[i].clone()) } else { .None }) }
+        _ => { let i = program.position(p.places.len(), at) { k => p.places[k].0 }; place_line(at, if i < p.places.len() && p.places[i].0 == at { .Some(p.places[i].1.clone()) } else { .None }) }
+    }
+}
+/// The same made again, with Ghidra's facts about some addresses.
+priv fn made(c: Both, kind: str, at: u64, back: Vec<u64>) -> str {
+    let f = Mixed { ours: c.ours, theirs: c.theirs, back: back.clone() }
+    match kind {
+        "data" => {
+            let .Some(d) = (if back.contains(at) { data_at(c.g, at) } else { data_at(c.p, at) }) else { return "" }
+            let new = program.Data { name: "", within: "", named_by: if d.named_by == .Nobody { .Nobody } else { .Reference }, ..d }
+            labels.records.name_data(f, mut new)
+            data_line(.Some(new))
+        }
+        "label" => label_line(labels.records.label(f, at)),
+        _ => place_line(at, labels.records.place(f, at)),
+    }
+}
+
+/// The addresses on which the record of a place can depend: the place itself, what holds it, and where a pointer leads.
+priv fn near(c: Both, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = [at]
+    for _ in 0..2 { for x in out.clone() {
+        for y in [labels.Facts.unit(c.ours, x), labels.Facts.unit(c.theirs, x), labels.Facts.pointee(c.ours, x), labels.Facts.pointee(c.theirs, x)] {
+            if y is .Some(new) && !out.contains(new) { out.push(new) }
+        }
+    } }
+    out
+}
+
+/// The listed row that says how the two sides differ at an address.
+priv fn row_at(c: Both, at: u64) -> Option<str> {
+    for unit in [labels.Facts.unit(c.ours, at) ?? at, labels.Facts.unit(c.theirs, at) ?? at] { for table in ["data", "instructions"] {
+        if c.listed.contains("$table/${hex8(unit)}") { return .Some("$table/${hex8(unit)}") }
+    } }
+    for h in [labels.Facts.holder(c.ours, at), labels.Facts.holder(c.theirs, at)] { if h is .Some(x) && c.listed.contains("functions/${hex8(x.entry)}") { return .Some("functions/${hex8(x.entry)}") } }
+    if c.symbols.lookup(at) is .Some(row) { return .Some(row) }
+    c.to.lookup(at)
+}
+
+priv struct Reason { reason: str, evidence: str }
+
+/// Why the record of a place is not Ghidra's.
+priv fn of_place(c: Both, kind: str, at: u64) -> Option<Reason> {
+    let wanted = record_of(c.g, kind, at)
+    if made(c, kind, at, []) != record_of(c.p, kind, at) || made(c, kind, at, []) == wanted { return .None }
+    let all = near(c, at)
+    let tries: Vec<Vec<u64>> = []
+    for x in all { tries.push([x]) }
+    tries.push(all.clone())
+    for back in tries {
+        if made(c, kind, at, back) != wanted { continue }
+        for x in back { if row_at(c, x) is .Some(row) { return .Some(Reason { reason: "follows:$row", evidence: "with Ghidra's facts about ${std.text.join([hex8(y) for y in back], ", ")} the record is Ghidra's" }) } }
+    }
+    .None
+}
+
+priv fn is_undefined<F: labels.Facts>(f: F, blocks: Vec<program.Block>, at: u64) -> bool { f.unit(at) is .None && blocks.any({ b => b.span.first <= at && at <= b.span.last && !b.write }) }
+/// The end of the range of undefined bytes that begins at an address.
+priv fn undefined_at(p: program.Program, at: u64) -> Option<u64> {
+    let i = program.position(p.undefined.len(), at) { k => p.undefined[k].first }
+    if i < p.undefined.len() && p.undefined[i].first == at { .Some(p.undefined[i].last) } else { .None }
+}
+
+/// Why a range of undefined bytes does not begin or end where Ghidra's does: at one byte only one side has code or data.
+priv fn of_undefined(c: Both, at: u64) -> Option<Reason> {
+    let (ours, theirs) = (undefined_at(c.p, at), undefined_at(c.g, at))
+    let byte = if ours is .Some(a) && theirs is .Some(b) { std.num.min(a, b) + 1 } else if is_undefined(c.ours, c.p.blocks, at) != is_undefined(c.theirs, c.p.blocks, at) { at } else { at - 1 }
+    let (a, b) = (is_undefined(c.ours, c.p.blocks, byte), is_undefined(c.theirs, c.p.blocks, byte))
+    if ours == theirs || a == b { return .None }
+    let start = (if a { labels.Facts.unit(c.theirs, byte) } else { labels.Facts.unit(c.ours, byte) })?
+    for table in ["data", "instructions"] {
+        if c.listed.contains("$table/${hex8(start)}") { return .Some(Reason { reason: "follows:$table/${hex8(start)}", evidence: "at ${hex8(byte)}, where the range begins or ends, only ${if a { "Ghidra" } else { "hemo" }} has it" }) }
+    }
+    .None
+}
+
+/// Why the record of a function is not Ghidra's: with the parts of Ghidra's function named here it is.
+priv fn of_function(c: Both, kind: str, at: u64) -> Option<Reason> {
+    let (i, k) = (c.p.function_at(at)?, c.g.function_at(at)?)
+    let (ours, theirs) = (c.p.functions[i].clone(), c.g.functions[k].clone())
+    let wanted = line(program.Program { functions: [theirs.clone()] }, kind)
+    if line(program.Program { functions: [ours.clone()] }, kind) == wanted { return .None }
+    let function = "functions/${hex8(at)}"
+    for words in ["body", "purge", "name", "variables", "body purge", "body variables", "purge variables", "body purge variables"] {
+        let parts = words.split(" ")
+        let f = ours.clone()
+        let row = if c.listed.contains(function) { function.clone() } else { "" }
+        for part in parts { match part {
+            "body" => f.body = theirs.body.clone(),
+            "purge" => f.purge = theirs.purge,
+            "name" => { f.name = theirs.name.clone(); f.within = theirs.within.clone() }
+            _ => { f.locals = theirs.locals.clone(); if row.is_empty() || parts.len() == 1 { row = c.variables.lookup(at) ?? "" } }
+        } }
+        if !row.is_empty() && line(program.Program { functions: [move f] }, kind) == wanted { return .Some(Reason { reason: "follows:$row", evidence: "with Ghidra's ${std.text.join(parts, " and ")} the record is Ghidra's" }) }
+    }
+    .None
+}
+
+/// Why a record is not Ghidra's.
+priv fn reason_of(c: Both, key: str) -> Option<Reason> fails { std.Malformed, std.Overflow } {
+    let cells = check.split_cells(key)
+    if cells.len() != 2 || cells[1].len() != 8 { return .None }
+    let (kind, at) = (cells[0].clone(), std.num.parse_u64_radix(cells[1], 16)?)
+    match kind {
+        "data" | "label" | "name" => of_place(c, kind, at),
+        "undef" => of_undefined(c, at),
+        "callee" | "own" | "body" => of_function(c, kind, at),
+        // These say the same as a table that is compared too.
+        "flow" | "string" => { let row = "${if kind == "flow" { "instructions" } else { "strings" }}/${cells[1]}"; if c.listed.contains(row) { .Some(Reason { reason: "follows:$row", evidence: "the record says the same as that row" }) } else { .None } }
+        "exref" | "extern" => {
+            let i = c.p.import_at(at)?
+            let row = "externals/${c.p.imports[i].library}|${c.p.imports[i].name}"
+            if c.listed.contains(row) { .Some(Reason { reason: "follows:$row", evidence: "the record says whether the import is a function" }) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// The list again, with the reasons that hold for the records of set own.
+priv fn with_reasons(c: Both, rows: Vec<check.Listed>) -> Vec<check.Listed> fails { std.Malformed, std.Overflow } {
+    let out = rows.clone()
+    for d in mut out {
+        if d.table != "program" || d.set != "own" { continue }
+        let r = reason_of(c, d.key)?
+        d.reason = if r is .Some(x) { x.reason.clone() } else { "" }
+        d.evidence = if r is .Some(x) { x.evidence.clone() } else { "" }
+    }
+    out
+}

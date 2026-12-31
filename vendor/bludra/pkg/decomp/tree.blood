@@ -1,0 +1,106 @@
+namespace decomp
+
+// Which parts of the pipeline run: the groups of ActionDatabase::buildDefaultGroups in coreaction.cc.
+
+/// A named selection of passes: Ghidra's root actions.
+@derive(Copy, Eq)
+pub enum Root { Decompile, Jumptable, Normalize, Paramid, Register, Firstpass }
+
+// Groups that passes and rules belong to, one bit for each.
+pub const BASE: u64 = 1
+pub const PROTORECOVERY: u64 = 1 << 1
+pub const PROTORECOVERY_A: u64 = 1 << 2
+pub const PROTORECOVERY_B: u64 = 1 << 3
+pub const DEINDIRECT: u64 = 1 << 4
+pub const LOCALRECOVERY: u64 = 1 << 5
+pub const DEADCODE: u64 = 1 << 6
+pub const TYPERECOVERY: u64 = 1 << 7
+pub const STACKPTRFLOW: u64 = 1 << 8
+pub const BLOCKRECOVERY: u64 = 1 << 9
+pub const STACKVARS: u64 = 1 << 10
+pub const DEADCONTROLFLOW: u64 = 1 << 11
+pub const SWITCHNORM: u64 = 1 << 12
+pub const CLEANUP: u64 = 1 << 13
+pub const SPLITCOPY: u64 = 1 << 14
+pub const SPLITPOINTER: u64 = 1 << 15
+pub const MERGE: u64 = 1 << 16
+pub const DYNAMIC: u64 = 1 << 17
+pub const CASTS: u64 = 1 << 18
+pub const ANALYSIS: u64 = 1 << 19
+pub const FIXATEGLOBALS: u64 = 1 << 20
+pub const FIXATEPROTO: u64 = 1 << 21
+pub const CONSTSEQUENCE: u64 = 1 << 22
+pub const BITFIELDS: u64 = 1 << 23
+pub const SEGMENT: u64 = 1 << 24
+pub const RETURNSPLIT: u64 = 1 << 25
+pub const NODEJOIN: u64 = 1 << 26
+pub const DOUBLELOAD: u64 = 1 << 27
+pub const DOUBLEPRECIS: u64 = 1 << 28
+pub const UNREACHABLE: u64 = 1 << 29
+pub const SUBVAR: u64 = 1 << 30
+pub const FLOATPRECISION: u64 = 1 << 31
+pub const CONDITIONALEXE: u64 = 1 << 32
+pub const NOPROTO: u64 = 1 << 33
+pub const NORMALIZEBRANCHES: u64 = 1 << 34
+pub const NORMALANALYSIS: u64 = 1 << 35
+
+priv fn groups_of(r: Root) -> u64 {
+    match r {
+        .Decompile => BASE | PROTORECOVERY | PROTORECOVERY_A | DEINDIRECT | LOCALRECOVERY | DEADCODE | TYPERECOVERY | STACKPTRFLOW | BLOCKRECOVERY | STACKVARS | DEADCONTROLFLOW | SWITCHNORM | CLEANUP | SPLITCOPY | SPLITPOINTER | MERGE | DYNAMIC | CASTS | ANALYSIS | FIXATEGLOBALS | FIXATEPROTO | CONSTSEQUENCE | BITFIELDS | SEGMENT | RETURNSPLIT | NODEJOIN | DOUBLELOAD | DOUBLEPRECIS | UNREACHABLE | SUBVAR | FLOATPRECISION | CONDITIONALEXE,
+        .Jumptable => BASE | NOPROTO | LOCALRECOVERY | DEADCODE | STACKPTRFLOW | STACKVARS | ANALYSIS | SEGMENT | SUBVAR | NORMALIZEBRANCHES | CONDITIONALEXE,
+        .Normalize => BASE | PROTORECOVERY | PROTORECOVERY_B | DEINDIRECT | LOCALRECOVERY | DEADCODE | STACKPTRFLOW | NORMALANALYSIS | STACKVARS | DEADCONTROLFLOW | ANALYSIS | FIXATEPROTO | NODEJOIN | UNREACHABLE | SUBVAR | FLOATPRECISION | NORMALIZEBRANCHES | CONDITIONALEXE,
+        // The original also names `siganalysis`, which nothing belongs to.
+        .Paramid => BASE | PROTORECOVERY | PROTORECOVERY_B | DEINDIRECT | LOCALRECOVERY | DEADCODE | TYPERECOVERY | STACKPTRFLOW | STACKVARS | DEADCONTROLFLOW | ANALYSIS | FIXATEPROTO | UNREACHABLE | SUBVAR | FLOATPRECISION | CONDITIONALEXE,
+        .Register => BASE | ANALYSIS | SUBVAR,
+        .Firstpass => BASE,
+    }
+}
+/// The group of a rule. In pool 0 it is `analysis` and in pool 2 `cleanup` if nothing else is said.
+priv fn group_of_rule(pool: u32, name: str) -> u64 {
+    match name {
+        "earlyremoval" => DEADCODE,
+        "push_multi" => NODEJOIN,
+        "subvar_and" | "subvar_subpiece" | "splitflow" | "ptrflow" | "subvar_compzero" | "subvar_shift" | "subvar_zext" | "subvar_sext" => SUBVAR,
+        "conditionalmove" | "orpredicate" => CONDITIONALEXE,
+        "subfloat_convert" | "floatcast" | "ignorenan" => FLOATPRECISION,
+        "ptraddundo" | "ptrsubundo" | "pushptr" | "structoffset0" | "ptrarith" => TYPERECOVERY,
+        "segment" => SEGMENT,
+        "piecepathology" => PROTORECOVERY,
+        "doubleload" => DOUBLELOAD,
+        "doublestore" | "doublein" | "doubleout" => DOUBLEPRECIS,
+        "loadvarnode" | "storevarnode" => STACKVARS,
+        "splitcopy" => SPLITCOPY,
+        "splitload" | "splitstore" => SPLITPOINTER,
+        "stringcopy" | "stringstore" => CONSTSEQUENCE,
+        "bitfield_store" | "bitfield_out" | "bitfield_load" | "bitfield_in" | "pull_absorb" | "insert_absorb" => BITFIELDS,
+        _ => if pool == 2 { CLEANUP } else { ANALYSIS },
+    }
+}
+
+/// One root action, ready to run: its groups and its rule pools. Only read.
+pub struct Tree { pub root: Root, pub groups: u64, pub prop: Option<rules.Pool> = .None, pub prop2: Option<rules.Pool> = .None, pub cleanup: Option<rules.Pool> = .None }
+
+priv fn make(root: Root) -> Tree { without(root, 0) }
+priv fn without(root: Root, left_out: u64) -> Tree {
+    let groups = groups_of(root) & ~left_out
+    Tree { root, groups, prop: pool(0, groups), prop2: pool(1, groups), cleanup: pool(2, groups) }
+}
+// Made by the compiler: 0.2 MB of tables for each pool, and all threads read the same.
+pub const DECOMPILE: Tree = make(.Decompile)
+/// `DECOMPILE` without types, for functions that fail with them. Not in the original. See `Decompiler.untyped`.
+pub const UNTYPED: Tree = without(.Decompile, TYPERECOVERY)
+pub const JUMPTABLE: Tree = make(.Jumptable)
+pub const NORMALIZE: Tree = make(.Normalize)
+pub const PARAMID: Tree = make(.Paramid)
+pub const REGISTER: Tree = make(.Register)
+pub const FIRSTPASS: Tree = make(.Firstpass)
+priv fn pool(which: u32, groups: u64) -> Option<rules.Pool> {
+    let names: Vec<str> = []
+    for r in rules.rows(which) {
+        if (groups & group_of_rule(which, r.name)) == 0 { continue }
+        names.push(r.name.clone())
+    }
+    if names.len() == 0 { .None } else { .Some(rules.Pool.new(which, names)) }
+}
+@inline
+pub fn Tree.has(t: Tree, group: u64) -> bool { (t.groups & group) != 0 }

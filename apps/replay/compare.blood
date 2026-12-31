@@ -1,0 +1,203 @@
+namespace replay
+
+/// One hemo command with all that Ghidra said to it.
+pub struct Question { pub line: str, pub command: Command, pub wanted: Vec<(str, Said)> }
+
+/// The questions of proto/usage/replay.tsv for these commands, with Ghidra's answers. The same hemo command can belong to several questions.
+pub fn questions(list: str, recorded: str, only: Vec<Known>) -> Vec<Question> fails { Unreadable } {
+    let lines: Map<str, str> = Map.new()
+    for l in list.lines().slice(1, list.lines().len()) {
+        let c = l.split("\t")
+        if c.len() != 4 { fail Unreadable { why: "a row of the questions has ${c.len()} columns and not 4: $l" } }
+        lines.insert("${c[2]}\t${c[3]}", c[1].clone())
+    }
+    let out: Vec<Question> = []
+    for l in recorded.lines() {
+        let row = std.json.Value.parse(l) catch { std.json.Bad { .. } => fail Unreadable { why: "a recorded answer is no JSON" } }
+        let (path, query, answer) = (item(row, 0)?, item(row, 1)?, item(row, 3)?)
+        let .Some(asked) = lines.get_cloned("$path\t$query") else { fail Unreadable { why: "no hemo command stands for $path $query" } }
+        for line in asked.split(" ; ") {
+            let .Some(k) = only.find_index({ k => k.name == line.split(" ")[0] }) else { continue }
+            try {
+                out.push(Question { line: line.clone(), command: only[k].command, wanted: wanted_of(only[k].command, path, parsed(query)?, parsed(answer)?)? })
+            } catch { Unreadable { why } => fail Unreadable { why: "Ghidra's answer to $path $query: $why" } }
+        }
+    }
+    out
+}
+priv fn item(row: std.json.Value, i: u64) -> str fails { Unreadable } {
+    if row.at_view(i) is .Some(v) && v.as_str() is .Some(s) { return s }
+    fail Unreadable { why: "a recorded answer has no text at place $i" }
+}
+priv fn parsed(text: str) -> std.json.Value fails { Unreadable } { std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Unreadable { why: "no JSON" } } }
+
+/// The words of a hemo command. One with spaces in it stands in double quotes.
+pub fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = line.split("\"")
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.push(parts[i].clone()) } else { for w in parts[i].split(" ") { if !w.is_empty() { out.push(w.clone()) } } }
+    }
+    out
+}
+
+/// What hemo printed, and its exit code. None when it did not end by itself.
+pub struct Answer { pub out: str, pub code: Option<u8> }
+
+pub struct Tally {
+    pub equal: u64 = 0
+    pub listed: u64 = 0
+    pub different: u64 = 0
+    pub exits: u64 = 0
+    pub exits_different: u64 = 0
+    /// Each difference in some lines.
+    pub report: Vec<str> = []
+    pub named: Vec<str> = []
+    pub is_planted: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Planted { Nowhere, FirstFact, ListedFact, NoLongerDifferent }
+
+pub fn Tally.add(mut t: Tally, q: Question, a: Answer, list: Listed, planted: Planted) {
+    let said: Vec<(str, Said)> = []
+    if q.command.is_list() {
+        match try found(q.command, a.out.lines()) { .Ok(s) => said.push(("", s.clone())), .Err(e) => t.differs(q, "", "hemo's answer cannot be read: ${e.why}") }
+    } else { for l in a.out.lines() {
+        match try said_line(q.command, l) { .Ok(s) => said.push(s.clone()), .Err(e) => t.differs(q, "", "hemo's answer cannot be read: ${e.why}") }
+    } }
+    if planted == .FirstFact { for s in mut said { if s.1 is .Facts(_) { plant(q.command, mut s.1); t.is_planted = true; break } } }
+    let finds_nothing = false
+    for w in q.wanted {
+        if w.1 is .Unasked { continue }
+        let sides = list.expected(q, w.0)
+        let wanted = if sides is .Some(s) { s.1.said() } else { w.1.clone() }
+        finds_nothing = finds_nothing || wanted is .Nothing || q.command.is_list() && is_empty(wanted)
+        let .Some(i) = said.find_index({ s => s.0 == w.0 }) else { t.differs(q, w.0, "hemo gives no answer"); continue }
+        let verdict = list.verdict(sides, w.1, said[i].1)
+        if verdict is .Listed(_) && !t.is_planted && (planted == .ListedFact || planted == .NoLongerDifferent) {
+            let ghidra = if sides is .Some(s) { s.0.said() } else { w.1.clone() }
+            verdict = list.verdict(sides, w.1, if planted == .ListedFact { with_wrong_fact(ghidra, said[i].1) } else { ghidra })
+            t.is_planted = true
+        }
+        match verdict {
+            .Equal => t.equal += 1,
+            .Listed(why) => { t.listed += 1; for x in why { t.named.push("${if w.0.is_empty() { "" } else { "${w.0} " }}in `${check.excerpt(q.line, 0)}`: $x") } }
+            .Different(why) => t.differs(q, w.0, why),
+        }
+    }
+    for s in said { if !q.wanted.any({ w => w.0 == s.0 }) { t.differs(q, s.0, "nobody asked for this address") } }
+    let expected: u8 = if finds_nothing { 1 } else { 0 }
+    if a.code == .Some(expected) { t.exits += 1 } else {
+        t.exits_different += 1
+        t.report.push("exit code of `${q.line}`\n    wanted $expected\n    hemo   ${if a.code is .Some(c) { "$c" } else { "none, it was stopped" }}")
+    }
+}
+priv fn said_line(c: Command, line: str) -> (str, Said) fails { Unreadable } { said(c, line)? }
+priv fn Tally.differs(mut t: Tally, q: Question, at: str, why: str) {
+    t.different += 1
+    t.report.push("${if at.is_empty() { "" } else { "$at " }}in `${check.excerpt(q.line, 0)}`\n    $why")
+}
+
+priv fn with_wrong_fact(ghidra: Said, got: Said) -> Said {
+    let .Facts(old) = ghidra else { return .Nothing }
+    let .Facts(new) = got else { return .Nothing }
+    let facts = new.clone()
+    if facts.find_index({ f => !f.is_count() && !old.any({ o => o.text() == f.text() }) }) is .Some(i) { facts[i].value.push("x"); return .Facts(facts) }
+    for f in old { if !f.is_count() && !new.any({ n => n.text() == f.text() }) { facts.push(Fact { value: "${f.value}x", ..f.clone() }); break } }
+    .Facts(facts)
+}
+
+priv enum Verdict { Equal, Listed(Vec<str>), Different(str) }
+
+priv fn Listed.expected(l: Listed, q: Question, at: str) -> Option<(Expected, Expected)> {
+    if l.models.len() < 2 { return .None }
+    let ghidra = l.models[0].expected(q.command, q.line, at)
+    if ghidra is .NotFromTables { return .None }
+    .Some((ghidra, l.models[1].expected(q.command, q.line, at)))
+}
+
+priv fn Listed.verdict(l: Listed, sides: Option<(Expected, Expected)>, wanted: Said, got: Said) -> Verdict {
+    let .Some(s) = sides else { return difference(wanted, got, l) }
+    if difference(wanted, s.0.said(), Listed {}) is .Different(why) { return .Different("Ghidra's tables do not give Ghidra's answer: $why") }
+    let lists = wanted.lists()
+    let all = judged(s.0.rows(lists), s.1.rows(lists), got.rows(lists))
+    if !all.wrong.is_empty() { return .Different(std.text.join(all.wrong, "\n    ")) }
+    if difference(s.1.said(), got, Listed {}) is .Different(why) { return .Different(why) }
+    if all.listed.is_empty() { .Equal } else { .Listed([l.with_names(r) for r in all.listed]) }
+}
+priv fn Said.lists(s: Said) -> Vec<str> { match s { .Facts(all) | .Cut { facts: all, .. } => [f.list() for f in all], _ => [] } }
+
+priv fn difference(wanted: Said, got: Said, list: Listed) -> Verdict {
+    let (w, g): (Vec<Fact>, Vec<Fact>) = ([], [])
+    match wanted {
+        .Facts(f) => w = f.clone(),
+        .Cut { facts, .. } => w = facts.clone(),
+        _ => return if got is .Nothing { .Equal } else { .Different("Ghidra has nothing there, and hemo gives an answer") },
+    }
+    let .Facts(all) = got else { return .Different("hemo gives an error") }
+    // hemo says more than each question asked for.
+    for f in all { if w.any({ x => x.list() == f.list() }) { g.push(f.clone()) } }
+    // Each question names its fields in another order.
+    w.sort_by { a, b => a.list().cmp(b.list()) }
+    g.sort_by { a, b => a.list().cmp(b.list()) }
+    if wanted is .Cut { of, in_order, .. } {
+        let kept: Vec<Fact> = []
+        let names: Set<str> = Set.new()
+        for x in w { let _ = names.insert(x.name.clone()) }
+        let more = false
+        for f in g {
+            if f.list() != of || names.contains(f.name) {
+                if more && in_order && f.list() == of { return .Different("${f.name} stands behind instructions that Ghidra does not have before it") }
+                // Without order there is a number to compare, and with it Ghidra does not say one.
+                if !in_order || f.name != of { kept.push(f.clone()) }
+            } else { more = more || f.name != of }
+        }
+        if !more { return .Different("Ghidra has more than ${names.len()} facts, and hemo has not") }
+        g = move kept
+    }
+    let listed: Vec<str> = []
+    for i in 0..std.num.min(w.len(), g.len()) {
+        if w[i].name != g[i].name {
+            return .Different(if g.any({ f => f.name == w[i].name }) { "Ghidra has no ${g[i].name}${shown(g[i])}" } else { "hemo has no ${w[i].name}${shown(w[i])}" })
+        }
+        let known = list.row(w[i].row)
+        if w[i] == g[i] {
+            if known is .Some(line) { return .Different("${w[i].name}: line $line of the list says that it differs, but it is equal now") }
+            continue
+        }
+        if known is .Some(line) && list.excuses(w[i], g[i]) { listed.push(list.with_names(Row { text: w[i].name.clone(), lines: [line] })); continue }
+        let at = check.before_difference(w[i].value, g[i].value)
+        return .Different("${w[i].name}\n    Ghidra ${check.excerpt(w[i].value, at)}\n    hemo   ${check.excerpt(g[i].value, at)}")
+    }
+    if w.len() > g.len() { return .Different("hemo has no ${w[g.len()].name}${shown(w[g.len()])}") }
+    if w.len() < g.len() { return .Different("Ghidra has no ${g[w.len()].name}${shown(g[w.len()])}") }
+    if listed.is_empty() { .Equal } else { .Listed(listed) }
+}
+priv fn shown(f: Fact) -> str { if f.value.is_empty() { "" } else { ": ${check.excerpt(f.value, 0)}" } }
+priv fn is_empty(s: Said) -> bool { if s is .Facts(f) { f.len() == 1 } else { false } }
+
+pub struct Listed { priv rows: Vec<check.Listed> = [], priv places: Map<str, u64> = Map.new(), priv by_key: Map<str, Vec<u64>> = Map.new(), priv by_line: Map<u64, u64> = Map.new(), pub models: Vec<Model> = [] }
+
+pub fn Listed.is_empty(l: Listed) -> bool { l.rows.is_empty() }
+pub fn Listed.of_key(l: Listed, table: str, key: str) -> Vec<u64> { l.by_key.lookup("$table\t$key") ?? [] }
+pub fn Listed.with_names(l: Listed, r: Row) -> str { "${r.text}, by ${std.text.join(["line $n ${if l.by_line.lookup(n) is .Some(i) { l.rows[i].name() } else { "" }}" for n in r.lines], " and ")}" }
+
+pub fn Listed.of(all: Vec<check.Listed>, set: str) -> Listed {
+    let out = Listed {}
+    let places = check.places_of(all)
+    for i in 0..all.len() {
+        if all[i].set != set || check.reason_fault(all, places, i) is .Some(_) { continue }
+        out.places.insert("${all[i].table}\t${all[i].key}\t${all[i].what}", out.rows.len())
+        out.by_key.push_entry("${all[i].table}\t${all[i].key}", out.rows.len())
+        out.by_line.insert(all[i].line, out.rows.len())
+        out.rows.push(all[i].clone())
+    }
+    out
+}
+priv fn Listed.row(l: Listed, place: str) -> Option<u64> { if l.places.get_view(place) is .Some(i) { .Some(l.rows[i].line) } else { .None } }
+/// Whether a row says that these two values differ in this way.
+priv fn Listed.excuses(l: Listed, wanted: Fact, got: Fact) -> bool {
+    let .Some(i) = l.places.get_view(wanted.row) else { return false }
+    l.rows[i].reference == check.short(wanted.value) && l.rows[i].ours == check.short(got.value)
+}

@@ -1,0 +1,106 @@
+namespace analysis.data
+
+// Runs of pointers. Ported from AddressTableAnalyzer and AddressTable.
+//
+// Ghidra computes the shortest run that counts from the size of the program. It does that before there is any memory, so it is always 2.
+
+priv const FEWEST: u64 = 2
+priv const LOWEST_ENTRY: u64 = 1024
+
+/// Go over the memory once. The pointers of each run are followed before the next run is looked for, because that can make data which is in the way.
+pub fn Work.add_tables(mut w: Work) {
+    let at = w.s.first
+    while w.s.next_run(at) is .Some(r) {
+        for i in r.made { w.s.clear(i.at, 4); w.add(i) }
+        w.follow_data()
+        at = r.end
+    }
+}
+
+/// The pointers that are new in a run, and where the search goes on.
+pub struct Run { pub made: Vec<Item> = [], pub end: u64 }
+
+/// The first run at an address or behind it. AddressTableAnalyzer.added.
+pub fn Sheet.next_run(s: Sheet, from: u64) -> Option<Run> {
+    let at = (from + 3) / 4 * 4
+    while at < s.end() {
+        let all = s.pointers_at(at, FEWEST)
+        if all.is_empty() { at += 4; continue }
+        let end = at + 4 * all.len()
+        if s.split(at, all) is .Some(made) { return .Some(Run { made, end }) }
+        at = end
+    }
+    .None
+}
+
+/// The pointers from an address on, or nothing if there are fewer than `least`. AddressTable.getEntry.
+pub fn Sheet.pointers_at(s: Sheet, top: u64, least: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    if s.is_amid(top) || s.has(top, CODE) { return all }
+    let at = top
+    loop {
+        let .Some(to) = s.number(at, 4) else { break }
+        if to < LOWEST_ENTRY || !s.has(to, MEMORY) || s.is_inner(to) { break }
+        all.push(to)
+        at += 4
+    }
+    let n = all.len()
+    // Something uses a later part of the run, so another one begins there.
+    if n >= least { if s.target_behind(top, top + 4 * n) is .Some(x) { n = (x - top) / 4 } }
+    if n < least { return [] }
+    for x in top..top + 4 * n {
+        let other = s.has(x, CODE) || s.has(x, DATA) && !(s.items.lookup(x) is .Some(i) && (i.what is .Undefined || i.is_pointer() && (x - top) % 4 == 0))
+        if other { n = (x - top) / 4; break }
+    }
+    all.truncate(n)
+    if n < least { [] } else { all }
+}
+
+/// Whether an address is a place in code that a pointer does not mean. AddressTable.checkForCollisionAtTarget.
+pub fn Sheet.is_inner(s: Sheet, at: u64) -> bool {
+    if s.has(at, IN_CODE) { return true }
+    s.has(at, CODE) && (s.has(at, REACHED) || s.has(at, OWNED) && !s.has(at, ENTRY | SHARED))
+}
+
+/// The new pointers of a run without the doubtful ones, or nothing if no run is left. AddressTableAnalyzer.processAddressTable.
+priv fn Sheet.split(s: Sheet, top: u64, run: Vec<u64>) -> Option<Vec<Item>> {
+    let (made, any): (Vec<Item>, bool) = ([], false)
+    let from: u64 = 0
+    while from < run.len() {
+        let at = top + 4 * from
+        let n = s.good(at, run[from..])
+        if n >= FEWEST {
+            any = true
+            for x in 0..n { if !(s.items.lookup(at + 4 * x) is .Some(i) && i.is_pointer()) { made.push(Item { at: at + 4 * x, size: 4, what: .Entry }) } }
+        }
+        // The pointer behind the good ones is the bad one.
+        from += n + 1
+    }
+    if any { .Some(made) } else { .None }
+}
+
+/// How many pointers there are before one that looks like letters or leads into the middle of something. AddressTableAnalyzer.checkTable.
+priv fn Sheet.good(s: Sheet, at: u64, run: [u64]) -> u64 {
+    let letters = s.wide_letters(at, at + 4 * run.len())
+    for k in 0..run.len() { if in_letters(letters, at + 4 * k) || s.is_amid(run[k]) { return k } }
+    run.len()
+}
+/// Whether the pointer at `x` begins or ends in the letters.
+priv fn in_letters(letters: Option<program.Span>, x: u64) -> bool { if letters is .Some(p) { p.first <= x && x <= p.last || p.first <= x + 3 && x + 3 <= p.last } else { false } }
+/// Whether the pointer at `x` may be letters if the run goes from `first` to `end`.
+pub fn Sheet.is_letters(s: Sheet, first: u64, end: u64, x: u64) -> bool { in_letters(s.wide_letters(first, end), x) }
+
+/// The first part of a run that may be letters of 2 bytes, 5 or more in a row. AddressTableAnalyzer.findPossibleStrings.
+priv fn Sheet.wide_letters(s: Sheet, first: u64, end: u64) -> Option<program.Span> {
+    for at in first..end {
+        let n: u64 = 0
+        while n < (end - first) / 2 {
+            let .Some(c) = s.number(at + 2 * n, 2) else { break }
+            if c != 0 && !is_letter(c) { break }
+            n += 1
+            if c == 0 { break }
+        }
+        if n > 4 { return .Some(program.Span { first: at, last: at + 2 * n }) }
+    }
+    .None
+}

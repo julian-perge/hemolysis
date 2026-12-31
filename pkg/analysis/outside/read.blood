@@ -1,0 +1,169 @@
+namespace analysis.outside
+
+// The references of code: of all functions at once, and then of each new piece of code that is in none, together with the tables of its jumps.
+
+/// How many functions, or instructions, one thread takes at once.
+priv const SHARE: u64 = 32
+priv const CODE_SHARE: u64 = 10_000
+
+pub struct Reader {
+    scene: analysis.values.Scene
+    decoder: listing.Decoder
+    /// The targets of the jumps through a table.
+    jumps: Map<u64, Vec<u64>>
+    /// All code that is in no function.
+    pieces: Map<u64, Piece> = Map.new()
+    /// Where the computed jumps of functions go.
+    ways: Map<u64, Vec<u64>> = Map.new()
+    /// Where the values of the code that was read last lead.
+    leads: Vec<u64> = []
+    /// The places from which the engine could not read the code, and why.
+    failed: Vec<(u64, str)> = []
+}
+
+pub fn Reader.new(g: Given) -> Reader needs { std.tasks.Tasks } {
+    let named = std.tasks.par_map([k * CODE_SHARE for k in 0..g.code.len() / CODE_SHARE + 1]) { from => analysis.values.names(g.env, g.memory, g.code[from..std.num.min(from + CODE_SHARE, g.code.len())]) }
+    Reader { scene: analysis.values.Scene.new(g.env.clone(), g.memory.clone(), g.program.clone(), g.code, named), decoder: listing.Decoder.of(g.env), jumps: g.jumps.clone() }
+}
+
+/// What the code in functions does.
+pub fn inside(g: Given) -> Inside needs { std.tasks.Tasks } { Reader.new(g).functions(g) }
+pub fn Reader.functions(r: Reader, g: Given) -> Inside needs { std.tasks.Tasks } {
+    let out = Inside {}
+    let count = g.program.functions.len()
+    for x in std.tasks.par_map_dynamic([k * SHARE for k in 0..count / SHARE + 1], 1, { from =>
+        let d = listing.Decoder.of(g.env)
+        let c = analysis.constant.Constants {}
+        let out: Vec<analysis.Reference> = []
+        for i in from..std.num.min(from + SHARE, count) { for list in analysis.constant.references(r.scene, analysis.values.Body.of(r.scene, mut d, i), r.jumps, mut c).refs { out.append_copy(list) } }
+        (out, std.mem.take(mut c.accesses), std.mem.take(mut c.flows))
+    }) { out.references.append_copy(x.0); out.accesses.append_copy(x.1); out.leads.append_copy(x.2) }
+    out
+}
+
+/// The code that goes on from an address without leaving the code that is in no function, and the jumps in it whose targets nobody knows.
+priv struct Area {
+    entry: u64
+    spans: Vec<program.Span>
+    unknown: Vec<u64>
+    steps: Set<u64>
+    /// The functions to which it goes other than by a call instruction.
+    into: Vec<u32> = []
+}
+
+pub fn Reader.area(r: Reader, mut l: Look, entry: u64) -> Area {
+    let steps: Set<u64> = Set.new()
+    let (unknown, into): (Vec<u64>, Vec<u32>) = ([], [])
+    let todo: Vec<u64> = [entry]
+    while (try todo.pop()) is .Ok(at) {
+        let .Some(x) = r.pieces.lookup(at) else {
+            if r.scene.function_around(at) is .Some(i) { if !into.contains(i) { into.push(i) } }
+            continue
+        }
+        if !steps.insert(at) { continue }
+        if x.falls { todo.push(at + x.length.to_u64()) }
+        let .Some(s) = l.step(at) else { continue }
+        if s.kind.is_jump() { for t in l.code.targets_of(s) { todo.push(t) } }
+        if s.kind is .ComputedJump | .ConditionalComputedJump {
+            if r.jumps.get_view(at) is .Some(all) { for t in all { todo.push(t) } }
+                else { unknown.push(at) }
+        }
+    }
+    let all = steps.items()
+    all.sort()
+    let spans: Vec<program.Span> = []
+    for at in all {
+        if r.pieces.lookup(at) is .Some(x) { spans.push(program.Span { first: at, last: at + x.length.to_u64() - 1 }) }
+    }
+    Area { entry, spans: move spans, unknown: move unknown, steps: move steps, into: move into }
+}
+
+/// Whether new code goes to these places other than by a call.
+priv fn Reader.entries(r: Reader, mut l: Look, laid: Vec<Piece>) -> Vec<u64> {
+    let reached: Set<u64> = Set.new()
+    for x in laid {
+        if x.falls { let _ = reached.insert(x.at + x.length.to_u64()) }
+        let .Some(s) = l.step(x.at) else { continue }
+        if s.kind.is_jump() { for t in l.code.targets_of(s) { let _ = reached.insert(t) } }
+        if r.jumps.get_view(x.at) is .Some(all) { for t in all { let _ = reached.insert(t) } }
+    }
+    [x.at for x in laid if !reached.contains(x.at)]
+}
+
+/// The references of new code. Code to which its tables lead is new too and goes into `laid`.
+pub fn Reader.read(mut r: Reader, g: Given, k: Known, mut l: Look, mut w: analysis.data.Work, mut laid: Vec<Piece>, mut tables: Vec<program.engine.JumpTable>, mut accesses: Vec<analysis.constant.Access>) -> Vec<analysis.Reference> needs { std.tasks.Tasks } fails { program.engine.Failed } {
+    r.take(laid)
+    // Tables first: they say where the code goes on, and the engine goes on there too. Each jump is asked about once.
+    let areas: Vec<Area> = []
+    for entry in r.entries(mut l, laid) {
+        let a = r.area(mut l, entry)
+        if a.unknown.any({ at => laid.any({ x => x.at == at }) }) { areas.push(move a) }
+    }
+    for t in r.tables_of(g, areas)? {
+        if r.jumps.contains(t.at) { continue }
+        r.jumps.insert(t.at, analysis.switches.targets(t))
+        w.add_switch(analysis.data.Switch { at: t.at, to: t.to.clone(), reads: [(x.at, x.size, x.count) for x in t.reads] })
+        let more = l.lay(k, mut w.s, t.to)
+        r.take(more)
+        laid.append_copy(more)
+        tables.push(t.clone())
+    }
+    let out: Vec<analysis.Reference> = []
+    let new: Set<u64> = Set.new()
+    for x in laid { let _ = new.insert(x.at) }
+    let c = analysis.constant.Constants {}
+    let done: Set<u64> = Set.new()
+    let entries = r.entries(mut l, laid)
+    for x in laid { entries.push(x.at) }
+    for entry in entries {
+        if done.contains(entry) { continue }
+        let a = r.area(mut l, entry)
+        let spans = a.spans.clone()
+        for i in a.into { spans.append_copy(r.scene.program.functions[i].body) }
+        let b = analysis.values.Body.new(r.scene, mut r.decoder, entry, spans)
+        for list in analysis.constant.references(r.scene, b, r.jumps, mut c).refs {
+            if list.is_empty() || done.contains(list[0].from) { continue }
+            if new.contains(list[0].from) { out.append_copy(list) } else { for x in list { r.lead_on(x, mut out) } }
+        }
+        for at in a.steps.items_view() { let _ = done.insert(at) }
+    }
+    r.leads.append_copy(c.flows)
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    for x in out { if x.to is .Memory(to) { w.s.refer(x.kind, to) } }
+    for a in c.accesses { if new.contains(a.from) { w.s.use(a.at, a.size); accesses.push(a) } }
+    out
+}
+
+/// A way that comes from outside can lead a jump in a function to one more place. After the second one Ghidra takes the jump for one through a table.
+priv fn Reader.lead_on(mut r: Reader, x: analysis.Reference, mut out: Vec<analysis.Reference>) {
+    if !(x.kind is .Flow(.ComputedJump)) { return }
+    let .Memory(to) = x.to else { return }
+    let old = r.ways.lookup(x.from) ?? []
+    if old.len() > 1 || old.contains(to) { return }
+    r.ways.push_entry(x.from, to)
+    out.push(analysis.Reference { primary: old.is_empty(), ..x })
+}
+/// Remember where the jumps of the code in functions go.
+pub fn Reader.note(mut r: Reader, references: Vec<analysis.Reference>) {
+    for x in references { if x.kind is .Flow(.ComputedJump) { if x.to is .Memory(to) { r.ways.push_entry(x.from, to) } } }
+}
+
+pub fn Reader.take(mut r: Reader, laid: Vec<Piece>) {
+    for x in laid { r.pieces.insert(x.at, x) }
+    r.scene.add([(x.at, x.length) for x in laid], [(x.at, program.Flow.CallReturn) for x in laid if x.over is .Some(_)])
+}
+
+/// Ask the engine about areas as if each were a function. UndefinedFunction.findFunction.
+priv fn Reader.tables_of(mut r: Reader, g: Given, areas: Vec<Area>) -> Vec<program.engine.JumpTable> needs { std.tasks.Tasks } fails { program.engine.Failed } {
+    if areas.is_empty() { return [] }
+    let q = r.scene.program
+    let p = program.Program { options: q.options.clone(), spaces: q.spaces.clone(), blocks: q.blocks.clone(), core: q.core.clone(), types: q.types.clone(), imports: q.imports.clone(), functions: q.functions.clone(), flows: q.flows.clone() }
+    for a in areas { p.functions.push(program.Function { entry: a.entry, name: "FUN_${std.text.fmt_hex_u64(a.entry, 8)}", body: a.spans.clone() }) }
+    p.sort()
+    let sections = [program.engine.Section { at: s.start, size: s.size, bytes: s.data.clone() } for s in g.memory.sections]
+    let out: Vec<program.engine.JumpTable> = []
+    for x in program.engine.tables_of(g.env, sections, p, [a.entry for a in areas])? {
+        match x.1 { .Ok(all) => for t in all { out.push(t.clone()) }, .Err(why) => r.failed.push((x.0, why.clone())) }
+    }
+    out
+}

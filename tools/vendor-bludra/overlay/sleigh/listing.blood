@@ -1,0 +1,109 @@
+namespace sleigh
+
+// An instruction as Ghidra's listing prints it (Instruction.toString() of the Java side), which is not what the C++ prints: every operand is shown by
+// what it stands for, an address with 8 digits or more. Ported from SleighInstructionPrototype.addHandleObject and the printList methods.
+
+/// Names of registers by place, so that each is looked up once.
+pub struct RegisterNames { known: Map<u64, str> = Map.new() }
+pub fn RegisterNames.new() -> RegisterNames { RegisterNames {} }
+fn RegisterNames.push(mut r: RegisterNames, s: Sla, v: Var, mut out: std.bytes.Bytes) {
+    let key = v.offset << 16 | v.space.to_u64() << 8 | v.size.to_u64()
+    if r.known.get_view(key) is .Some(n) { out.push_str(n); return }
+    let n = s.register_name(v) ?? "<BAD_register_${v.offset}:${v.size}>"
+    out.push_str(n)
+    r.known.insert(key, move n)
+}
+
+/// A piece of the text: one of `Sla.texts`, or what an operand stands for. Such a number becomes an address if the constructor around it exports it as one.
+@derive(Copy)
+struct Shown { text: u32 = NONE, hand: Hand = Hand {}, fixable: bool = true }
+
+/// Append the mnemonic, a blank and the operands of the instruction that `decode` read last.
+pub fn Lifter.listing(mut l: Lifter, s: Sla, mut names: RegisterNames, mut out: std.bytes.Bytes) fails { Fault } {
+    l.resolve(s, 0)?
+    let node = l.named(s)
+    let c = s.ctors[l.states[node].ctor]
+    let items: Vec<Shown> = []
+    let end = if c.gap == NONE { c.piece_count } else { c.gap }
+    for i in 0..end { l.list_piece(s, node, i, mut items)? }
+    for x in items { l.push_shown(s, x, false, mut names, mut out) }
+    if c.gap == NONE || c.gap + 1 >= c.piece_count { return }
+    out.push_byte(' ')
+    items.clear()
+    for i in c.gap + 1..c.piece_count {
+        let n = items.len()
+        l.list_piece(s, node, i, mut items)?
+        // Blanks after a comma go, but only between operands.
+        let own = s.pieces[c.pieces + i].oper == NONE
+        for k in n..items.len() { l.push_shown(s, items[k], own, mut names, mut out) }
+    }
+}
+
+/// Piece `i` of the constructor at `node`: what OperandSymbol.printList shows for an operand, or one text.
+pub fn Lifter.list_piece(mut l: Lifter, s: Sla, node: u32, i: u32, mut items: Vec<Shown>) fails { Fault } {
+    let c = s.ctors[l.states[node].ctor]
+    let p = s.pieces[c.pieces + i]
+    if p.oper == NONE { items.push(Shown { text: p.text }); return }
+    let o = s.oper(c.opers + p.oper)
+    let kid = l.kid(node, p.oper)
+    if o.sym != NONE && o.kind is .Subtable { l.list_constructor(s, kid, mut items)?; return }
+    if o.sym != NONE && o.kind is .Name { items.push(Shown { text: s.entry(s.symbols[o.sym], l.eval(s, s.symbols[o.sym].expr, l.spot(kid))?.to_u32()) }); return }
+    items.push(Shown { hand: l.hands[kid] })
+}
+
+/// Constructor.printList and HandleTpl.fixPrintPiece: the only operand of a constructor is shown as what the constructor exports.
+priv fn Lifter.list_constructor(mut l: Lifter, s: Sla, node: u32, mut items: Vec<Shown>) fails { Fault } {
+    let c = s.ctors[l.states[node].ctor]
+    let shown: u32 = 0
+    let last = std.u64.MAX
+    let from = NONE
+    for i in 0..c.piece_count {
+        let n = items.len()
+        l.list_piece(s, node, i, mut items)?
+        let oper = s.pieces[c.pieces + i].oper
+        if oper == NONE || items.len() == n { continue }
+        shown += 1
+        if shown > 1 { continue }
+        from = oper
+        for k in n..items.len() { if items[k].text == NONE { if last != std.u64.MAX { last = std.u64.MAX; break }; last = k } }
+    }
+    if shown != 1 || last == std.u64.MAX || !items[last].fixable || c.tpl == NONE || s.tpls[c.tpl].result == NONE { return }
+    let t = s.handles[s.tpls[c.tpl].result]
+    let same = items[last].hand.space == 0 && items[last].hand.ptr_space == NONE && t.ptr_offset.kind is .Handle && t.ptr_offset.handle == from
+    let space = if !same { NONE } else if t.space.kind is .Handle { l.hands[l.kid(node, t.space.handle)].space } else if t.space.kind is .CurSpace { s.code } else { t.space.val.to_u32() }
+    if space == NONE || t.space.kind is .Space && is_temporary(s, space) { items[last].fixable = false; return }
+    items[last].hand.space = space
+    items[last].hand.offset = items[last].hand.offset & s.spaces[space].highest
+    items[last].hand.size = l.term(s, t.size, node)?.to_u32()
+}
+priv fn is_temporary(s: Sla, space: u32) -> bool { space == s.unique }
+
+priv fn Lifter.push_shown(l: Lifter, s: Sla, x: Shown, tight: bool, mut names: RegisterNames, mut out: std.bytes.Bytes) {
+    if x.text == NONE { l.push_hand(s, x.hand, mut names, mut out); return }
+    if !tight { out.push_str(s.texts[x.text]); return }
+    let t: [u8] = s.texts[x.text]
+    for c in t { if c == ' ' && out.len() > 0 && out.byte(out.len() - 1) == ',' { continue }; out.push_byte(c) }
+}
+
+@overflow(wrap)
+priv fn Lifter.push_hand(l: Lifter, s: Sla, h: Hand, mut names: RegisterNames, mut out: std.bytes.Bytes) {
+    if h.ptr_space != NONE {
+        // The value of a register taken as an address.
+        if h.ptr_space != s.code { names.push(s, Var { space: h.ptr_space, offset: h.offset, size: h.ptr_size }, mut out) }
+        return
+    }
+    if h.space == 0 {
+        let bytes = if h.size == 0 { l.len } else { h.size }
+        let v = h.offset
+        if bytes < 8 { let up = 64 - 8 * bytes.to_u64(); v = if v.to_i64() < 0 { ((v << up).to_i64() >> up.to_i64()).to_u64() } else { v << up >> up } }
+        if h.offset.to_i64() < 0 && v.to_i64() < 0 { out.push_byte('-'); v = 0 - v }
+        push_hex(mut out, v)
+        return
+    }
+    if is_temporary(s, h.space) { return }
+    if h.space != s.code { names.push(s, Var { space: h.space, offset: h.offset, size: h.size }, mut out); return }
+    out.push_str("0x")
+    let sh: u64 = 28
+    while sh < 60 && h.offset >> (sh + 4) != 0 { sh += 4 }
+    loop { out.push_byte(std.enc.hex_digit_lower((h.offset >> sh) & 15)); if sh == 0 { return }; sh -= 4 }
+}

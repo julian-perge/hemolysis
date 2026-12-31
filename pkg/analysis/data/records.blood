@@ -1,0 +1,103 @@
+namespace analysis.data
+
+// How data stands in the tables and records.
+
+/// The path of its type in Ghidra.
+pub fn Item.path(i: Item, x: xbe.Image) -> str {
+    match i.what {
+        .Undefined => "/undefined${i.size}",
+        .Pointer | .Import => "/pointer",
+        .Entry => "/undefined *",
+        .Text => "/string",
+        .Wide => "/unicode",
+        .Index => match i.size { 1 => "/byte", 2 => "/ushort", 4 => "/uint", 8 => "/ulonglong", n => "/uint$n" },
+        .Dword => "/dword",
+        .Structure(kind) => "/XBE/${x.layout(kind).name}",
+    }
+}
+
+/// What a text says, without the zero behind it.
+pub fn Found.text(f: Found, i: Item) -> Option<str> {
+    match i.what { .Text => .Some(f.sheet.letters_of(i.at, 1, i.size.to_u64())), .Wide => .Some(f.sheet.letters_of(i.at, 2, i.size.to_u64())), _ => .None }
+}
+
+/// The records of data for the decompiler, without names: the data, the texts, and the bytes of constant memory where nothing stands. `references` are all of
+/// the program, `code` its instructions, and `named` the places with a name. A byte where nothing stands has a record of its own if it has a name or something
+/// refers to it.
+pub fn Found.put_records(f: Found, references: Vec<analysis.Reference>, code: Vec<Code>, named: Vec<u64>, mut p: program.Program) {
+    let (data, texts, undefined): (Vec<program.Data>, Vec<program.Text>, Vec<program.Span>) = ([], [], [])
+    let written: Set<u64> = Set.new()
+    let used: Set<u64> = Set.new()
+    for at in named { let _ = used.insert(at) }
+    for r in references { if r.to is .Memory(to) { let _ = used.insert(to); if r.kind is .Write | .ReadWrite { let _ = written.insert(to) } } }
+    let first = f.sheet.first
+    let taken = Vec.filled(f.sheet.end() - first, false)
+    for c in code { for x in c.at..c.at + c.length.to_u64() { taken[x - first] = true } }
+    for i in f.items { for x in i.at..i.at + i.size.to_u64() { taken[x - first] = true } }
+    for b in p.blocks { for at in b.span.first..=b.span.last {
+        if taken[at - first] { continue }
+        if !b.write { if at > b.span.first && !taken[at - 1 - first] { let k = undefined.len() - 1; undefined[k].last = at } else { undefined.push(program.Span { first: at, last: at }) } }
+        if used.contains(at) { data.push(program.Data { at, size: 1, name: "", named_by: .Reference, constant: !b.write && !written.contains(at), ty: program.undefined() }) }
+    } }
+    for i in f.items {
+        if i.what is .Import { continue }
+        let writable = p.blocks.any { b => b.span.first <= i.at && i.at <= b.span.last && b.write }
+        data.push(i.data(used.contains(i.at), !writable && !written.contains(i.at)))
+        if f.text(i) is .Some(t) { texts.push(program.Text { at: i.at, ty: if i.what is .Wide { "unicode" } else { "string" }, size: i.size, text: .Some(std.bytes.of_str(t)) }) }
+    }
+    data.sort_by { a, b => a.at.cmp(b.at) }
+    undefined.sort_by { a, b => a.first.cmp(b.first) }
+    p.data = move data
+    p.strings = move texts
+    p.undefined = move undefined
+}
+
+/// It for the decompiler, without a name. `is_used` says that something refers to it, and `constant` that nothing changes the memory there.
+pub fn Item.data(i: Item, is_used: bool, constant: bool) -> program.Data { program.Data { at: i.at, size: i.size, name: "", named_by: if is_used { .Reference } else { .Nobody }, constant: i.constant || constant, ty: i.ty() } }
+priv fn Item.ty(i: Item) -> program.Type {
+    match i.what {
+        .Undefined => .Named { name: "undefined${i.size}", id: 0xc000_0000_0000_00bc + i.size.to_u64(), size: .None },
+        .Pointer | .Entry | .Import => .Pointer { size: 4, to: Box.new(program.undefined()) },
+        .Text => .Array { size: i.size, count: i.size, of: Box.new(.Named { name: "char", id: 0xc000_0000_0000_007b, size: .None }) },
+        .Wide => .Array { size: i.size, count: i.size / 2, of: Box.new(.Named { name: "wchar_t", id: 0xc000_0000_0000_00d7, size: .None }) },
+        .Dword => .Base { name: "dword", id: 0xc000_0000_0000_007f, size: 4, kind: .Uint, letters: .No },
+        .Index => number(i.size),
+        .Structure(kind) => { let (name, id) = structure(kind); .Named { name, id, size: .None } }
+    }
+}
+/// Ghidra numbers the structures in the order in which the loader first needs them.
+priv fn structure(kind: xbe.Kind) -> (str, u64) {
+    let (name, n): (str, u64) = match kind { .Section => ("XBE_SECTION_HEADER", 0), .File => ("XBE_FILE_HEADER", 1), .Certificate => ("XBE_CERTIFICATE_HEADER", 2), .Tls => ("IMAGE_TLS_DIRECTORY_32", 3), .Library => ("XBE_LIBRARY_HEADER", 4) }
+    (name, 0x100_0000_0000_0000 + n)
+}
+
+/// The types that the records of data name beside those of `program.core_types`: `undefined`, and the structures of the file.
+pub fn types(x: xbe.Image) -> Vec<program.Type> {
+    let out: Vec<program.Type> = [.Base { name: "undefined", id: 0xc000_0000_0000_0000, size: 1, kind: .Unknown, letters: .No }]
+    let seen: Set<u64> = Set.new()
+    for p in x.structures {
+        let ((name, id), l) = (structure(p.kind), x.layout(p.kind))
+        if seen.insert(id) { out.push(.Struct { name, id, size: l.size, align: 1, fields: [program.Field { name: f.name.clone(), offset: f.offset, ty: field(f) } for f in l.fields] }) }
+    }
+    out
+}
+priv fn field(f: xbe.Field) -> program.Type {
+    let ty: program.Type = match f.unit {
+        .Char => .Base { name: "char", id: 0xc000_0000_0000_007b, size: 1, kind: .Int, letters: .Char },
+        .Byte => .Base { name: "byte", id: 0xc000_0000_0000_007a, size: 1, kind: .Uint, letters: .No },
+        .Word => .Base { name: "word", id: 0xc000_0000_0000_00d8, size: 2, kind: .Uint, letters: .No },
+        .Dword => .Base { name: "dword", id: 0xc000_0000_0000_007f, size: 4, kind: .Uint, letters: .No },
+        .Pointer => .Pointer { size: 4, to: Box.new(program.undefined()) },
+        .Utf16 => .Named { name: "wchar_t", id: 0xc000_0000_0000_00d7, size: .None },
+    }
+    let (i, size) = (f.counts.len(), f.unit.size())
+    // The last count is that of the inner array.
+    while i > 0 { i -= 1; size *= f.counts[i]; ty = .Array { size, count: f.counts[i], of: Box.new(ty.clone()) } }
+    ty
+}
+/// A number without a sign. The names are those of the 32-bit data model.
+priv fn number(size: u32) -> program.Type {
+    let name = match size { 1 => "byte", 2 => "ushort", 4 => "uint", 8 => "ulonglong", n => "uint$n" }
+    for t in program.core_types() { if t is .Base { name: n, .. } { if n == name { return t.clone() } } }
+    program.undefined()
+}

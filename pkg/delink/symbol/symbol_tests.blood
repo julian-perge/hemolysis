@@ -1,0 +1,70 @@
+namespace delink.symbol
+
+// Names, addresses and flags are those of default.xbe, unless a test says otherwise.
+
+priv fn function(entry: u64, last: u64, name: str) -> delink.Function { delink.Function { entry, name: name.clone(), body: [program.Span { first: entry, last }] } }
+priv fn label(at: u64, within: str, name: str, primary: bool) -> delink.Label { delink.Label { at, name: name.clone(), within: within.clone(), primary } }
+/// The rows of symbols.tsv, with " " for tabs and ", " between rows.
+priv fn rows(p: delink.Input) -> str {
+    let all: Vec<str> = []
+    for s in symbols(p) {
+        let out = std.bytes.Bytes.new()
+        s.push_row(mut out)
+        all.push(std.text.from_utf8_lossy(out).trim().replace("\t", " "))
+    }
+    std.text.join(all, ", ")
+}
+/// What the delinker calls an address with these labels, the first of which is primary.
+priv fn chosen(names: Vec<str>) -> str {
+    let p = delink.Input { memory: listing.Image {}, labels: [label(0x1000, "", names[i], i == 0) for i in 0..names.len()] }
+    symbols(p)[0].name.clone()
+}
+
+test "each place with a name or a reference has a row, in order" {
+    let p = delink.Input { memory: listing.Image {}, functions: [function(0x54bf0, 0x54c00, "FUN_00054bf0")], labels: [label(8, "XAPILIB", "XapiLastErrorCode_OFFSET", true)] }
+    for to in [0x14u64, 5, 0x54bf0] {
+        p.references.push(analysis.Reference { from: 0x2e415c, to: .Memory(to), operand: .Some(0), kind: .Data, source: .Default, primary: true })
+    }
+    p.references.push(analysis.Reference { from: 0x54bf0, to: .Stack(-8), operand: .Some(0), kind: .Data, source: .Analysis, primary: true })
+    assert rows(p) == "00000005 0 1 DAT_00000005, 00000008 0 0 XAPILIB::XapiLastErrorCode_OFFSET, 00000014 0 1 DAT_00000014, 00054BF0 1 0 FUN_00054bf0"
+}
+
+test "a label is static inside a function, and as the data of a switch" {
+    let p = delink.Input { memory: listing.Image {}, functions: [function(0x110b0, 0x110e5, "FUN_000110b0")],
+        labels: [label(0x110bc, "switchD_000110bc", "switchD", true), label(0x110e8, "switchD_000110bc", "switchdataD_000110e8", true)] }
+    assert rows(p) == "000110B0 1 0 FUN_000110b0, 000110BC 0 1 switchD_000110bc::switchD, 000110E8 0 1 switchD_000110bc::switchdataD_000110e8"
+    // Made up: names that only look like it.
+    p.labels[1].name = "caseD_0"
+    p.labels[0].at = 0x110f0
+    p.labels[0].within = "xswitchD_000110bc"
+    p.labels[0].name = "switchdataD_000110f0"
+    p.sort()
+    assert rows(p) == "000110B0 1 0 FUN_000110b0, 000110E8 0 0 switchD_000110bc::caseD_0, 000110F0 0 0 xswitchD_000110bc::switchdataD_000110f0"
+}
+
+test "the name of the C++ compiler comes first" {
+    let p = delink.Input { memory: listing.Image {}, functions: [function(0x21fd24, 0x21fd93, "FID_conflict:?swprintf@@YAHPA_WIPB_WZZ")],
+        labels: [label(0x21fd24, "", "?swprintf@@YAHPA_WIPB_WZZ", false), label(0x21fd24, "", "__snwprintf", false)] }
+    assert rows(p) == "0021FD24 1 0 ?swprintf@@YAHPA_WIPB_WZZ"
+    // ExportTextObject.java removes them where there are two.
+    p.labels[1].name = "?made@@YAXXZ"
+    assert rows(p) == "0021FD24 1 0 FID_conflict:?swprintf@@YAHPA_WIPB_WZZ"
+}
+
+test "which of several names counts" {
+    // As Ghidra answered for the same labels, see apps/delink-tables/ghidra_scripts/PlantedNames.java.
+    assert chosen(["a", "_a"]) == "_a"
+    assert chosen(["a1", "?b", "_a1"]) == "?b"
+    assert chosen(["?c", "_?c"]) == "?c"
+    assert chosen(["d", "_e"]) == "d"
+}
+
+test "the comment object" {
+    let d = comment_object()
+    assert d.len() == 133
+    assert std.bytes.load_u32_le(d, 0) == 0x2014c
+    // Name, size, place and flags of the second section.
+    assert d.view_of()[60..68] == b".comment"
+    assert std.bytes.load_u32_le(d, 76) == 33 && std.bytes.load_u32_le(d, 80) == 100 && std.bytes.load_u32_le(d, 96) == 0xa00
+    assert d.view_of()[100..133] == b"ghidra-delinker-extension v0.9.3\x00"
+}

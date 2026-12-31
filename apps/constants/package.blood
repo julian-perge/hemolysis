@@ -1,0 +1,9 @@
+Package {
+    name: "constants"
+    entry: "constants.main"
+    deps: [
+        Dep { name: "ir" }, Dep { name: "sleigh" }, Dep { name: "builtin", caps: [.Fs] }, Dep { name: "listing" }, Dep { name: "xbe" }, Dep { name: "xbe.listing" }, Dep { name: "program" }
+        Dep { name: "analysis" }, Dep { name: "analysis.operand" }, Dep { name: "analysis.values" }, Dep { name: "analysis.constant" }
+        Dep { name: "differences", caps: [.Fs] }, Dep { name: "settings", caps: [.Env, .Fs] }, Dep { name: "kit", caps: [.Env, .Fs, .Process, .Stdio] }, Dep { name: "regex", source: .Blood }
+    ]
+}

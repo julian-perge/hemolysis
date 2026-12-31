@@ -1,0 +1,24 @@
+namespace builtin
+
+// The files as they are in the repo, and what `langs` makes of that folder.
+priv const FOLDER: str = "vendor/ghidra/x86/data/languages"
+
+test "each file is the one in vendor/ghidra, and has the SHA-256 that stands there" {
+    provide { std.sys.SystemFs } {
+        let upstream = std.sys.Fs.read_text("vendor/ghidra/UPSTREAM")?
+        for f in FILES {
+            let bytes = file(f.name)?
+            assert bytes == std.sys.Fs.read("$FOLDER/${f.name}")?
+            assert std.text.to_hex(std.crypto.sha256(bytes).to_vec()) == f.sha256
+            assert upstream.contains("\n${f.sha256}  x86/data/languages/${f.name}\n")
+        }
+    }
+}
+
+test "the language is the same as from the folder" {
+    provide { std.sys.SystemFs } {
+        let shelf = langs.Shelf.open(FOLDER)
+        let k = shelf.fetch("$LANGUAGE:$COMPILER")?
+        assert image.same(env()?, shelf.envs[k])
+    }
+}

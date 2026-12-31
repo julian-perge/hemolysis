@@ -1,0 +1,130 @@
+namespace replay
+
+// Wrong rows in symbols.txt, which `hemo check` has to find.
+
+/// The mistakes of the real file: two starts in the middle of a function. The code before runs into them, and nothing refers to them.
+priv const REAL: [(str, str); 2] = [("0x0006F148", "falls-into"), ("0x000E6168", "falls-into")]
+
+/// `row` is added at the end, or takes the place of the row of `old`. Without a `row`, the old one goes. The addresses are those of default.xbe.
+priv struct Plant { row: str = "", old: str = "", kind: str, of: str = "", needs_data: bool = false, says: str = "" }
+
+priv fn plants() -> Vec<Plant> {
+    [
+        Plant { row: "0x000974E1\tfunction\t5\tP01\tsdk\tx", kind: "inside-instruction", says: "0x000974E0 of SetLoadBarProgress" }
+        // The byte there is 0xCC, as in padding.
+        Plant { row: "0x00018AA5\tfunction\t5\tP27\tsdk\tx", kind: "inside-instruction" }
+        Plant { row: "0x000974E6\tfunction\t5\tP02\tsdk\tx", kind: "falls-into", says: "0x000974E0" }
+        Plant { row: "0x000110E8\tfunction\t5\tP03\tsdk\tx", kind: "in-data", needs_data: true }
+        Plant { row: "0x00243CE3\tfunction\t1\tP04\tsdk\tx", kind: "no-code" }
+        Plant { row: "0x00011015\tfunction\t1\tP05\tsdk\tx", kind: "padding" }
+        Plant { row: "0x002E1E90\tfunction\t5\tP06\tsdk\tx", kind: "section", says: ".rdata" }
+        Plant { row: "0x00500000\tfunction\t5\tP07\tsdk\tx", kind: "outside" }
+        Plant { row: "0x00233AE4\tfunction\t5\tP08\tsdk\tx", kind: "no-function", needs_data: true }
+        Plant { old: "0x0003B2E0", row: "0x0003B2E0\tfunction\t9\tP09\tsdk\tx", kind: "size", says: "says 9 bytes" }
+        Plant { old: "0x0003B340", row: "0x0003B340\tfunction\t1\tP28\tsdk\tx", kind: "size", says: "says 1 byte," }
+        Plant { old: "0x000FD140", kind: "function-without-row", of: "0x000FD140" }
+        Plant { old: "0x0021DF00", kind: "function-without-row", of: "0x0021DF00", says: "library.tsv" }
+        Plant { old: "0x002E1C00", kind: "import-without-row", of: "0x002E1C00", says: "kernel" }
+        Plant { row: "0x00019D34\tdata\t0\tP13\tsdk\tx", kind: "in-code" }
+        Plant { row: "0x000120B1\tdata\t0\tP14\tsdk\tx", kind: "in-code" }
+        Plant { row: "0x002E6ACD\tdata\t0\tP15\tsdk\tx", kind: "inside-data", needs_data: true, says: "0x002E6ACC" }
+        Plant { row: "0x002E1C06\tdata\t0\tP16\tsdk\tx", kind: "inside-data", says: "0x002E1C04" }
+        Plant { row: "0x00600000\tdata\t0\tP17\tsdk\tx", kind: "outside" }
+        // A name that is there already, and an address.
+        Plant { old: "0x00097330", row: "0x00097330\tfunction\t82\tDrawLoadBar\tsdk\tx", kind: "row", of: "0x000973B0", says: "the name DrawLoadBar" }
+        Plant { row: "0x00011010\tfunction\t5\tP19\tsdk\tx", kind: "row", says: "already in line" }
+        Plant { row: "0x0035D3F0\tlabel\t0\tP20\tsdk\tx", kind: "row", says: "not a kind" }
+        Plant { row: "0x0035d3f4\tdata\t0\tP21\tsdk\tx", kind: "row", says: "not an address" }
+        Plant { row: "0x0035D3F8\tdata\t0x4\tP22\tsdk\tx", kind: "row", says: "not a size" }
+        Plant { row: "0x0035D3FC\tdata\t0\tP 23\tsdk\tx", kind: "row", says: "a space" }
+        Plant { row: "0x0035D400\tdata\t0\tP24\tgood\tx", kind: "row", says: "not a tier" }
+        Plant { row: "0x0035D404\tdata\t0\tP25\tsdk\t", kind: "row", says: "no evidence" }
+        Plant { row: "0x0035D408\tdata\t0\tP26\tsdk", kind: "row", says: "5 columns" }
+    ]
+}
+
+/// The file with some plants in it.
+priv fn with_plants(text: str, all: Vec<Plant>) -> str fails { Unreadable } {
+    let lines = text.lines()
+    for p in all { if !p.old.is_empty() {
+        let .Some(i) = lines.find_index({ l => l.starts_with("${p.old}\t") }) else { fail Unreadable { why: "symbols.txt has no row for ${p.old}" } }
+        // A line that goes would move the others.
+        lines[i] = if p.row.is_empty() { GONE.clone() } else { p.row.clone() }
+    } }
+    for p in all { if p.old.is_empty() { lines.push(p.row.clone()) } }
+    lines.retain { l => l != GONE }
+    "${std.text.join(lines, "\n")}\n"
+}
+priv const GONE: str = "gone"
+
+@derive(std.Json)
+priv struct Found { line: Option<u64> = .None, address: Option<str> = .None, kind: str = "", why: str = "", functions: Option<u64> = .None }
+
+/// What hemo check finds, without its first line, and its exit code.
+priv fn findings_of(o: std.sys.Output) -> (Vec<Found>, u8) fails { Unreadable } {
+    let out: Vec<Found> = []
+    for l in o.stdout.lines() {
+        let s = std.json.decode<Found>(l) catch { std.json.Bad { .. } => fail Unreadable { why: "hemo check prints a line that is no finding: ${check.excerpt(l, 0)}" } }
+        if s.functions is .None { out.push(s) }
+    }
+    (out, if o.status is .Code(n) { n } else { fail Unreadable { why: "hemo check did not end by itself: ${o.stderr.trim()}" } })
+}
+
+/// Whether a finding is about the place of this plant, and names the line in which it stands. A row that is gone has no line.
+priv fn is_found(p: Plant, lines: Vec<str>, f: Found) -> bool {
+    let at = if p.of.is_empty() { p.row.split("\t")[0].clone() } else { p.of.clone() }
+    let is_there = if f.line is .Some(n) { (lines.get_cloned(n - 1) ?? "").starts_with(at) } else { !lines.any({ l => l.starts_with(at) }) }
+    p.kind == f.kind && f.address == .Some(at) && f.why.contains(p.says) && is_there
+}
+
+priv fn plant_rows(r: Request) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Unreadable, std.sys.IoError } {
+    let _ = files()?
+    let is_ghidra = std.sys.Env.var_non_empty("HEMO_FACTS") is .Some(_)
+    let text = read(std.sys.Env.var("HEMO_SYMBOLS") ?? "")?
+    let all = [p.clone() for p in plants() if is_ghidra || !p.needs_data]
+    let texts: Vec<str> = [text.clone()]
+    for p in all { texts.push(with_plants(text, [p.clone()])?) }
+    texts.push(with_plants(text, all)?)
+    let scratch = std.test.TempDir.with_prefix("hemo-rows")?
+    let folder = std.test.TempDir.path(scratch).clone()
+    defer std.test.TempDir.close_quiet(move scratch)
+    let runs: Vec<std.sys.Command> = []
+    for i in 0..texts.len() {
+        let path = "$folder/$i.txt"
+        std.sys.write_text(path, texts[i])?
+        let c = std.sys.command(r.hemo)
+        c.args = ["check", "--json", "--limit", "0", "--symbols", path]
+        runs.push(move c)
+    }
+    let outputs = std.sys.run_batch(runs, r.jobs)?
+    let found: Vec<Vec<Found>> = []
+    let good = true
+    for o in outputs {
+        let (list, code) = findings_of(o)?
+        if code != 1 { say("exit code $code in place of 1: ${o.stderr.trim()}")?; good = false }
+        found.push(list)
+    }
+    // What is there without a plant.
+    let real = found[0].clone()
+    let known: u64 = 0
+    for k in REAL { if real.any({ f => (f.address ?? "") == k.0 && f.kind == k.1 }) { known += 1 } }
+    say("symbols.txt: ${real.len()} findings, $known of them known")?
+    if known != REAL.len() || is_ghidra && real.len() != known { good = false }
+    let more: u64 = 0
+    for i in 1..texts.len() {
+        let at_once = i > all.len()
+        let rest = [f.clone() for f in found[i] if !real.any({ x => x.address == f.address && x.kind == f.kind })]
+        let lines = texts[i].lines()
+        for n in 0..all.len() {
+            let p: view Plant = all[n]
+            if !at_once && n != i - 1 { continue }
+            if rest.find_index({ f => is_found(p, lines, f) }) is .Some(k) { let _ = try rest.remove(k); continue }
+            say("NOT FOUND: ${p.kind} ${if p.row.is_empty() { p.old.clone() } else { p.row.replace("\t", " ") }}${if at_once { ", with all others" } else { "" }}")?
+            good = false
+        }
+        more += rest.len()
+        if is_ghidra { for f in rest { say("too much: ${f.address ?? ""} ${f.kind}: ${f.why}")?; good = false } }
+    }
+    say("${all.len()} wrong rows, each alone and all at once: ${if good { "every one is found and named" } else { "not as it has to be" }}${if is_ghidra { "" } else { ". $more findings more follow from them" }}")?
+    if good { 0 } else { 1 }
+}

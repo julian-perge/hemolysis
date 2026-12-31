@@ -1,0 +1,142 @@
+namespace commands.export
+
+/// .text at 0x11000 (0x100 bytes) and .data at 0x12000 (0x40 bytes):
+///   11000  push 0x12010; jmp [0x11080]
+///   11080  the slot of NtCreateEvent
+///   12000  the address of 12010, where "Hud" and a line end stand
+///   12020  "Menu", which no table marks as a text
+priv fn game_file() -> Vec<u8> fails { std.Malformed } {
+    let d = Vec.filled<u8>(0x700, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    for (at, v) in [(0x104u64, 0x10000u32), (0x108, 0x500), (0x10C, 0x4000), (0x110, 0x178), (0x118, 0x10178), (0x11C, 2), (0x120, 0x10380), (0x128, 0x11000 ^ 0xA8FC_57AB), (0x158, 0x11080 ^ 0x5B6D_40B6), (0x178, 0x1D0)] { d.put_u32_le(at, v) }
+    let sections = [[0x6u32, 0x11000, 0x100, 0x500, 0x100, 0x10480], [0x1u32, 0x12000, 0x40, 0x600, 0x30, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { d.put_u32_le(0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.data\0", 0, 12)
+    for x in [(0x500u64, "6810200100ff2580100100"), (0x580, "bd000080"), (0x600, "10200100"), (0x610, "4875640a00"), (0x620, "4d656e7500")] { let bytes = std.enc.hex_decode_vec(x.1)?; for i in 0..bytes.len() { d[x.0 + i] = bytes[i] } }
+    d
+}
+
+/// The game, and Ghidra's tables for it in /m0. `has_data` is false for facts that are not complete.
+priv fn write_game(has_data: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/m0")?
+    std.sys.Fs.write("/g.xbe", game_file()?)?
+    std.sys.write_text("/s.txt", "address\tkind\tsize\tname\ttier\tevidence\n0x00011000\tfunction\t11\ttick\tsdk\tx\n")?
+    let named = program.Type.Struct { name: "HUD", id: 7, size: 8, align: 1, fields: [program.Field { name: "to", offset: 0, ty: .Pointer { size: 4, to: Box.new(program.undefined()) } }, program.Field { name: "title", offset: 4, ty: .Array { size: 4, count: 2, of: Box.new(.Named { name: "wchar_t", id: 0xc000_0000_0000_00d7, size: .None }) } }] }
+    let p = program.Program { core: program.core_types(), types: [named], functions: [program.Function { entry: 0x11000, name: "tick", body: [program.Span { first: 0x11000, last: 0x1100a }] }], imports: [program.Import { at: 0x11080, library: names.KERNEL, name: "NtCreateEvent", function: true }] }
+    if has_data {
+        p.data = [
+            program.Data { at: 0x12000, size: 8, name: "HUD_00012000", ty: .Named { name: "HUD", id: 7, size: .None } }
+            program.Data { at: 0x12010, size: 5, name: "s_Hud", ty: .Array { size: 5, count: 5, of: Box.new(.Named { name: "char", id: 0xc000_0000_0000_007b, size: .None }) } }
+        ]
+        p.strings = [program.Text { at: 0x12010, ty: "string", size: 5, text: .Some(std.bytes.of_str("Hud\n")) }]
+    }
+    std.sys.Fs.write("/m0/program.txt", program.write(p).into_vec())?
+    std.sys.write_text("/m0/functions.tsv", "00011000\ttick\tGlobal\tDEFAULT\t-\tEXTERNAL:00000001${std.text.join(["\t" for _ in 0..11], "")}\n")?
+    std.sys.write_text("/m0/instructions.tsv", "00011000\t5\ta\tNONE\tft=.\tlen=.\n00011005\t6\ta\tNONE\tft=.\tlen=.\n")?
+    std.sys.write_text("/m0/references.tsv", "00011000\t00012010\t0\tDATA\tANALYSIS\tprimary\t-\n00011005\t00011080\t0\tINDIRECTION\tDEFAULT\tprimary\t-\n00011080\tEXTERNAL:00000001\t0\tDATA\tIMPORTED\tprimary\t-\n00012000\t00012010\t0\tDATA\tDEFAULT\tprimary\t-\n")?
+    std.sys.write_text("/m0/strings.tsv", if has_data { "00012010\t5\tstring\tHud\\n\n" } else { "" })?
+    std.sys.write_text("/m0/symbols.tsv", "00011000\ttick\tGlobal\tFunction\tDEFAULT\tprimary\t-\n00011080\tNtCreateEvent\tGlobal\tLabel\tIMPORTED\tprimary\t-\n00012000\tg_Hud\tGlobal\tLabel\tANALYSIS\tprimary\t-\n00012000\t_g_Hud\tGlobal\tLabel\tANALYSIS\t-\t-\nEXTERNAL:00000001\tNtCreateEvent\txboxkrnl.exe\tLabel\tIMPORTED\tprimary\t-\n")?
+}
+priv fn env() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HEMO_GAME", "/g.xbe"), ("HEMO_SYMBOLS", "/s.txt"), ("HEMO_FACTS", "/m0")])? }
+
+priv fn ask(dir: str, only: Vec<str>) -> commands.Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { commands.Refused } {
+    let c = all()[0]
+    let a = commands.Args.new()
+    a.put(c.params[0], [dir.clone()])?
+    if !only.is_empty() { a.put(c.params[1], only)? }
+    let g = commands.Game.load(commands.Files.find("/", commands.Given {})?, c.reads(a))?
+    g.find_facts(c.reads(a), project.Cache.off(""))
+    export(g, a)
+}
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "nothing" }
+
+priv const RELOCS_TEXT: str = "00011001\tA\t4\tFFFFFFFF\t00012010\t0\t-\n00011007\tA\t4\tFFFFFFFF\t00011080\t0\t-\n"
+
+test "all files are made from the facts, and an answer says how much is in them" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(true)?
+        let a = ask("/build", [])?
+        assert a.code == commands.FOUND && std.text.from_utf8_lossy(a.out) == "wrote /build/target/text.obj, 133 bytes\nwrote /build/target/relocs.tsv, 2 rows\nwrote /build/target/symbols.tsv, 4 rows\nwrote /build/strings.tsv, 1 rows\n"
+        // Only the caller writes.
+        assert !std.sys.Fs.exists("/build")?
+        a.write_files()?
+        assert read("/build/target/relocs.tsv") == RELOCS_TEXT && read("/build/strings.tsv") == "00011000\t00012010\tHud\\n\n"
+        // A function that leads to the kernel is in its namespace. Of two names at one place, the one with "_" in front counts.
+        assert read("/build/target/symbols.tsv") == "00011000\t1\t0\txboxkrnl.exe::tick\n00011080\t0\t0\tNtCreateEvent\n00012000\t0\t0\t_g_Hud\n00012010\t0\t1\ts_Hud_00012010\n"
+        assert std.sys.Fs.read("/build/target/text.obj")? == delink.symbol.comment_object()
+        for f in a.files { assert !std.sys.Fs.exists("/build/${f.0}.hemo-new")? }
+    }
+}
+
+test "the texts of one instruction have the order in which Ghidra found them, when its log is there" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(true)?
+        std.sys.write_text("/m0/references.tsv", "00011000\t00012010\t0\tDATA\tANALYSIS\tprimary\t-\n00011000\t00012020\t0\tDATA\tANALYSIS\t-\t-\n${std.sys.Fs.read_text("/m0/references.tsv")?.lines().slice(1, 4).fold("", { s, l => "$s$l\n" })}")?
+        let (hud, menu) = ("00011000\t00012010\tHud\\n\n", "00011000\t00012020\tMenu\n")
+        ask("/b", ["strings.tsv"])?.write_files()?
+        assert read("/b/strings.tsv") == "$hud$menu"
+        std.sys.Fs.make_dir_all("/c4")?
+        std.sys.write_text("/c4/when.tsv", "00011000\t00012020\t0\tDATA\tx\n00011000\t00012010\t0\tDATA\tx\n")?
+        ask("/b", ["strings.tsv"])?.write_files()?
+        assert read("/b/strings.tsv") == "$menu$hud"
+        // What is not in the log came with the instruction itself.
+        std.sys.write_text("/c4/when.tsv", "00011000\t00012010\t0\tDATA\tx\n")?
+        ask("/b", ["strings.tsv"])?.write_files()?
+        assert read("/b/strings.tsv") == "$menu$hud"
+    }
+}
+
+test "a call with a prototype of its own has a label below its function, unless its place has a name" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(true)?
+        let c = all()[0]
+        let g = commands.Game.load(commands.Files.find("/", commands.Given {})?, c.reads(commands.Args.new()))?
+        let p = project.read_tables("/m0", project.Cache.off(""))?
+        let signature = program.Signature { returns: .Void, params: [] }
+        let tick = names.Symbol { at: 0x11000, name: "tick", within: "", source: .User, primary: true, kind: .Function }
+        p.names.symbols = [tick.clone()]
+        p.names.calls = [names.Call { at: 0x11005, signature: signature.clone() }]
+        let found = input(g, p).labels
+        assert found.len() == 1 && found[0].at == 0x11005 && found[0].primary && found[0].name == names.call_label(0x11005, signature)
+        assert found[0].within == "tick::override"
+        p.names.symbols = [tick, names.Symbol { at: 0x11005, name: "here", within: "", source: .Analysis, primary: true }]
+        assert [l.name.clone() for l in input(g, p).labels] == ["here"]
+    }
+}
+
+test "a part of the files, and none when the facts have not all" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(true)?
+        assert [f.0.clone() for f in ask("/b", ["strings.tsv,relocs.tsv"])?.files] == ["target/relocs.tsv", "strings.tsv"]
+        write_game(false)?
+        for only in ["relocs.tsv", "symbols.tsv", "strings.tsv", "text.obj,strings.tsv"] {
+            let a = ask("/b", [only.clone()])?
+            assert a.files.is_empty() && a.code == commands.FAILED && a.out.is_empty() && a.errors.len() == 1
+        }
+        assert ask("/b", ["text.obj"])?.files.len() == 1 && ask("", [])?.code == commands.REFUSED
+    }
+}
+
+test "when one file cannot be written, all old ones stay" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        write_game(true)?
+        std.sys.Fs.make_dir_all("/b/target/symbols.tsv")?
+        std.sys.write_text("/b/target/relocs.tsv", "old")?
+        // What a run that was killed has left.
+        std.sys.write_text("/b/target/relocs.tsv.hemo-new", "half")?
+        let a = ask("/b", [])?
+        let why = match try a.write_files() { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert why.starts_with("cannot write /b/target/symbols.tsv: ") && read("/b/target/relocs.tsv") == "old" && !std.sys.Fs.exists("/b/strings.tsv")?
+        std.sys.Fs.remove_tree("/b/target/symbols.tsv")?
+        a.write_files()?
+        assert read("/b/target/relocs.tsv") == RELOCS_TEXT && !std.sys.Fs.exists("/b/target/relocs.tsv.hemo-new")?
+        std.sys.write_text("/file", "x")?
+        assert (try ask("/file", [])?.write_files()).is_err() && read("/file") == "x"
+    }
+}
+
+test "a text is written as bodecomp.strings reads it" {
+    let out = std.bytes.Bytes.new()
+    push_escaped(mut out, "a\\b\tc\nd\r~\u{7f}\u{1}\u{e9}\u{fffd}\u{1f600}")
+    assert std.text.from_utf8_lossy(out) == "a\\\\b\\tc\\nd\\r~\\u007f\\u0001\\u00e9\\ufffd\\ud83d\\ude00"
+}

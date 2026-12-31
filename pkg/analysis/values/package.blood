@@ -1,0 +1,7 @@
+Package {
+    name: "analysis.values"
+    caps: []
+    deps: [Dep { name: "analysis" }, Dep { name: "analysis.operand" }, Dep { name: "listing" }, Dep { name: "sleigh" }, Dep { name: "program" }, Dep { name: "proto" }, Dep { name: "ir" }, Dep { name: "num" }]
+    test_deps: [Dep { name: "builtin", caps: [.Fs] }]
+    test_caps: [.Fs]
+}

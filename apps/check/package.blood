@@ -1,0 +1,8 @@
+Package {
+    name: "check"
+    entry: "check.main"
+    deps: [
+        Dep { name: "differences", caps: [.Fs] }
+        Dep { name: "settings", caps: [.Env, .Fs] }
+    ]
+}

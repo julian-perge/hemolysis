@@ -1,0 +1,389 @@
+namespace analysis.data
+
+// Addresses behind 0x10000 are those of the game, with the data that Ghidra finds there. The others are made up.
+
+/// A program that is mostly not there.
+priv struct Made {
+    memory: Vec<(u64, str)>
+    /// First and last address of functions, whose code is decoded, and of code in no function.
+    functions: Vec<(u64, u64)> = []
+    loose: Vec<(u64, u64)> = []
+    references: Vec<(u64, u64, analysis.Reference.Kind)> = []
+    accesses: Vec<(u64, u32)> = []
+    switches: Vec<Switch> = []
+    loaded: Vec<Loaded> = []
+}
+
+priv fn run(m: Made) -> Found fails { ir.BadEnv, std.Malformed, listing.Bad } {
+    let env = builtin.env()?
+    let d = listing.Decoder.of(env)
+    let memory = listing.Image {}
+    for (start, hex) in m.memory { let data = std.enc.hex_decode_vec(hex)?; memory.sections.push(listing.Section { start, size: data.len(), data: move data }) }
+    let code: Vec<Code> = []
+    let areas = m.functions.clone()
+    areas.append_copy(m.loose)
+    for (first, last) in areas {
+        let at = first
+        while at <= last { let i = d.at(env.code[0], memory, at)?; code.push(Code { at, length: i.length, falls: i.kind.falls() }); at += i.length.to_u64() }
+    }
+    let references = [analysis.Reference { from: r.0, to: .Memory(r.1), operand: .Some(0), kind: r.2, source: .Analysis, primary: true } for r in m.references]
+    references.sort_by { a, b => a.from.cmp(b.from) }
+    find(Given {
+        env: move env, memory: move memory, loaded: m.loaded.clone(), code, functions: [program.Function { entry: f.0, name: "", body: [program.Span { first: f.0, last: f.1 }] } for f in m.functions]
+        switches: m.switches.clone(), accesses: m.accesses.clone(), references
+    })
+}
+/// "ADDRESS KIND SIZE" for each item.
+priv fn say(m: Made) -> str fails { ir.BadEnv, std.Malformed, listing.Bad } { std.text.join([said(i) for i in run(m)?.items], ", ") }
+priv fn said(i: Item) -> str {
+    let what = match i.what { .Undefined => "bytes", .Pointer => "pointer", .Entry => "entry", .Import => "import", .Text => "text", .Wide => "wide", .Index => "index", .Dword => "dword", .Structure(_) => "structure" }
+    "${std.text.fmt_hex_u64(i.at, 1)} $what ${i.size}"
+}
+
+/// 16 bytes at 0x2000 that are no text, and `data` at 0x3000.
+priv fn at_3000(data: str) -> Made { Made { memory: [(0x2000, "01000000010000000100000001000000"), (0x3000, data.clone())] } }
+priv const NAMES: analysis.Reference.Kind = .Data
+
+test "pointers in a row" {
+    // A table of functions, all of which are known.
+    let m = Made { memory: [(0x2f0220, "e0321800303418002032180030321800"), (0x1832e0, "c3"), (0x183430, "c3"), (0x183220, "c3"), (0x183230, "c3")], functions: [(0x1832e0, 0x1832e0), (0x183430, 0x183430), (0x183220, 0x183220), (0x183230, 0x183230)] }
+    assert say(m)? == "2f0220 entry 4, 2f0224 entry 4, 2f0228 entry 4, 2f022c entry 4"
+    assert run(m)?.references.all { r => r.primary && r.operand == .Some(0) && r.kind == .Data }
+    assert [(r.from, r.to) for r in run(m)?.references] == [(0x2f0220, .Memory(0x1832e0)), (0x2f0224, .Memory(0x183430)), (0x2f0228, .Memory(0x183220)), (0x2f022c, .Memory(0x183230))]
+    // One pointer is no table, and neither is one that does not begin at a multiple of 4.
+    assert say(at_3000("0020000001000000"))? == ""
+    assert say(at_3000("01000020000004200000"))? == ""
+    assert say(at_3000("0020000004200000"))? == "3000 entry 4, 3004 entry 4"
+    // 0, a number below 1024 and an address without memory end it.
+    for end in ["00000000", "ff030000", "00900000"] { assert say(at_3000("0020000004200000${end}08200000"))? == "3000 entry 4, 3004 entry 4" }
+    let m = at_3000("0004000003040000")
+    m.memory.push((0x3f0, "$ZEROS$ZEROS"))
+    assert say(m)? == "3000 entry 4, 3004 entry 4"
+    m.memory[1].1 = "ff03000003040000"
+    assert say(m)? == ""
+}
+
+test "a reference into a run divides it" {
+    let m = at_3000("0020000004200000082000000c200000")
+    m.references = [(0x9000, 0x3008, NAMES)]
+    m.loose = []
+    // OperandReferenceAnalyzer comes first. It takes 2 pointers for single ones and makes the first of them.
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 3008 pointer 4, 300c entry 4"
+    let m = at_3000("0020000004200000082000000c200000")
+    m.references = [(0x9000, 0x3006, NAMES)]
+    assert say(m)? == "3008 entry 4, 300c entry 4"
+    m.references = [(0x9000, 0x300d, NAMES)]
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 3008 entry 4"
+    m.references = [(0x9000, 0x3001, NAMES)]
+    assert say(m)? == "3004 entry 4, 3008 entry 4, 300c entry 4"
+    // So does something that the loader placed.
+    m.references = []
+    m.loaded = [Loaded { item: Item { at: 0x300c, size: 4, what: .Dword } }]
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 3008 entry 4, 300c dword 4"
+}
+
+test "a pointer into code" {
+    // 1000: mov eax,1; ret. 1010: jmp 1000
+    let m = Made { memory: [(0x1000, "b801000000c3"), (0x1010, "ebee"), (0x3000, "0510000000100000")] }
+    // The return is behind another instruction.
+    m.functions = [(0x1000, 0x1005)]
+    assert say(m)? == ""
+    // The middle of an instruction.
+    m.memory[2].1 = "0010000002100000"
+    assert say(m)? == ""
+    m.memory[2].1 = "0010000000100000"
+    assert say(m)? == "3000 entry 4, 3004 entry 4"
+    // Behind a return there can be a place in the middle of a function. It is one to point at only if something else than a computed jump goes there.
+    let m = Made { memory: [(0x1000, "c333c0c3"), (0x3000, "0110000001100000")], functions: [(0x1000, 0x1003)] }
+    assert say(m)? == ""
+    m.references = [(0x1000, 0x1001, .Flow(.ComputedJump))]
+    assert say(m)? == ""
+    m.references = [(0x1000, 0x1001, .Flow(.Jump))]
+    assert say(m)? == "3000 entry 4, 3004 entry 4"
+    // For a single pointer that does not help.
+    m.memory[1].1 = "01100000"
+    m.references.push((0x9000, 0x3000, NAMES))
+    assert say(m)? == ""
+    m.memory[1].1 = "00100000"
+    assert say(m)? == "3000 pointer 4"
+}
+
+test "a run that may be letters" {
+    // "55555" and then $ in letters of 2 bytes, which are addresses too. Ghidra takes only the last two.
+    let m = Made { memory: [(0x2baa20, "d80035003500350035003500350035003500240000000000"), (0x3500d8, "01"), (0x350035, "01"), (0x240035, "01")] }
+    assert say(m)? == "2baa2c entry 4, 2baa30 entry 4"
+    // 4 letters are none.
+    let m = Made { memory: [(0x3000, "00014100410041004100010000000000"), (0x410100, "01"), (0x410041, "01"), (0x10041, "01")] }
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 3008 entry 4"
+    // 5 letters from the middle of the second pointer on, so the first one is alone. Then the zero behind the letters counts as one too.
+    let m = Made { memory: [(0x3000, "0000410000014100410041004100410000004100"), (0x410000, "$ZEROS"), (0x410041, "01"), (0x410100, "01")] }
+    assert say(m)? == "300c entry 4, 3010 entry 4"
+    // The pointers before the letters stay.
+    m.memory[0].1 = "002000000020000041004100410041004100410000000000"
+    m.memory.push((0x2000, "01"))
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 300c entry 4, 3010 entry 4"
+}
+
+test "where the search for runs goes on" {
+    let s = run(at_3000("0020000004200000000000000020000000"))?.sheet
+    // The pointers are there already, so none is new.
+    assert s.next_run(0x3000) is .Some(r) && r.made.is_empty() && r.end == 0x3008
+    assert s.next_run(0x3001) is .None
+    // Two pointers, but one leads into the middle of something. And two in a structure.
+    let m = at_3000("0020000002200000")
+    m.accesses = [(0x2000, 4)]
+    assert say(m)? == "2000 bytes 4" && run(m)?.sheet.next_run(0x3000) is .None
+    let m = at_3000("000000000020000004200000")
+    m.loaded = [Loaded { item: Item { at: 0x3000, size: 12, what: .Structure(.Library) } }]
+    assert say(m)? == "3000 structure 12"
+}
+
+test "texts" {
+    let m = at_3000("5468652053696d7320466f722050533200")
+    assert say(m)? == ""
+    m.references = [(0x9000, 0x3000, NAMES)]
+    assert say(m)? == "3000 text 17"
+    // Without its zero, with 4 letters, and with something that is no letter.
+    for (data, want) in [("546865205369", ""), ("5468652000", ""), ("546865207300", "3000 text 6"), ("54686520530100", ""), ("090a0d207e00", "3000 text 6"), ("54686520537f00", ""), ("01546865205300", "")] {
+        m.memory[1].1 = data.clone()
+        assert say(m)? == want
+    }
+    // It has fewer than 1000 letters.
+    for (n, want) in [(999u64, "3000 text 1000"), (1000, "")] {
+        let long = "00"
+        for _ in 0..n { long = "41$long" }
+        let m = at_3000(long)
+        m.references = [(0x9000, 0x3000, NAMES)]
+        assert say(m)? == want
+    }
+    // What is behind it does not matter.
+    let m = at_3000("5468652073000102")
+    m.references = [(0x9000, 0x3000, NAMES), (0x9000, 0x3006, .Read)]
+    m.loaded = [Loaded { item: Item { at: 0x3006, size: 1, what: .Dword } }]
+    assert say(m)? == "3000 text 6, 3006 dword 1"
+    // A reference into it, also to the zero, and then it is no pointer either.
+    let m = at_3000("202020202000")
+    m.references = [(0x9000, 0x3000, NAMES)]
+    assert say(m)? == "3000 text 6"
+    m.memory.push((0x20202020, "00"))
+    m.references.push((0x9000, 0x3005, NAMES))
+    assert say(m)? == ""
+    // Bytes that something uses give way, a number does not.
+    let m = at_3000("202020202000")
+    m.references = [(0x9000, 0x3000, .Read)]
+    m.accesses = [(0x3000, 4)]
+    assert say(m)? == "3000 text 6"
+    m.loaded = [Loaded { item: Item { at: 0x3004, size: 1, what: .Dword } }]
+    assert say(m)? == "3000 bytes 4, 3004 dword 1"
+}
+
+test "texts with letters of 2 bytes" {
+    let m = Made { memory: [(0x2ba500, "00000000000000000000000000000000"), (0x2ba510, "09000900090009000000000000000000")], references: [(0x9000, 0x2ba510, NAMES)] }
+    assert say(m)? == "2ba510 wide 10"
+    // 3 letters are too few.
+    m.memory[1].1 = "0900090009000000"
+    assert say(m)? == ""
+    // A reference counts only in the first half.
+    m.memory[1].1 = "09000900090009000000"
+    m.references.push((0x9000, 0x2ba512, NAMES))
+    assert say(m)? == ""
+    m.references[1].1 = 0x2ba514
+    assert say(m)? == "2ba510 wide 10"
+    // The end of a longer text is none. Ghidra looks 8 bytes back.
+    m.references = [(0x9000, 0x2ba510, NAMES)]
+    m.memory[0].1 = "00000000000000004100410041004100"
+    assert say(m)? == ""
+    m.memory[0].1 = "00000000000000004100000041004100"
+    assert say(m)? == "2ba510 wide 10"
+    // Something behind it is not in the way, something in the second half is.
+    m.memory[1].1 = "090009000900090000000100"
+    m.loaded = [Loaded { item: Item { at: 0x2ba51a, size: 2, what: .Dword } }]
+    assert say(m)? == "2ba510 wide 10, 2ba51a dword 2"
+    m.loaded = [Loaded { item: Item { at: 0x2ba518, size: 2, what: .Dword } }]
+    assert say(m)? == "2ba518 dword 2"
+}
+
+test "a pointer that something refers to, and what it leads to" {
+    // From the code to a pointer, from there to another one, and from there to a text.
+    let m = Made { memory: [(0x3099f4, "e4832e00"), (0x309900, "f4993000"), (0x2e83e4, "5361766547616d6500")], references: [(0x9000, 0x309900, .Read)] }
+    assert say(m)? == "2e83e4 text 9, 309900 pointer 4, 3099f4 pointer 4"
+    // A number below 4096, an address without memory, one in the middle of another item, and a reference into the pointer.
+    let low = Made { memory: [(0x0, "$ZEROS"), (0x3000, "0800000001")], references: [(0x9000, 0x3000, .Read)] }
+    assert say(low)? == ""
+    let m = at_3000("0020000001")
+    m.references = [(0x9000, 0x3000, .Read)]
+    assert say(m)? == "3000 pointer 4"
+    m.accesses = [(0x1fff, 4), (0x2000, 4)]
+    assert say(m)? == "2000 bytes 4, 3000 pointer 4"
+    m.memory[1].1 = "0120000001"
+    assert say(m)? == "2000 bytes 4"
+    m.memory[1].1 = "0020000001"
+    m.references.push((0x9000, 0x3003, .Read))
+    assert say(m)? == "2000 bytes 4"
+}
+priv const ZEROS: str = "00000000000000000000000000000000"
+
+test "what the instruction does counts" {
+    // 1000: call [3000]. 1006: call [eax+3000]. 100c: mov eax,[3000]. 1011: ret
+    let m = Made { memory: [(0x1000, "ff150030000090ff9000300000a100300000c3"), (0x2000, "$ZEROS"), (0x3000, "002000000420000008200000")], functions: [(0x1000, 0x1012)] }
+    // Of a pointer that only a call goes through nothing is made here, but it is one of a run.
+    m.references = [(0x1000, 0x3000, .Indirection)]
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 3008 entry 4"
+    // 3 in a row are left to the runs, unless the instruction calls through this pointer.
+    m.references = [(0x100d, 0x3000, .Read)]
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 3008 entry 4"
+    m.references = [(0x1007, 0x3000, .Read)]
+    assert say(m)? == "3000 pointer 4, 3004 entry 4, 3008 entry 4"
+    // 1000: push 3000. It has one operand too, but goes nowhere.
+    let push = Made { memory: [(0x1000, "6800300000c3"), m.memory[1].clone(), m.memory[2].clone()], functions: [(0x1000, 0x1005)], references: [(0x1000, 0x3000, NAMES)] }
+    assert say(push)? == "3000 entry 4, 3004 entry 4, 3008 entry 4"
+    // The first reference decides.
+    m.references = [(0x1000, 0x3000, NAMES), (0x1007, 0x3000, .Read)]
+    m.memory[0].1 = "b80030000090${"90ff9000300000"}a100300000c3"
+    assert say(m)? == "3000 entry 4, 3004 entry 4, 3008 entry 4"
+    // A place that a call names and nothing uses stays as it is.
+    let m = Made { memory: [(0x1000, "ff1500300000c3"), (0x2000, "$ZEROS"), (0x3000, "0020000000")], functions: [(0x1000, 0x1006)], references: [(0x1000, 0x3000, .Indirection)] }
+    assert say(m)? == ""
+    m.accesses = [(0x3000, 4)]
+    assert say(m)? == "3000 pointer 4"
+}
+
+test "bytes that an instruction uses" {
+    let m = at_3000("$ZEROS")
+    // The last use counts.
+    m.accesses = [(0x3000, 1), (0x3000, 4), (0x3008, 4), (0x3008, 2)]
+    assert say(m)? == "3000 bytes 4, 3008 bytes 2"
+    // A larger one takes those behind it with it, and one inside changes nothing.
+    m.accesses = [(0x3002, 2), (0x3000, 8), (0x3004, 4)]
+    assert say(m)? == "3000 bytes 8"
+    // Too many bytes, and too few of them in memory.
+    m.accesses = [(0x3000, 0), (0x3000, 10), (0x300e, 4), (0x300f, 1)]
+    assert say(m)? == "300f bytes 1"
+    // Code and data stay.
+    let m = Made { memory: [(0x1000, "33c0c3"), (0x3000, "$ZEROS")], functions: [(0x1000, 0x1002)], loaded: [Loaded { item: Item { at: 0x3004, size: 4, what: .Dword } }] }
+    m.accesses = [(0x1000, 1), (0x1001, 1), (0x3004, 1), (0x3005, 1), (0x3002, 4), (0x3000, 2)]
+    assert say(m)? == "3000 bytes 2, 3004 dword 4"
+}
+
+test "the numbers of a switch" {
+    // movzx eax,[eax+14220]; jmp [eax*4+14210]
+    let m = Made { memory: [(0x141ca, "$ZEROS$ZEROS$ZEROS$ZEROS"), (0x14210, "01420100df410100ca410100ec410100000101000003000202000202")] }
+    let to: Vec<u64> = [0x14201, 0x141df, 0x141ca, 0x141ec]
+    m.switches = [Switch { at: 0x141c3, to: to.clone(), reads: [(0x14220, 1, 3), (0x14210, 4, 4)] }]
+    assert say(m)? == "14210 pointer 4, 14214 pointer 4, 14218 pointer 4, 1421c pointer 4, 14220 index 1, 14221 index 1, 14222 index 1"
+    assert run(m)?.items.all { i => i.constant }
+    assert run(m)?.references.len() == 4
+    // They are pointers only if the jump goes to each of them.
+    m.switches[0].to = [0x14201]
+    assert say(m)? == "14210 index 4, 14214 index 4, 14218 index 4, 1421c index 4, 14220 index 1, 14221 index 1, 14222 index 1"
+    // Numbers of 9 bytes are none.
+    m.switches[0].reads = [(0x14220, 9, 1), (0x14220, 0, 1)]
+    assert say(m)? == "14210 entry 4, 14214 entry 4, 14218 entry 4, 1421c entry 4"
+    // What the loader made stays.
+    m.switches = [Switch { at: 0x141c3, to: to.clone(), reads: [(0x14220, 1, 2)] }]
+    m.loaded = [Loaded { item: Item { at: 0x14221, size: 1, what: .Dword } }]
+    m.memory[1] = (0x14220, "00010100")
+    assert say(m)? == "14220 index 1, 14221 dword 1"
+}
+
+test "what the loader placed, and names" {
+    let m = Made { memory: [(0x2e83e4, "5361766547616d6500"), (0x10000, "$ZEROS"), (0x11000, "33c0c3")], functions: [(0x11000, 0x11002)] }
+    m.loaded = [Loaded { item: Item { at: 0x10000, size: 8, what: .Structure(.Library) }, pointers: [(0x10004, .Memory(0x2e83e4))] }, Loaded { item: Item { at: 0x1000c, size: 4, what: .Import }, pointers: [(0x1000c, .External(3))] }]
+    let f = run(m)?
+    assert [said(i) for i in f.items] == ["10000 structure 8", "1000c import 4", "2e83e4 text 9"]
+    assert [(r.from, r.to, r.source) for r in f.references] == [(0x10004, .Memory(0x2e83e4), .Default), (0x1000c, .External(3), .Imported)]
+    // A reference into a structure makes nothing there.
+    m.memory[1].1 = "0000000053617665470000000000000000"
+    m.references = [(0x9000, 0x10004, NAMES)]
+    assert [said(i) for i in run(m)?.items] == ["10000 structure 8", "1000c import 4", "2e83e4 text 9"]
+    // A name gives a byte to a place where nothing stands.
+    f.add_named([0x10004, 0x10009, 0x11000, 0x11001, 0x2e83e4, 0x9000])
+    assert [said(i) for i in f.items] == ["10000 structure 8", "10009 bytes 1", "1000c import 4", "2e83e4 text 9"]
+}
+
+priv fn block(first: u64, last: u64, write: bool) -> program.Block { program.Block { name: "", span: program.Span { first, last }, write } }
+test "records for the decompiler" {
+    let m = Made { memory: [(0x1000, "33c0c3"), (0x3000, "546865207300010000000000"), (0x4000, "$ZEROS"), (0xff0, "00")], functions: [(0x1000, 0x1002)] }
+    m.references = [(0x1000, 0x3000, NAMES), (0x1000, 0x3008, .Write), (0x1000, 0x300a, .Read), (0x1000, 0x4002, .Read)]
+    m.accesses = [(0x3008, 1), (0x4004, 4)]
+    // The place of an import has a record of its own kind.
+    m.loaded = [Loaded { item: Item { at: 0x4008, size: 4, what: .Import } }]
+    let f = run(m)?
+    let p = program.Program { blocks: [block(0xff0, 0xff0, false), block(0x1000, 0x1002, false), block(0x3000, 0x300b, false), block(0x4000, 0x400f, true)] }
+    f.put_records([analysis.Reference { from: r.0, to: .Memory(r.1), operand: .None, kind: r.2, source: .Analysis, primary: true } for r in m.references], [Code { at: 0x1000, length: 2, falls: true }, Code { at: 0x1002, length: 1, falls: false }], [0x3006], mut p)
+    // Something writes to 3008, so it is not constant, and the block at 4000 can be written.
+    assert [(d.at, d.size, d.constant) for d in p.data] == [(0x3000, 6, true), (0x3006, 1, true), (0x3008, 1, false), (0x300a, 1, true), (0x4002, 1, false), (0x4004, 4, false)]
+    assert [d.named_by == .Reference for d in p.data] == [true, true, true, true, true, false]
+    assert [(s.first, s.last) for s in p.undefined] == [(0xff0, 0xff0), (0x3006, 0x3007), (0x3009, 0x300b)]
+    assert number(1) is .Base { name, size, .. } && name == "byte" && size == 1
+    assert number(2) is .Base { name, .. } && name == "ushort"
+    assert p.strings.len() == 1 && p.strings[0].text == .Some(std.bytes.of_str("The s"))
+}
+
+test "the texts that a function uses" {
+    // A text of the data, one of 4 letters, which is none there, and one behind another function.
+    let m = Made { memory: [(0x1000, "33c0c3"), (0x1010, "4142434400"), (0x3000, "5468652073004142434400410042004300440000004142430000")] }
+    m.functions = [(0x1000, 0x1002), (0x1010, 0x1013)]
+    m.references = [(0x1000, 0x3000, NAMES), (0x1000, 0x3006, .Read), (0x1000, 0x300b, NAMES), (0x1000, 0x3015, NAMES), (0x1000, 0x1010, NAMES), (0x1002, 0x3000, NAMES), (0x1010, 0x3000, .Indirection), (0x9000, 0x3000, NAMES)]
+    let references = [analysis.Reference { from: r.0, to: .Memory(r.1), operand: .None, kind: r.2, source: .Analysis, primary: true } for r in m.references]
+    let functions = [program.Function { entry: f.0, name: "", body: [program.Span { first: f.0, last: f.1 }] } for f in m.functions]
+    assert ["${std.text.fmt_hex_u64(u.function, 1)} ${std.text.fmt_hex_u64(u.at, 1)} ${u.text}" for u in run(m)?.sheet.text_uses(references, functions)] == ["1000 3000 The s", "1000 3006 ABCD", "1000 300b ABCD"]
+    // It can have 1023 letters.
+    for (n, count) in [(1023u64, 1u64), (1024, 0)] {
+        let long = "00"
+        for _ in 0..n { long = "41$long" }
+        let f = run(Made { memory: [(0x1000, "33c0c3"), (0x3000, long)] })?
+        assert f.sheet.text_uses([references[0]], functions).len() == count
+    }
+}
+
+priv fn entry(at: u64) -> Item { Item { at, size: 4, what: .Entry } }
+test "what is in the way of an item" {
+    let m = Made { memory: [(0x1000, "b801000000c3"), (0x3000, "00100000011000000010000000000000"), (0x4000, "$ZEROS")], functions: [(0x1000, 0x1005)] }
+    let s = run(m)?.sheet
+    assert s.refusals(entry(0x3004)) == [Refusal { at: 0x1001, why: .Code }]
+    assert s.refusals(Item { at: 0x3004, size: 4, what: .Pointer }) == [Refusal { at: 0x1001, why: .Code }]
+    assert s.refusals(Item { at: 0x3000, size: 4, what: .Pointer }) == []
+    // The first one stands alone, because there is nothing before it and the one behind it leads into code.
+    assert s.refusals(entry(0x3000)) == [Refusal { at: 0x2ffc, why: .Never }, Refusal { at: 0x1001, why: .Code }]
+    assert s.refusals(entry(0x3008)) == [Refusal { at: 0x1001, why: .Code }, Refusal { at: 0x300c, why: .Never }]
+    m.memory[1].1 = "009000000090000000900000"
+    assert run(m)?.sheet.refusals(entry(0x3004)) == [Refusal { at: 0x3004, why: .Never }]
+    // A pointer that another rule made is not in the way of one, but it is in the way of a text.
+    m.memory[1].1 = "001000000010000000000000"
+    let s = run(m)?.sheet
+    assert s.refusals(Item { at: 0x3000, size: 4, what: .Pointer }) == [] && s.refusals(entry(0x3000)) == []
+    assert s.refusals(Item { at: 0x3000, size: 4, what: .Text }) == [Refusal { at: 0x3000, why: .Item }]
+    m.references = [(0x9000, 0x4002, NAMES)]
+    m.accesses = [(0x4008, 1)]
+    m.loaded = [Loaded { item: Item { at: 0x400c, size: 4, what: .Dword } }]
+    let s = run(m)?.sheet
+    assert s.refusals(Item { at: 0x4000, size: 6, what: .Text }) == [Refusal { at: 0x4002, why: .Target }]
+    assert s.refusals(Item { at: 0x4008, size: 6, what: .Text }) == [Refusal { at: 0x400c, why: .Item }]
+    assert s.refusals(Item { at: 0x4003, size: 6, what: .Text }) == []
+    // A reference into the second half of a text with letters of 2 bytes does not count.
+    assert s.refusals(Item { at: 0x4000, size: 6, what: .Wide }) == []
+    assert s.refusals(Item { at: 0x4000, size: 8, what: .Wide }) == [Refusal { at: 0x4002, why: .Target }]
+}
+
+test "what goes away again" {
+    let m = Made { memory: [(0x1000, "33c0c3"), (0x3000, "$ZEROS")], functions: [(0x1000, 0x1002)], references: [(0x1000, 0x3000, .Read)], accesses: [(0x3000, 4)] }
+    let s = run(m)?.sheet
+    assert s.is_target(0x3000) && s.has(0x3000, USED) && s.has(0x3000, SHARED)
+    s.unrefer(0x3000)
+    assert !s.has(0x3000, TARGET | USED | SHARED)
+    s.wipe(0x3000, 0x3003)
+    assert s.is_empty(0x3000) && s.is_empty(0x3003) && s.item(0x3000) is .None
+    s.disown(0x1000, [program.Span { first: 0x1000, last: 0x1002 }])
+    assert !s.has(0x1000, ENTRY | OWNED) && !s.has(0x1002, OWNED) && s.has(0x1002, CODE | REACHED)
+    s.wipe(0x1000, 0x1002)
+    assert s.is_empty(0x1000) && !s.has(0x1002, REACHED)
+    let s = run(Made { memory: [(0x1000, "90c3")], functions: [(0x1000, 0x1001)] })?.sheet
+    assert s.has(0x1001, REACHED)
+    s.wipe(0x1000, 0x1000)
+    assert !s.has(0x1001, REACHED) && s.has(0x1001, CODE)
+    // There is nothing before the first byte and behind the last one.
+    s.unmark(0xfff, MEMORY)
+    s.unmark(s.end(), MEMORY)
+    s.mark(s.end(), TARGET)
+}

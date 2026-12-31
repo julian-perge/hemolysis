@@ -1,0 +1,54 @@
+namespace program.engine
+
+// Shell scripts stand in for the worker, because no facts are known that make the engine trap.
+
+priv fn script(s: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } { let c = std.sys.command(settings.here().bash.value); c.args = ["-c", s.clone()]; move c }
+/// Every answer as one line.
+priv fn told(command: std.sys.Command, addresses: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let o = std.bytes.Bytes.new()
+    answers(command, addresses) { at, a => match a { .C(c) => o.push_str("$at C ${c.len()}\n"), .Failed(why) => o.push_str("$at failed $why\n"), .Trapped(why) => o.push_str("$at trapped $why\n") }; true }?
+    o.into_str_lossy()
+}
+
+test "a trap ends the worker, and a new one goes on with the next function" {
+    provide { std.sys.Host } {
+        let worker = script("while read a; do case $$a in bad) echo 'blood trap: bounds_check' >&2; exit 101 ;; no) echo '=== no failed not here' ;; *) printf '=== %s 4\\nabc\\n\\n' $$a ;; esac; done")
+        assert told(worker, ["1", "bad", "2", "no", "bad", "3", "bad"])? == "1 C 4\nbad trapped exit status 101: blood trap: bounds_check\n\n2 C 4\nno failed not here\nbad trapped exit status 101: blood trap: bounds_check\n\n3 C 4\nbad trapped exit status 101: blood trap: bounds_check\n\n"
+    }
+}
+
+test "nobody is asked after a stop" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        answers(script("while read a; do echo \"=== $$a failed no\"; done"), ["1", "2", "3"]) { at, _ => n += 1; at != "2" }?
+        assert n == 2
+    }
+}
+
+test "a worker that a signal ends is a trap too" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows {
+            // Windows has no signals. The exit code of an access violation is 0xC0000005, and std reads it as signal 11.
+            let c = std.sys.command("cmd")
+            c.args = ["/c", "exit -1073741819"]
+            assert told(c, ["1"])? == "1 trapped signal 11: \n"
+        } else {
+            assert told(script("read a; kill -9 $$$$"), ["1"])? == "1 trapped signal 9: \n"
+        }
+    }
+}
+
+test "a worker that cannot load is no trap" {
+    provide { std.sys.Host } { 
+        let r = try told(script("echo 'facts:3: broken' >&2; exit 2"), ["1", "2"])
+        assert if r is .Err(e) { e.why == "facts:3: broken" } else { false }
+    }
+}
+
+test "an answer is one line, and the C behind it" {
+    let o = std.bytes.Bytes.new()
+    put_answer(mut o, "10", .C("a\nb\n"))
+    put_answer(mut o, "20", .Failed("two\nlines"))
+    put_answer(mut o, "30", .Trapped("exit status 101: why"))
+    assert o.into_str_lossy() == "=== 10 4\na\nb\n\n=== 20 failed two lines\n=== 30 failed trap, exit status 101: why\n"
+}

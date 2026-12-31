@@ -1,0 +1,328 @@
+namespace names
+
+priv const SYMBOLS: str = "address\tkind\tsize\tname\ttier\tevidence\n"
+priv const DATABASE: str = "address\tlibrary\tname\tsource\n"
+priv const LIBRARY: str = "address\tkind\tvalue\tsource\n"
+priv const TYPES: str = "name\tid\tdefinition\tsource\n"
+
+priv const SOME_TYPES: str = """
+    name	id	definition	source
+    char	0x1	int 1 char	x
+    int	0x2	int 4	x
+    double	0x3	float 8	x
+    wchar_t	0x4	int 2 wide	x
+    size_t	0x5	typedef uint	x
+    uint	0x6	uint 4	x
+    compare	0x7	typedef functions/compare *	x
+    functions/compare	0x8	function int (void *, void *)	x
+    lock	0x9	typedef void	x
+    node	0xa	struct 12 4 { 0 node * next; 4 lock * held; 8 char[3] tag }	x
+
+    """
+
+priv fn says(e: Bad, line: u64, why: str) -> bool { e.file == "f" && e.line == line && e.why.contains(why) }
+
+priv fn symbols_error(rows: str) -> Bad { match try SymbolsFile.read("f", rows) { .Ok(_) => Bad { file: "f", line: 0, why: "accepted" }, .Err(e) => e.clone() } }
+priv fn database_error(rows: str) -> Bad { match try Database.read("f", rows) { .Ok(_) => Bad { file: "f", line: 0, why: "accepted" }, .Err(e) => e.clone() } }
+priv fn library_error(rows: str) -> Bad { match try Library.read("f", rows) { .Ok(_) => Bad { file: "f", line: 0, why: "accepted" }, .Err(e) => e.clone() } }
+priv fn types_error(rows: str) -> Bad { match try Types.read("f", rows) { .Ok(_) => Bad { file: "f", line: 0, why: "accepted" }, .Err(e) => e.clone() } }
+
+test "symbols.txt: rows are read in order of address" {
+    let s = SymbolsFile.read("f", "${SYMBOLS}0x00012000\tdata\t0\tb::c\tstring\tstring:0x1\n0x00011000\tfunction\t16\tFUN_00011000\tauto\t\n")?
+    assert s.entries.len() == 2
+    assert s.entries[0].name == "FUN_00011000" && s.entries[0].kind == .Function && s.entries[0].size == 16 && s.entries[0].tier == .Auto && s.entries[0].line == 3
+    assert s.entries[1].name == "b::c" && s.entries[1].kind == .Data && s.entries[1].evidence == "string:0x1"
+    assert s.at(0x12000) is .Some(_) && !(s.at(0x11001) is .Some(_))
+}
+
+test "symbols.txt: every mistake is named with its line" {
+    let good = "0x00011000\tfunction\t16\tstart\tsdk\tx\n"
+    let cases: Vec<(str, u64, str)> = [
+        ("0x00011000\tfunction\t2\tother\tsdk\tx\n", 3, "the address 0x00011000 is already in line 2"),
+        ("0x00011000\tdata\t0\tother\tsdk\tx\n", 3, "the address 0x00011000 is already in line 2"),
+        ("0x00012000\tdata\t0\tstart\tsdk\tx\n", 3, "the name start is at 0x00012000 here and at 0x00011000 in line 2"),
+        ("0x00012000\tlabel\t0\ta\tsdk\tx\n", 3, "'label' is not a kind"),
+        ("0x12000\tdata\t0\ta\tsdk\tx\n", 3, "'0x12000' is not an address"),
+        ("0x0001200a\tdata\t0\ta\tsdk\tx\n", 3, "is not an address"),
+        ("\tdata\t0\ta\tsdk\tx\n", 3, "is not an address"),
+        ("00012000\tdata\t0\ta\tsdk\tx\n", 3, "is not an address"),
+        ("0x00012000\tdata\t0x10\ta\tsdk\tx\n", 3, "'0x10' is not a size"),
+        ("0x00012000\tdata\t-1\ta\tsdk\tx\n", 3, "'-1' is not a size"),
+        ("0x00012000\tdata\t010\ta\tsdk\tx\n", 3, "'010' is not a size"),
+        ("0x00012000\tdata\t4294967296\ta\tsdk\tx\n", 3, "is not a size"),
+        ("0x00012000\tdata\t\ta\tsdk\tx\n", 3, "'' is not a size"),
+        ("0x00012000\tfunction\t0\ta\tsdk\tx\n", 3, "at least 1 byte"),
+        ("0xFFFFFFFF\tfunction\t2\ta\tsdk\tx\n", 3, "past the end of memory"),
+        ("0x00012000\tdata\t0\t\tsdk\tx\n", 3, "the name is empty"),
+        ("0x00012000\tdata\t0\ta b\tsdk\tx\n", 3, "a space in the name 'a b'"),
+        ("0x00012000\tdata\t0\ta\tgood\tx\n", 3, "'good' is not a tier"),
+        ("0x00012000\tdata\t0\ta\tsdk\t\n", 3, "the name a has no evidence"),
+        ("0x00012000\tdata\t0\t\"a\"\tsdk\tx\n", 3, "begins with a quote"),
+        ("0x00012000\tdata\t0\ta\tsdk\n", 3, "5 columns, but a row has 6"),
+        ("0x00012000\tdata\t0\ta\tsdk\tx\t\n", 3, "7 columns, but a row has 6"),
+        ("\n", 3, "1 columns, but a row has 6"),
+        ("0x00012000\tdata\t0\ta\tsdk\tx\r\n", 3, "a control character"),
+        ("0x00012000\tdata\t0\ta\tsdk\tx", 3, "the file ends inside this row"),
+    ]
+    for c in cases {
+        let e = symbols_error("$SYMBOLS$good${c.0}")
+        if !says(e, c.1, c.2) { dbg("${c.0} gives ${e.text()}") }
+        assert says(e, c.1, c.2)
+    }
+    assert says(symbols_error(""), 1, "the header is not")
+    assert says(symbols_error("address\tkind\n"), 1, "the header is not")
+}
+
+test "symbols.txt: the rows behind a mistake are read, and the file without mistakes has the same places" {
+    let rows = "0x00011000\tfunction\t0\ta b\tsdk\tx\n0x00012000\tdata\t4\tc\tgood\tx\n0x00012000\tdata\t0\td\tsdk\tx\n0x1\tdata\t0\te\tsdk\tx\n\"\n0x00013000\tdata\t0\tf\tsdk\tx"
+    let (s, wrong) = SymbolsFile.sift("f", "$SYMBOLS$rows")
+    assert [w.line for w in wrong] == [7, 6, 2, 2, 3, 5, 4]
+    assert [(e.at, e.line, e.name.clone()) for e in s.entries] == [(0x11000, 2, "a b"), (0x12000, 3, "c"), (0x13000, 7, "f")]
+    let m = SymbolsFile.read("f", s.mended(wrong, [0x12000, 0x14000]))?
+    assert [(e.at, e.kind == .Function) for e in m.entries] == [(0x11000, true), (0x12000, true), (0x13000, false), (0x14000, true)]
+    let (none, one) = SymbolsFile.sift("f", "x\n")
+    assert none.entries.is_empty() && one.len() == 1
+}
+
+test "xbsymdb.tsv: every mistake is named with its line" {
+    let good = "0x00000004\tXAPILIB\t_tls_array\tx\n"
+    assert Database.read("f", "$DATABASE${good}0x00000004\tXAPILIB\tother\tx\n")?.names.len() == 2
+    assert says(database_error("$DATABASE$good$good"), 3, "XAPILIB::_tls_array at 0x00000004 is already in line 2")
+    assert says(database_error("${DATABASE}4\tXAPILIB\ta\tx\n"), 2, "is not an address")
+    assert says(database_error("${DATABASE}0x00000004\t\ta\tx\n"), 2, "the name is empty")
+    assert says(database_error("${DATABASE}0x00000004\tXAPILIB\ta b\tx\n"), 2, "a space in the name")
+    assert says(database_error("${DATABASE}0x00000004\tXAPILIB\ta\t\n"), 2, "the source is empty")
+    assert says(database_error(LIBRARY), 1, "the header is not")
+}
+
+test "library.tsv: every mistake is named with its line" {
+    let cases: Vec<(str, u64, str)> = [
+        ("0x00011000\tname\ta\tx\n0x00011000\tname\ta\tx\n", 3, "the name of 0x00011000 is already in line 2"),
+        ("0x00011000\tfixup\ta\tx\n0x00011000\tfixup\tb\tx\n", 3, "the fixup of 0x00011000 is already in line 2"),
+        ("0x00011000\tnames\ta\tx\n", 2, "'names' is not a kind"),
+        ("0x00011000\tname\ta b\tx\n", 2, "a space in the name"),
+        ("0x00011000\tfixup\ta b\tx\n", 2, "a space in the name"),
+        ("0x00011000\tnoreturn\tyes\tx\n", 2, "the value of noreturn is '-'"),
+        ("0x00011000\tcomment\ta\\q\tx\n", 2, "a backslash in a comment"),
+        ("0x00011000\tcomment\t\tx\n", 2, "the value is empty"),
+        ("0x00011000\tcomment\ta\t\n", 2, "the source is empty"),
+        ("11000\tcomment\ta\tx\n", 2, "is not an address"),
+    ]
+    for c in cases {
+        let e = library_error("$LIBRARY${c.0}")
+        if !says(e, c.1, c.2) { dbg("${c.0} gives ${e.text()}") }
+        assert says(e, c.1, c.2)
+    }
+    assert says(library_error(DATABASE), 1, "the header is not")
+    let l = Library.read("f", "${LIBRARY}0x00011000\tname\ta\tx\n0x00011000\tname\tb\tx\n0x00011000\tcomment\ta\\\\n\\nb\tx\n")?
+    assert l.facts.len() == 3 && (if l.facts[2].fact is .Comment(text) { text == "a\\n\nb" } else { false })
+}
+
+test "types.tsv: every mistake is named with its line" {
+    let int = "int\t0x2\tint 4\tx\n"
+    let cases: Vec<(str, u64, str)> = [
+        ("int\t0x3\tint 4\tx\n", 3, "the type int is already in line 2"),
+        ("a\t3\tint 4\tx\n", 3, "'3' is not an id"),
+        ("a\t0x03\tint 4\tx\n", 3, "'0x03' is not an id"),
+        ("a\t0x3\tnumber 4\tx\n", 3, "'number' is not a kind of type"),
+        ("a\t0x3\tint\tx\n", 3, "the size is missing at the end"),
+        ("a\t0x3\tint four\tx\n", 3, "'four' is not a number"),
+        ("a\t0x3\tint 4 5\tx\n", 3, "'5' does not belong here"),
+        ("a\t0x3\ttypedef b\tx\n", 3, "there is no type b"),
+        ("a\t0x3\ttypedef a\tx\n", 3, "the type a is made of itself"),
+        ("a\t0x3\tfunction int (int\tx\n", 3, "the name of a parameter is missing at the end"),
+        ("a\t0x3\tfunction int __cdecl (int)\tx\n", 3, "neither a convention"),
+        ("a\t0x3\tstruct 4 4 { 0 int b; 2 int c }\tx\n", 3, "the field c overlaps"),
+        ("a\t0x3\tstruct 4 4 { 2 int b }\tx\n", 3, "the field b overlaps"),
+        ("a\t0x3\tstruct 4 4 { 0 int }\tx\n", 3, "the name of the field is missing before '}'"),
+        ("a\t0x3\ttypedef int[4294967295]\tx\n", 3, "the array is too long"),
+        ("a\t0x3\tstruct 0 4 { 0 a * next }\tx\n", 3, "the type a has no size"),
+        ("a\t0x3\ttypedef int[2]\tx\nb\t0x4\ttypedef a\tx\n", 4, "there is no rule for a, which is an array"),
+        ("a\t0x3\ttypedef \u{e9}\tx\n", 3, "there is no type \u{e9}"),
+        ("a\t0x3\tint 4\t\n", 3, "the source is empty"),
+    ]
+    for c in cases {
+        let e = types_error("$TYPES$int${c.0}")
+        if !says(e, c.1, c.2) { dbg("${c.0} gives ${e.text()}") }
+        assert says(e, c.1, c.2)
+    }
+}
+
+priv fn put(mut d: Vec<u8>, at: u64, v: u32) { d.put_u32_le(at, v) }
+
+priv const ENTRY: u32 = 0x11000
+priv const THUNK: u32 = 0x11080
+priv const KNOWN: u32 = 0x11010
+
+priv fn image() -> xbe.Image fails { xbe.Error } {
+    let d = Vec.filled<u8>(0x700, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    put(mut d, 0x104, 0x10000)
+    put(mut d, 0x108, 0x500)
+    put(mut d, 0x10C, 0x4000)
+    put(mut d, 0x110, 0x178)
+    put(mut d, 0x118, 0x10178)
+    put(mut d, 0x11C, 2)
+    put(mut d, 0x120, 0x10380)
+    put(mut d, 0x128, ENTRY ^ 0xA8FC_57AB)
+    put(mut d, 0x158, THUNK ^ 0x5B6D_40B6)
+    put(mut d, 0x178, 0x1D0)
+    let sections = [[0x6u32, 0x11000, 0x100, 0x500, 0x100, 0x10480], [0x2u32, 0x13000, 0x10, 0x600, 0x10, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { put(mut d, 0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.XTLID\0", 0, 13)
+    put(mut d, 0x580, 0x8000_00BD)
+    put(mut d, 0x600, xbe.XTLID[0].0)
+    put(mut d, 0x604, KNOWN)
+    xbe.Image.parse(d)?
+}
+
+priv fn joined(symbols: str, database: str, library: str) -> Names fails { Bad, xbe.Error } {
+    let t = Tables {
+        database: Database.read("d", "$DATABASE$database")?
+        library: Library.read("l", "$LIBRARY$library")?
+        types: Types.read("t", SOME_TYPES)?
+        symbols: SymbolsFile.read("s", "$SYMBOLS$symbols")?
+    }
+    join(image()?, t)?
+}
+
+priv fn listed(n: Names, at: u32) -> Vec<str> {
+    ["${s.within}/${s.name}/${if s.kind == .Function { "F" } else { "L" }}${if s.primary { "p" } else { "" }}${if s.entry { "e" } else { "" }}/${match s.source { .Default => "default", .Analysis => "analysis", .Imported => "imported", .User => "user" }}" for s in n.symbols if s.at == at]
+}
+
+test "join: the first source gives the primary name, and the same name counts once" {
+    let known = (xbe.XTLID[0].1.clone(), xbe.XTLID[0].2.clone())
+    let n = joined("", "0x00011010\tD3D8\tfirst\tx\n0x00011010\t${known.0}\t${known.1}\tx\n0x00011000\tXAPILIB\tmain\tx\n", "")?
+    assert listed(n, KNOWN) == ["D3D8/first/Lp/analysis", "${known.0}/${known.1}/L/analysis"]
+    assert listed(n, ENTRY) == ["/entry/Fpe/imported", "XAPILIB/main/Le/analysis"]
+    assert listed(n, THUNK) == ["/${xbe.KERNEL[0xBD]}/Lp/imported"]
+    assert n.functions.len() == 1 && n.functions[0].name == "entry"
+}
+
+test "join: symbols.txt renames the primary name inside its namespace" {
+    let row = "0x00011010\tfunction\t4\twanted\tsdk\tx\n"
+    let n = joined(row, "0x00011010\tD3D8\tfirst\tx\n", "")?
+    assert listed(n, KNOWN)[0] == "D3D8/wanted/Fp/user" && listed(n, KNOWN).len() == 2
+    assert n.functions[1].name == "wanted" && n.functions[1].within == "D3D8"
+    let taken = joined("0x00011020\tfunction\t4\tb\tsdk\tx\n", "", "0x00011020\tname\tFID_conflict:a\tx\n0x00011020\tname\ta\tx\n0x00011020\tname\tb\tx\n")?
+    assert listed(taken, 0x11020) == ["/b/Fp/user", "/a/L/analysis"]
+    let same = joined("0x00011020\tfunction\t4\ta\tsdk\tx\n", "", "0x00011020\tname\ta\tx\n")?
+    assert listed(same, 0x11020) == ["/a/Fp/analysis"]
+}
+
+test "join: a name that Ghidra makes from the address is no given name" {
+    let n = joined("""
+        0x00011020	function	4	FUN_00011020	auto	
+        0x00011030	function	4	thunk_FUN_00011020	auto	
+        0x00011040	function	4	named	sdk	x
+        0x00011050	function	4	thunk_FUN_00011040	auto	
+        0x00011060	data	0	BYTE_00011060	sdk	x
+        0x00011070	data	0	named_00011070	sdk	x
+        0x00010178	data	0	XBE_CERTIFICATE_HEADER_00010178	sdk	x
+
+        """, "", "")?
+    assert listed(n, 0x11020) == ["/FUN_00011020/Fp/default"]
+    assert listed(n, 0x11030) == ["/thunk_FUN_00011020/Fp/default"]
+    assert listed(n, 0x11050) == ["/thunk_FUN_00011040/Fp/user"]
+    assert listed(n, 0x11060).is_empty() && listed(n, 0x10178).is_empty()
+    assert listed(n, 0x11070) == ["/named_00011070/Lp/user"]
+}
+
+priv const PRINTF: str = "0x00011020\tfunction\t4\tprintf\tsdk\tx\n"
+
+test "join: given facts go into the function of the program model" {
+    let n = joined(PRINTF, "", """
+        0x00011020	signature	double __cdecl (char * format, double, wchar_t c, compare order, ...)	x
+        0x00011020	fixup	SEH_prolog	x
+        0x00011020	noreturn	-	x
+        0x00011020	comment	one\\ntwo	x
+        0x00011004	call	int (char *, ..., double)	x
+
+        """)?
+    let f = n.functions[1]
+    assert prototype(f) == "double __cdecl printf(char * format, double param_2, wchar_t c, compare order, ...)"
+    assert f.varargs && f.no_return && !f.takes_nothing && f.fixup == .Some("SEH_prolog") && f.comments[0].text == "one\ntwo"
+    assert f.params[1].at is .Stack { offset: 8, size: 8 } && f.params[2].at is .Stack { offset: 16, size: 2 } && f.params[3].at is .Stack { offset: 20, size: 4 }
+    assert (if f.returns is .Some(r) { r.at is .Part { offset: 0x1100, held: 10, size: 8 } } else { false })
+    assert n.calls[0].at == 0x11004 && n.calls[0].signature.fixed == .Some(1) && n.calls[0].signature.params[1].0 == "param1"
+    assert prototype(joined(PRINTF, "", "0x00011020\tsignature\tint (void)\tx\n")?.functions[1]) == "int printf(void)"
+    assert prototype(joined(PRINTF, "", "")?.functions[1]) == "undefined printf()"
+}
+
+test "join: a fact that cannot be given is named with its line" {
+    let cases: Vec<(str, str)> = [
+        ("0x00011024\tfixup\ta\tx\n", "there is no function at 0x00011024"),
+        ("0x00011024\tname\ta\tx\n", "there is no function at 0x00011024"),
+        ("0x00011020\tsignature\tint (nothing)\tx\n", "there is no type nothing"),
+        ("0x00011020\tsignature\tint ()\tx\n", "a function without parameters has (void)"),
+        ("0x00011020\tsignature\tint (int, void)\tx\n", "a parameter has the type void"),
+        ("0x00011020\tsignature\tint (int a b)\tx\n", "')' is missing before 'b'"),
+        ("0x00011020\tsignature\tint (..., int)\tx\n", "'...' stands behind the last parameter"),
+        ("0x00011020\tsignature\tint (int, ..., ...)\tx\n", "there are two '...'"),
+        ("0x00011020\tsignature\tint (int) x\tx\n", "'x' does not belong here"),
+        ("0x00011020\tsignature\tint __fastcall (int)\tx\n", "there is no rule for the parameters of __fastcall"),
+        ("0x00011020\tsignature\tnode (int)\tx\n", "there is no rule for a return value of 12 bytes"),
+        ("0x00011004\tcall\tint __cdecl (int)\tx\n", "a call has parameters and no convention"),
+    ]
+    for c in cases {
+        let e = try { let _ = joined(PRINTF, "", c.0)?; "accepted" } catch { Bad { file, line, why } => "$file:$line: $why", xbe.Error { field, .. } => field.clone() }
+        if !e.starts_with("l:2: ") || !e.contains(c.1) { dbg("${c.0} gives $e") }
+        assert e.starts_with("l:2: ") && e.contains(c.1)
+    }
+}
+
+test "the label of a call holds Ghidra's hash of the prototype" {
+    let n = joined("", "", "0x0001258D\tcall\tint (char *, char *, ..., int, int)\tx\n")?
+    assert call_label(0x1258D, n.calls[0].signature) == "prt_1258d_e40233a0"
+}
+
+priv fn tables(symbols: str, library: str) -> Tables fails { Bad } {
+    Tables { database: Database.read("d", DATABASE)?, library: Library.read("l", "$LIBRARY$library")?, types: Types.read("t", SOME_TYPES)?, symbols: SymbolsFile.read("s", "$SYMBOLS$symbols")? }
+}
+
+test "join: a label of the analysis names a place that has no other name" {
+    let t = tables("0x00011020\tfunction\t4\tdefault\tsdk\tx\n0x00011030\tfunction\t4\tnamed\tsdk\tx\n0x00011040\tdata\t0\ttable\tsdk\tx\n", "0x00011030\tname\tnamed\tx\n")?
+    t.labels = [program.Label { at: a, name: "default", within: "switchD_1" } for a in [0x11020u64, 0x11030, 0x11050]]
+    t.labels.push(program.Label { at: 0x11050, name: "caseD_1", within: "switchD_2" })
+    let n = join(image()?, t)?
+    assert listed(n, 0x11020) == ["switchD_1/default/Fp/analysis"]
+    assert listed(n, 0x11030) == ["/named/Fp/analysis", "switchD_1/default/L/analysis"]
+    assert listed(n, 0x11050) == ["switchD_1/default/Lp/analysis", "switchD_2/caseD_1/L/analysis"]
+}
+
+test "the facts of a program begin with its memory, its imports and its functions" {
+    let t = tables(PRINTF, "")?
+    let p = join(image()?, t)?.program(image()?, t.types)
+    assert [b.name.clone() for b in p.blocks] == ["headers", ".text", ".XTLID"]
+    assert p.blocks[1].span == program.Span { first: 0x11000, last: 0x110ff } && p.blocks[1].execute && !p.blocks[1].write
+    assert p.imports.len() == 1 && p.imports[0].at == THUNK.to_u64() && p.imports[0].library == KERNEL && !p.imports[0].function
+    assert [f.entry for f in p.functions] == [0x11000, 0x11020] && p.functions[1].name == "printf" && p.functions[1].body.is_empty()
+}
+
+test "a thunk has the signature of the last function behind it, and its namespace if only symbols.txt names the thunk" {
+    let rows = ["0x000110${i}0\tfunction\t4\t$name\tsdk\tx" for (i, name) in [(2u64, "a"), (3, "b"), (4, "c"), (5, "d"), (6, "e")]]
+    let t = tables("${std.text.join(rows, "\n")}\n", "0x00011020\tsignature\tint __cdecl (int)\tx\n0x00011040\tname\tother\tx\n0x00011020\tnoreturn\t-\tx\n")?
+    t.database = Database.read("d", "${DATABASE}0x00011020\tD3D8\ta\tx\n0x00011050\tXAPILIB\td\tx\n")?
+    let n = join(image()?, t)?
+    let p = n.program(image()?, t.types)
+    // b and d jump to a, c jumps to b, and e to the import.
+    for (i, to) in [(2u64, 0x11020u64), (3, 0x11030), (4, 0x11020), (5, THUNK.to_u64())] { p.functions[i].thunk = .Some(to) }
+    n.put_into(t.types, mut p)
+    assert ["${f.within}/${prototype(f)}" for f in p.functions[1..]] == [
+        "D3D8/int __cdecl a(int param_1)", "D3D8/int __cdecl b(int param_1)", "D3D8/int __cdecl c(int param_1)", "XAPILIB/int __cdecl d(int param_1)", "/undefined e()",
+    ]
+    assert p.functions[3].no_return
+}
+
+test "the parameters and variables of a function with their place, and the folder of a type where types.tsv knows it" {
+    let types = Types.read("t", "name\tid\tdefinition\tsource\nint\t0x2\tint 4\tbuilt-in\nFILE\t0x5\ttypedef int\tclib.gdt /stdio.h/FILE\n")?
+    let file: program.Type = .Named { name: "FILE", id: 5, size: .None }
+    let f = program.Function {
+        entry: 0x11000, name: "f", body: []
+        params: [program.Param { name: "param_1", ty: .Pointer { size: 4, to: Box.new(file.clone()) }, at: .Stack { offset: 4, size: 4 } }, program.Param { name: "n", ty: .Array { size: 8, count: 2, of: Box.new(types.all[0].clone()) }, at: .Register { offset: 0, size: 4 } }]
+        locals: [program.Local { name: "local_c", ty: file, at: .Stack { offset: -12, size: 4 } }]
+    }
+    assert types.variables(f) == ["00011000\tparam\tparam_1\t/stdio.h/FILE *\tStack[0x4]:4\t0\tDEFAULT\t-\n", "00011000\tparam\tn\t/int[2]\t?\t0\tUSER_DEFINED\t-\n", "00011000\tlocal\tlocal_c\t/stdio.h/FILE\tStack[-0xc]:4\t0\tDEFAULT\t-\n"]
+    f.thunk = .Some(0x12000)
+    assert types.variables(f) == [] && Types.new().variables(program.Function { entry: 1, name: "", body: [], locals: f.locals.clone() }) == ["00000001\tlocal\tlocal_c\t/FILE\tStack[-0xc]:4\t0\tDEFAULT\t-\n"]
+}

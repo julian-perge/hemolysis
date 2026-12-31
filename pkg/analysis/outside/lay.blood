@@ -1,0 +1,63 @@
+namespace analysis.outside
+
+// Follows code from the places where it begins, as Ghidra's Disassembler does: until something else stands in the way.
+
+/// So many instructions in a row whose bytes are all the same are the most that Ghidra takes.
+priv const MOST_REPEATED: u32 = 16
+
+/// An instruction that is in no function.
+@derive(Copy, Eq)
+pub struct Piece {
+    pub at: u64
+    pub length: u32
+    pub over: Option<program.Flow> = .None
+    /// The next instruction comes after it.
+    pub falls: bool
+    /// The code that it is a part of begins here.
+    pub begin: u64
+}
+
+/// Put the code from `begins` on into the sheet. The answer is what is new.
+pub fn Look.lay(mut l: Look, k: Known, mut s: analysis.data.Sheet, begins: Vec<u64>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for b in begins {
+        let todo: Vec<(u8, u64)> = [(JUMP, b)]
+        while next_way(mut todo) is .Some(from) {
+            let at = from
+            let (equal, byte) = (0u32, 0u64)
+            loop {
+                let .Some(x) = l.step(at) else { break }
+                if !k.is_executable(at) || !is_empty(s, at, x.length) { break }
+                let first = l.code.memory.word(at) & 0xff
+                equal = if !l.is_uniform(x) || at == b { 0 } else if equal > 0 && first == byte { equal + 1 } else { 1 }
+                byte = first
+                if equal > MOST_REPEATED { break }
+                let stays = l.never_returns(k, x)
+                let over: Option<program.Flow> = if x.fall is .Some(_) && stays || leaves(l.code, k, x) { .Some(.CallReturn) } else { .None }
+                let falls = over is .None && x.fall is .Some(_)
+                s.set_code(analysis.data.Code { at, length: x.length, falls })
+                out.push(Piece { at, length: x.length, over, falls, begin: b })
+                let is_call = x.kind.is_call()
+                for t in l.code.targets_of(x) { todo.push((if is_call { CALL } else { JUMP }, t)) }
+                if !falls { break }
+                at = at + x.length.to_u64()
+                if is_call { todo.push((BEHIND_CALL, at)); break }
+            }
+        }
+    }
+    out
+}
+
+// Ghidra goes where jumps lead first, then on behind calls, and last where calls lead: DisassemblerQueue. Where two ways need the same bytes, the first one has them.
+priv const JUMP: u8 = 0
+priv const BEHIND_CALL: u8 = 1
+priv const CALL: u8 = 2
+/// Take the way that comes first. Of two of the same kind it is the one to the lower address.
+priv fn next_way(mut todo: Vec<(u8, u64)>) -> Option<u64> {
+    todo.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+    if (try todo.pop()) is .Ok(x) { .Some(x.1) } else { .None }
+}
+priv fn is_empty(s: analysis.data.Sheet, at: u64, length: u32) -> bool { for x in at..at + length.to_u64() { if !s.is_empty(x) { return false } }; true }
+
+/// Whether a jump goes to a function, which is a call and a return.
+priv fn leaves(c: analysis.body.Code, k: Known, x: analysis.body.Step) -> bool { if c.jump_of(x) is .Some(to) { k.entries.contains(to) } else { false } }

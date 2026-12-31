@@ -1,0 +1,125 @@
+namespace listing
+
+// With the languages of the installed Ghidra.
+
+priv fn language(id: str) -> ir.Env needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { ir.BadEnv, NotFound } {
+    let folder = settings.processors()
+    if folder.ends_with("/vendor/ghidra") && !id.starts_with("x86:") { std.test.fail_msg("$id needs an installed Ghidra 12.2: set HEMO_GHIDRA to its folder") }
+    let shelf = langs.Shelf.open(folder)
+    let k = shelf.fetch(id)?
+    shelf.envs.remove(k)?
+}
+priv fn image(start: u64, hex: str) -> Image fails { std.Malformed } {
+    let data = std.enc.hex_decode_vec(hex)?
+    Image { sections: [Section { start, size: data.len(), data: move data }] }
+}
+/// "length text | flow, fall through, targets", or the error.
+priv fn say(env: ir.Env, m: Image, addr: u64) -> str {
+    let d = Decoder.of(env)
+    let i = d.at(env.code[0], m, addr) catch { b => return b.text() }
+    let to = std.bytes.Bytes.new()
+    if i.fall is .Some(f) { to.push_byte(' '); to.push_hex(f, 1, .Lower) } else { to.push_str(" -") }
+    for t in i.targets { to.push_byte(' '); to.push_hex(t, 1, .Lower) }
+    "${i.length} ${i.text} | ${i.kind.name()}${std.text.from_utf8_lossy(to)}"
+}
+
+test "each kind of flow of x86" {
+    provide { std.sys.Host } {
+        let x86 = language("x86:LE:32:default:windows")?
+        for (code, want) in [
+            ("8b442408", "4 MOV EAX,dword ptr [ESP + 0x8] | FALL_THROUGH 1004"),
+            ("e9fb0f0000", "5 JMP 0x00002000 | UNCONDITIONAL_JUMP - 2000"),
+            ("7410", "2 JZ 0x00001012 | CONDITIONAL_JUMP 1002 1012"),
+            ("ff248500200000", "7 JMP dword ptr [EAX*0x4 + 0x2000] | COMPUTED_JUMP -"),
+            ("e8fb0f0000", "5 CALL 0x00002000 | UNCONDITIONAL_CALL 1005 2000"),
+            ("ff5210", "3 CALL dword ptr [EDX + 0x10] | COMPUTED_CALL 1003"),
+            ("c20800", "3 RET 0x8 | TERMINATOR -"),
+            ("ce", "1 INTO | CONDITIONAL_COMPUTED_CALL 1001"),
+        ] { assert say(x86, image(0x1000, code)?, 0x1000) == want }
+    }
+}
+
+test "conditions and Thumb mode on ARM" {
+    provide { std.sys.Host } {
+        let arm = language("ARM:LE:32:v4t:default")?
+        for (code, want) in [
+            ("feffff1b", "4 blne 0x00001000 | CONDITIONAL_CALL 1004 1000"),
+            ("1eff2f11", "4 bxne lr | CONDITIONAL_TERMINATOR 1004"),
+            ("10ff2f11", "4 bxne r0 | CONDITIONAL_COMPUTED_JUMP 1004"),
+        ] { assert say(arm, image(0x1000, code)?, 0x1000) == want }
+        let d = Decoder.of(arm)
+        assert d.set(arm.code[0], "TMode", 1)
+        assert d.at(arm.code[0], image(0x1000, "7047")?, 0x1000)?.text == "bx lr"
+        assert !d.set(arm.code[0], "NoSuchName", 1)
+    }
+}
+
+test "a branch falls through behind its delay slot, and its p-code contains the slot" {
+    provide { std.sys.Host } {
+        let mips = language("MIPS:LE:32:default:default")?
+        // jal 0x2000; addiu a0,a0,1
+        let m = image(0x1000, "0008000c01008424")?
+        assert say(mips, m, 0x1000) == "4 jal 0x00002000 | UNCONDITIONAL_CALL 1008 2000"
+        let d = Decoder.of(mips)
+        let i = d.at(mips.code[0], m, 0x1000)?
+        let out = std.bytes.Bytes.new()
+        push_pcode(mips.code[0], i.pcode, mut out)
+        assert i.whole == 8
+        assert out.to_str()? == "1 r7c:4 c1008:4;19 r10:4 r10:4 c1:4;7 - r2000:4"
+    }
+}
+
+test "why there is no instruction" {
+    provide { std.sys.Host } {
+        let x86 = language("x86:LE:32:default:windows")?
+        let mips = language("MIPS:LE:32:default:default")?
+        assert say(x86, image(0x1000, "90")?, 0x1001) == "00001001: no bytes at this address"
+        assert say(x86, image(0x1000, "90")?, 0xfff) == "00000fff: no bytes at this address"
+        assert say(x86, image(0x1000, "90e8fb0f00")?, 0x1001) == "00001001: the instruction runs over the end of the memory"
+        assert say(x86, image(0x1000, "ffff")?, 0x1000) == "00001000: the bytes are no instruction"
+        assert say(x86, image(0x1000, "666666666666666666666666666666666690")?, 0x1000) == "00001000: the instruction needs more than 16 bytes"
+        assert say(mips, image(0x1000, "0000000000000000")?, 0x1001) == "00001001: not a multiple of 2"
+        assert say(mips, image(0x1000, "0008000c")?, 0x1000) == "00001000: the instruction runs over the end of the memory"
+    }
+}
+
+test "an instruction can lie in two sections, and what a section does not store is zero" {
+    provide { std.sys.Host } {
+        let x86 = language("x86:LE:32:default:windows")?
+        let m = Image { sections: [Section { start: 0x1002, size: 5, data: [0xfb, 0x0f] }, Section { start: 0x1000, size: 2, data: [0x90, 0xe8] }] }
+        assert say(x86, m, 0x1001) == "5 CALL 0x00002001 | UNCONDITIONAL_CALL 1006 2001"
+        assert say(x86, m, 0x1004) == "2 ADD byte ptr [EAX],AL | FALL_THROUGH 1006"
+    }
+}
+
+test "an operand has its handle and the things that are printed" {
+    provide { std.sys.Host } {
+        let x86 = language("x86:LE:32:default:windows")?
+        let s = x86.code[0]
+        let d = Decoder.of(x86)
+        // MOV EAX,dword ptr [EDX + ECX*0x4 + 0x12345678]
+        let i = d.at(s, image(0x1000, "8b848a78563412")?, 0x1000)?
+        assert i.operands.len() == 2
+        assert i.operands[0].shown.len() == 1
+        assert i.operands[1].handle.ptr_space != sleigh.NONE
+        assert [h.offset for h in i.operands[1].shown] == [8, 4, 4, 0x12345678]
+        // MOV EAX,[0x12345678]
+        let j = d.at(s, image(0x1000, "a178563412")?, 0x1000)?
+        assert j.operands[1].shown.len() == 1
+        assert j.operands[1].shown[0].space == s.code
+        assert j.operands[1].shown[0].offset == 0x12345678
+    }
+}
+
+test "the temporaries that an operand makes itself" {
+    provide { std.sys.Host } {
+        let x86 = language("x86:LE:32:default:windows")?
+        let d = Decoder.of(x86)
+        // mov eax,[ecx+4] has the sum in its second operand, and the load reads through it. mov eax,[ecx] makes none.
+        let i = d.at(x86.code[0], image(0x1000, "8b4104")?, 0x1000)?
+        assert i.operands[0].writes.is_empty() && i.operands[1].writes.len() == 1
+        let load = i.pcode.ops.filter { o => o.code == 2 }[0]
+        assert i.pcode.vars[load.first + 2].offset == i.operands[1].writes[0].offset
+        assert d.at(x86.code[0], image(0x1000, "8b01")?, 0x1000)?.operands[1].writes.is_empty()
+    }
+}

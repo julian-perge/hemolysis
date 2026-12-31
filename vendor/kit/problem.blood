@@ -1,0 +1,23 @@
+/// The one failure of our programs: a sentence for the agent that started them.
+namespace kit
+
+@derive(Eq, Show)
+pub struct Problem { pub why: str }
+
+pub fn problem(why: str) -> Problem { Problem { why: why.clone() } }
+
+/// Ends a program: its exit code, or 1 with the problem on stderr.
+pub fn finish(name: str, result: Result<u8, Problem>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(code) => code,
+        .Err(fault) => {
+            std.sys.Stdio.eprintln("$name: ${fault.why}")
+            1
+        }
+    }
+}
+
+/// Writes text and a line end to stdout.
+pub fn say(text: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { kind, .. } => fail problem("cannot write to stdout: ${kind.message()}") }
+}

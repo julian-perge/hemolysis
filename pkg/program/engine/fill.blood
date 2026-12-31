@@ -1,0 +1,138 @@
+namespace program.engine
+
+// Facts about places outside the function at work, as symbols and known functions of the engine.
+
+/// What it takes to make types and symbols, taken out of an `Env` or a function for a while.
+priv struct Maker {
+    f: types.Factory
+    c: proto.Conventions
+    j: proto.Joins
+    /// Types made so far, by their text.
+    made: Map<str, u32> = Map.new()
+}
+
+priv fn type_of(mut m: Maker, t: program.Type) -> u32 fails { types.Bad } {
+    let o = std.bytes.Bytes.new()
+    program.put_type(mut o, t)
+    let key = std.text.from_utf8_lossy(o.view_of())
+    if m.made.get_view(key) is .Some(i) { return i }
+    let x = types.Decoder.xml(o, m.f.arch())?
+    let i = m.f.read_type(mut m.c, mut x)?
+    m.made.insert(move key, i)
+    i
+}
+
+/// With the entry, the id of a function. It does not show in the C.
+priv const FUNCTION_ID: u64 = 1 << 40
+
+/// Enter all data, labels, undefined bytes, imports and functions of `p`.
+priv fn fill(mut env: ir.Env, mut t: symbols.Table, p: program.Program) fails { Failed } {
+    // Something with a symbol is constant only if the symbol says so, whatever the memory around it is.
+    for x in p.data { if !x.constant { free(env, mut t, x.at, x.at + x.size.to_u64() - 1) } }
+    for x in p.labels { if !x.constant { free(env, mut t, x.at, x.at) } }
+    for x in p.imports { free(env, mut t, x.at, x.at + 3) }
+    for x in p.functions { know(mut env, x.convention) }
+    let joins = env.arch.joins.clone()
+    let f = std.mem.replace(mut env.types, types.Factory.new(types.Arch {}))
+    let m = Maker { f: move f, c: conventions(env.arch, proto.Work.new(env.arch)), j: move joins }
+    let functions: Vec<ir.KnownFunction> = []
+    enter(env.arch, mut t, mut m, p, mut functions)?
+    functions.sort_by { a, b => a.entry.offset.cmp(b.entry.offset) }
+    env.functions = move functions
+    env.arch.joins = move m.j
+    env.types = move m.f
+}
+priv fn free(env: ir.Env, mut t: symbols.Table, first: u64, last: u64) { t.set_property(symbols.Table.new(false), env.arch.machine, ir.vf.READONLY, range(env, first, last), false) }
+
+/// The model of a convention. Ghidra writes "unknown" for none.
+priv fn model_name(convention: Option<str>) -> str { if convention is .Some(c) { c.clone() } else { "unknown" } }
+/// A name that the compiler document does not have stands for a convention like the default one.
+priv fn know(mut env: ir.Env, convention: Option<str>) {
+    let name = model_name(convention)
+    if env.arch.model(name) == ir.NONE { let _ = env.arch.add_unknown(name) }
+}
+
+priv fn enter(a: proto.Arch, mut t: symbols.Table, mut m: Maker, p: program.Program, mut functions: Vec<ir.KnownFunction>) fails { Failed } {
+    let none = symbols.Table.new(false)
+    let ram = a.machine.code
+    for x in p.data {
+        try {
+            let s = inside(mut t, none, x.within)?
+            let ty = type_of(mut m, x.ty)?
+            let y = symbol(mut t, none, a, m, symbols.Symbol { kind: .Plain, scope: s, ty, flags: LOCKED | constant(x.constant), show: symbols.show.ISOLATE }, x.name, proto.Addr { space: ram, offset: x.at })?
+            t.settle_given(none, s, y)
+        } catch { types.Bad { why } | symbols.Bad { why } => fail Failed { why: "data at ${hex(x.at)}: $why" } }
+    }
+    for x in p.labels {
+        try {
+            let s = inside(mut t, none, x.within)?
+            let ty = m.f.base(1, types.TYPE_UNKNOWN)
+            let y = symbol(mut t, none, a, m, symbols.Symbol { kind: .Label, scope: s, ty, flags: LOCKED | constant(x.constant), show: symbols.show.ISOLATE }, x.name, proto.Addr { space: ram, offset: x.at })?
+            t.settle_given(none, s, y)
+        } catch { symbols.Bad { why } => fail Failed { why: "label at ${hex(x.at)}: $why" } }
+    }
+    for x in p.imports {
+        let at = proto.Addr { space: ram, offset: x.at }
+        try {
+            let new = symbols.external_symbol(a, mut m.f, t.global_scope(), at)
+            let y = symbol(mut t, none, a, m, new, "${x.name}_exref", at)?
+            t.settle_given(none, t.global_scope(), y)
+        } catch { symbols.Bad { why } => fail Failed { why: "import at ${hex(x.at)}: $why" } }
+        // Only a call looks for the function behind it, and then it finds one also where the library is not known to have any.
+        let behind = proto.Func.new(a, mut m.f, a.default_model)
+        if x.function { settle_model(a, mut behind, "unknown", .None); finish(a, mut behind) }
+        functions.push(ir.KnownFunction { entry: ir.addr_of(at), name: x.name.clone(), proto: move behind, store: ir.Store { kind: .Internal } })
+    }
+    for x in p.functions {
+        try {
+            let s = inside(mut t, none, x.within)?
+            let at = proto.Addr { space: ram, offset: x.entry }
+            let y = t.add_given_function(none, a, m.j, mut m.f, s, at, x.name, x.name, FUNCTION_ID | x.entry, x.entry_size().to_i32())?
+            t.settle_given(none, s, y)
+            let k = ir.KnownFunction { entry: ir.addr_of(at), name: x.name.clone(), proto: proto.Func.new(a, mut m.f, a.default_model), store: ir.Store { kind: .Internal } }
+            if !x.params.is_empty() {
+                // A table of its own reads the parameters, as it does for the function itself.
+                let own = symbols.Table.new(false)
+                let top = own.add_scope(none, 0, "", ir.NONE, .Nobody)?
+                let f = own.add_local_scope(none, 1, "f", top, a.machine.stack)?
+                variables(mut own, none, a, mut m, f, x, false)?
+                own.pull_params(none, m.f, f, mut k.proto)
+            }
+            prototype(a, mut m, x, mut k.proto)?
+            functions.push(move k)
+        } catch { types.Bad { why } | symbols.Bad { why } | proto.Bad { why } => fail Failed { why: "function ${hex(x.entry)}: $why" } }
+    }
+    if p.undefined.is_empty() { return }
+    try {
+        let ty = type_of(mut m, program.undefined())?
+        for s in p.undefined { for at in s.first..s.last + 1 {
+            let place = proto.Addr { space: ram, offset: at }
+            if t.find_container(none, t.global_scope(), place, 1, proto.Addr {}) != ir.NONE { continue }
+            let e = t.add_symbol(none, a, m.j, m.f, t.global_scope(), "UNK_${hex(at)}", ty, place, proto.Addr {})?
+            t.set_attribute(none, m.f, t.entry(none, e).symbol, LOCKED)
+        } }
+    } catch { types.Bad { why } | symbols.Bad { why } => fail Failed { why: "undefined bytes: $why" } }
+}
+priv const LOCKED: u32 = symbols.flag.TYPELOCK | symbols.flag.NAMELOCK
+priv fn constant(on: bool) -> u32 { if on { symbols.flag.READONLY } else { 0 } }
+priv fn hex(at: u64) -> str { let o = std.bytes.Bytes.new(); o.push_hex(at, 8, .Lower); o.into_str_lossy() }
+
+/// Scope::addMapSym for a symbol with one place.
+priv fn symbol(mut t: symbols.Table, base: symbols.Table, a: proto.Arch, m: Maker, x: symbols.Symbol, name: str, at: proto.Addr) -> u32 fails { symbols.Bad } {
+    let new = x
+    if new.kind is .Plain { new.check_size_lock(m.f) }
+    let y = t.enter(base, m.f, new, name, name)?
+    let _ = t.add_entry_for(base, a, m.j, m.f, y, at, symbols.Ranges {})?
+    y
+}
+
+/// The scope of a namespace, made if it is not there. The table finds it by an id made from its name.
+priv fn inside(mut t: symbols.Table, none: symbols.Table, path: str) -> u32 fails { symbols.Bad } {
+    let s = t.global_scope()
+    if path.is_empty() { return s }
+    for name in path.split("::") {
+        let id = symbols.hash_scope_name(t.scope(none, s).id, name)
+        s = t.scope_or_new(none, id, name, s)?
+    }
+    s
+}

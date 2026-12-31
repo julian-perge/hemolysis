@@ -1,0 +1,164 @@
+namespace analysis.data
+
+// What stands at each address of a program while the analysis of data is at work: Ghidra's listing, as far as data needs it.
+
+@derive(Copy, Eq, bind.Pack)
+pub enum What {
+    /// Bytes that something uses, of which only the number is known.
+    Undefined
+    Pointer
+    /// A pointer in a run of pointers. Ghidra's type for it has another name.
+    Entry
+    /// The place of a pointer to something in a library.
+    Import
+    /// A text that ends with a zero, of letters with 1 byte or with 2.
+    Text, Wide
+    /// A number in the table of a switch.
+    Index
+    /// A number that the loader placed.
+    Dword
+    /// A structure of the file.
+    Structure { kind: xbe.Kind }
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Item {
+    pub at: u64
+    pub size: u32
+    pub what: What
+    /// Never changes, also where the memory can be written. Ghidra says that of the numbers of a switch.
+    pub constant: bool = false
+}
+pub fn Item.is_pointer(i: Item) -> bool { i.what is .Pointer | .Entry | .Import }
+
+pub struct Sheet {
+    first: u64
+    /// The memory from `first` on, with zeros in the gaps.
+    bytes: Vec<u8>
+    /// What is known about each of these bytes: the bits below.
+    marks: Vec<u16>
+    items: Map<u64, Item> = Map.new()
+}
+priv const MEMORY: u16 = 1
+/// The first byte of an instruction, and any later one.
+priv const CODE: u16 = 2
+priv const IN_CODE: u16 = 4
+/// The first byte of an item, and any later one.
+priv const DATA: u16 = 8
+priv const IN_DATA: u16 = 16
+/// A reference goes here.
+priv const TARGET: u16 = 32
+/// One that reads or writes.
+priv const USED: u16 = 64
+/// One that is no flow, or a jump that says itself where it goes. Code in the middle of a function may be meant then: AddressTable.checkForCollisionAtTarget.
+priv const SHARED: u16 = 128
+/// The instruction before it goes on here.
+priv const REACHED: u16 = 256
+priv const ENTRY: u16 = 512
+/// In the body of a function.
+priv const OWNED: u16 = 1024
+
+pub fn Sheet.new(m: listing.Image) -> Sheet {
+    let (first, end) = (std.u64.MAX, 0u64)
+    for s in m.sections { first = std.num.min(first, s.start); end = std.num.max(end, s.start + s.size) }
+    if first > end { first = end }
+    let s = Sheet { first, bytes: Vec.filled(end - first, 0u8), marks: Vec.filled(end - first, 0u16) }
+    for x in m.sections {
+        for i in 0..std.num.min(x.size, x.data.len()) { s.bytes[x.start - first + i] = x.data[i] }
+        for i in 0..x.size { s.marks[x.start - first + i] = MEMORY }
+    }
+    move s
+}
+/// The sheet with only these items in it.
+pub fn Sheet.of(m: listing.Image, items: Vec<Item>) -> Sheet { let s = Sheet.new(m); for i in items { s.put(i) }; s }
+
+pub fn Sheet.end(s: Sheet) -> u64 { s.first + s.marks.len() }
+pub fn Sheet.has(s: Sheet, at: u64, any: u16) -> bool { at >= s.first && at - s.first < s.marks.len() && s.marks[at - s.first] & any != 0 }
+pub fn Sheet.mark(mut s: Sheet, at: u64, bits: u16) { if at >= s.first && at - s.first < s.marks.len() { s.marks[at - s.first] = s.marks[at - s.first] | bits } }
+/// Whether there is memory from `at` on for `size` bytes.
+pub fn Sheet.holds(s: Sheet, at: u64, size: u64) -> bool { for i in 0..size { if !s.has(at + i, MEMORY) { return false } }; true }
+
+/// The number in `size` bytes, or nothing if the memory ends before.
+pub fn Sheet.number(s: Sheet, at: u64, size: u64) -> Option<u64> {
+    if !s.holds(at, size) { return .None }
+    let v: u64 = 0
+    for i in 0..size { v = v | (s.bytes[at - s.first + i].to_u64() << (8 * i)) }
+    .Some(v)
+}
+
+/// The start of the instruction or item that holds an address. Any other byte stands for itself.
+pub fn Sheet.unit(s: Sheet, at: u64) -> u64 {
+    let x = at
+    while s.has(x, IN_CODE | IN_DATA) { x -= 1 }
+    x
+}
+/// The item that holds an address.
+pub fn Sheet.item(s: Sheet, at: u64) -> Option<Item> { if s.has(at, DATA | IN_DATA) { s.items.lookup(s.unit(at)) } else { .None } }
+/// Whether an address is in the middle of an instruction or an item.
+pub fn Sheet.is_amid(s: Sheet, at: u64) -> bool { s.has(at, IN_CODE | IN_DATA) }
+
+pub fn Sheet.is_empty(s: Sheet, at: u64) -> bool { s.has(at, MEMORY) && !s.has(at, CODE | IN_CODE | DATA | IN_DATA) }
+
+/// The next address behind `at`, but before `end`, to which a reference goes.
+pub fn Sheet.target_behind(s: Sheet, at: u64, end: u64) -> Option<u64> { for x in at + 1..end { if s.has(x, TARGET) { return .Some(x) } }; .None }
+
+pub fn Sheet.remove(mut s: Sheet, i: Item) {
+    for x in i.at..i.at + i.size.to_u64() { s.marks[x - s.first] = s.marks[x - s.first] & ~(DATA | IN_DATA) }
+    let _ = s.items.remove(i.at)
+}
+/// Put an item where nothing stands.
+pub fn Sheet.put(mut s: Sheet, i: Item) {
+    s.mark(i.at, DATA)
+    for x in i.at + 1..i.at + i.size.to_u64() { s.mark(x, IN_DATA) }
+    s.items.insert(i.at, i)
+}
+pub fn Sheet.refer(mut s: Sheet, kind: analysis.Reference.Kind, to: u64) {
+    let bits: u16 = match kind {
+        .Read | .Write | .ReadWrite => USED | SHARED,
+        .Data | .Flow(.Jump | .ConditionalJump | .JumpTerminator) => SHARED,
+        .Flow(_) | .Indirection => 0,
+    }
+    s.mark(to, TARGET | bits)
+}
+/// Where a pointer leads. Ghidra takes 0 and the highest address for no pointer.
+pub fn Sheet.pointee(s: Sheet, i: Item) -> Option<u64> {
+    if !(i.what is .Pointer | .Entry) { return .None }
+    let v = s.number(i.at, i.size.to_u64())?
+    if v == 0 || v == std.u32.MAX { .None } else { .Some(v) }
+}
+/// The same with its reference.
+pub fn Sheet.add(mut s: Sheet, i: Item) {
+    s.put(i)
+    if s.pointee(i) is .Some(to) { s.refer(.Data, to) }
+}
+
+/// Whether nothing but bytes of unknown type stands in a range. OperandReferenceAnalyzer.clearAllUndefined, and the tests before it.
+pub fn Sheet.is_free(s: Sheet, at: u64, size: u64) -> bool {
+    if s.has(at, CODE | IN_CODE) || s.item(at) is .Some(i) && !(i.what is .Undefined) { return false }
+    for x in at + 1..at + size {
+        if s.has(x, CODE) || s.has(x, DATA) && !(s.items.lookup(x) is .Some(i) && i.what is .Undefined) { return false }
+    }
+    true
+}
+pub fn Sheet.has_any(s: Sheet, first: u64, end: u64, any: u16) -> bool { for x in first..end { if s.has(x, any) { return true } }; false }
+/// Take the bytes of unknown type out of a range that is free.
+pub fn Sheet.clear(mut s: Sheet, at: u64, size: u64) { for x in at..at + size { if s.item(x) is .Some(i) { s.remove(i) } } }
+
+/// Put bytes of unknown type where an instruction uses `size` of them. What stands there already stays, unless it is bytes of unknown type that begin at the
+/// same address or behind it. ConstantPropagationContextEvaluator.createData.
+pub fn Sheet.use(mut s: Sheet, at: u64, size: u32) {
+    if size < 1 || size > 8 || !s.holds(at, size.to_u64()) || s.has(at, CODE) || s.is_amid(at) { return }
+    if s.items.lookup(at) == .Some(Item { at, size, what: .Undefined }) { return }
+    if s.is_free(at, size.to_u64()) { s.clear(at, size.to_u64()); s.put(Item { at, size, what: .Undefined }) }
+}
+pub fn Sheet.unmark(mut s: Sheet, at: u64, bits: u16) { if at >= s.first && at - s.first < s.marks.len() { s.marks[at - s.first] = s.marks[at - s.first] & ~bits } }
+
+pub fn Sheet.set_code(mut s: Sheet, x: Code) {
+    s.mark(x.at, CODE)
+    for k in x.at + 1..x.at + x.length.to_u64() { s.mark(k, IN_CODE) }
+    if x.falls { s.mark(x.at + x.length.to_u64(), REACHED) }
+}
+pub fn Sheet.own(mut s: Sheet, entry: u64, body: Vec<program.Span>) {
+    s.mark(entry, ENTRY)
+    for b in body { for x in b.first..=b.last { s.mark(x, OWNED) } }
+}

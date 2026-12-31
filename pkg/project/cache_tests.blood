@@ -1,0 +1,142 @@
+namespace project
+
+@derive(Copy)
+priv struct Broken { n: u64 }
+
+priv fn some_key(first: str) -> str { let k = first.clone(); while k.len() < 64 { k.push("0") }; k }
+priv fn some_bytes(n: u64) -> Vec<u8> { [(i * 7 % 251).to_u8() for i in 0..n] }
+priv fn in_env(values: [(str, str)]) -> Result<str, str> fails { std.Malformed } {
+    let all: Vec<(str, str)> = [(v.0.clone(), v.1.clone()) for v in values]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(all)?) } { folder() }
+}
+
+test "HEMO_CACHE names the folder or switches it off, and else it is below the user's folder for caches" {
+    assert in_env([("HEMO_CACHE", "/x"), ("XDG_CACHE_HOME", "/c"), ("HOME", "/h")])? == .Ok("/x")
+    assert in_env([("HEMO_CACHE", "off"), ("HOME", "/h")])? == .Err("HEMO_CACHE is off")
+    assert in_env([("HEMO_CACHE", ""), ("XDG_CACHE_HOME", "/c"), ("HOME", "/h")])? == .Ok("/c/hemo")
+    // Its standard says that a path without a root counts as none.
+    assert in_env([("XDG_CACHE_HOME", "c"), ("HOME", "/h")])? == .Ok("/h/.cache/hemo")
+    assert in_env([])?.is_err()
+    if std.os.target() is .Windows {
+        assert in_env([("USERPROFILE", "C:\\Users\\a")])? == .Ok(std.path.join("C:\\Users\\a", ".cache/hemo"))
+        assert in_env([("HOME", "C:/h"), ("USERPROFILE", "C:\\Users\\a")])? == .Ok("C:/h/.cache/hemo")
+        // Without a drive it depends on the folder of the process.
+        assert in_env([("HOME", "C:h")])?.is_err()
+    }
+}
+
+test "a damaged file is never used, and is made again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = Cache { folder: "/cache" }
+        let (key, bytes) = (some_key("a"), some_bytes(1000))
+        let made: u64 = 0
+        assert c.get<Broken>(key, { => made += 1; bytes.clone() }).is_new
+        let whole = std.sys.Fs.read(c.path(key))?
+        let x: u64 = 1
+        for i in 0u64..200 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            let at = (x >> 20) % whole.len()
+            let bad = whole.clone()
+            match i % 3 { 0 => bad.truncate(at), 1 => bad[at] = bad[at] ^ (1 + (x >> 50) % 255).to_u8(), _ => bad.push(0) }
+            std.sys.Fs.write(c.path(key), bad)?
+            assert c.look(key) is .None
+            let k = c.get<Broken>(key, { => made += 1; bytes.clone() })
+            assert k.is_new && k.bytes == bytes && std.sys.Fs.read(c.path(key))? == whole
+        }
+        std.sys.Fs.write(c.path(key), [])?
+        assert c.look(key) is .None && made == 201
+        // A whole file in the place of another one
+        std.sys.Fs.write(c.path(some_key("b")), whole)?
+        assert c.look(some_key("b")) is .None
+    }
+}
+
+test "a failure is not kept, and leaves the lock to others" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = Cache { folder: "/cache" }
+        assert (try c.get<Broken>(some_key("a"), { => fail Broken { n: 1 } })).is_err()
+        assert c.look(some_key("a")) is .None
+        let lock = std.sys.Fs.try_lock_path("/cache/a")?
+        assert lock.is_some()
+        // While another process holds the lock for too long, everybody makes their own.
+        c.patience = std.time.seconds(0)
+        let k = c.get<Broken>(some_key("a"), { => [1] })
+        assert k.is_new && k.bytes == [1] && c.look(some_key("a")) is .Some(_)
+        match move lock { .Some(l) => std.sys.Fs.Lock.release(move l), .None => {} }
+    }
+}
+
+/// A clock that says when somebody waits for a lock, which is the only sleep of a cache.
+priv layer Heard(slept: std.sync.Sink<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) { let _ = slept.try_send(1); std.sys.Clock.sleep(d) }
+    ..
+}
+
+test "who waits for one that ends without facts makes them" {
+    let (begun, sleeps) = (std.sync.WaitFlag.new(), std.sync.Channel.new<u64>(1))
+    let slept = sleeps.sink()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Heard(slept), std.tasks.PoolTasks } {
+        let c = Cache { folder: "/cache" }
+        let said = std.tasks.run_workers(2, { i =>
+            if i == 0 {
+                let r = try c.get<Broken>(some_key("a"), { => std.sync.WaitFlag.notify_all(begun); fail Broken { n: if sleeps.recv_timeout(10_000_000_000).is_ok() { 1 } else { 2 } } })
+                return if r is .Err(e) && e.n == 1 { "fails while one waits" } else { "wrong" }
+            }
+            if !begun.wait_timeout(10_000_000_000) { return "wrong" }
+            let k = c.get<Broken>(some_key("a"), { => some_bytes(20) })
+            if k.is_new && k.bytes == some_bytes(20) && !k.path.is_empty() { "new" } else { "wrong" }
+        })
+        assert said == ["fails while one waits", "new"]
+    }
+    std.sync.WaitFlag.close(move begun)
+    std.sync.Sink.release(move slept)
+    std.sync.Channel.release(move sleeps)
+}
+
+test "without a folder that can be used there is still an answer, and the reason" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/file", "x")?
+        let k = Cache { folder: "/file/below" }.get<Broken>(some_key("a"), { => [1, 2] })
+        assert k.is_new && k.bytes == [1, 2] && k.path == "" && k.why.contains("cannot write /file/below/a0")
+        let off = Cache.off("HEMO_CACHE is off").get<Broken>(some_key("a"), { => [3] })
+        assert off.bytes == [3] && off.why == "HEMO_CACHE is off" && Cache.off("").size() == (0, 0)
+    }
+}
+
+test "the files that were used last stay when there are too many, and foreign files always" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = Cache { folder: "/cache", limit: 400 }
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.write_text("/cache/mine.facts", "x")?
+        for name in ["a", "b", "c", "d"] {
+            let _ = c.get<Broken>(some_key(name), { => some_bytes(20) })
+            std.sys.Fs.set_times(c.path(some_key(name)), .Omit, .Now)?
+            // Each has 100 bytes. The first one is used again.
+            std.sys.Fs.set_times(c.path(some_key("a")), .Omit, .Now)?
+        }
+        assert c.size() == (4, 400)
+        let _ = c.get<Broken>(some_key("e"), { => some_bytes(120) })
+        assert c.size() == (3, 400) && c.look(some_key("a")) is .Some(_) && c.look(some_key("b")) is .None && c.look(some_key("c")) is .None && c.look(some_key("d")) is .Some(_)
+        // One that is too large alone is still kept.
+        let _ = c.get<Broken>(some_key("f"), { => some_bytes(1000) })
+        assert c.size() == (1, 1080) && c.look(some_key("f")) is .Some(_) && std.sys.Fs.exists("/cache/mine.facts")?
+    }
+}
+
+/// A disk with room for a half of each file.
+priv layer Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2])?
+        fail std.sys.IoError { path: "", kind: .Other { code: std.os.ENOSPC } }
+    }
+    ..
+}
+
+test "on a full disk there is still an answer and the reason, and no part of a file is left" {
+    provide { std.sys.MemFs, Full, std.sys.Clock.Fixed } {
+        let c = Cache { folder: "/cache" }
+        let k = c.get<Broken>(some_key("a"), { => some_bytes(1000) })
+        assert k.is_new && k.bytes == some_bytes(1000) && k.path == "" && k.why.starts_with("cannot write /cache/a0")
+        assert c.look(some_key("a")) is .None && [e.name.clone() for e in std.sys.Fs.list("/cache")?] == [".a.lock"]
+    }
+}

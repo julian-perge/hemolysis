@@ -1,0 +1,100 @@
+namespace analysis
+
+// References, as every part of the analysis makes them.
+
+/// One place of a program that names another.
+@derive(Copy, Eq, bind.Pack)
+pub struct Reference {
+    pub from: u64
+    pub to: Reference.Target
+    /// The operand that makes it. `.None` if it belongs to the whole instruction, which Ghidra calls the mnemonic and -1.
+    pub operand: Option<u32>
+    pub kind: Reference.Kind
+    pub source: Reference.Source
+    /// The one that stands for its operand. An operand with references has one.
+    pub primary: bool
+    /// `to` is this far behind the thing that is meant.
+    pub offset: Option<i64> = .None
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Reference.Target {
+    Memory { at: u64 }
+    /// Counts from the stack pointer at the entry of the function.
+    Stack { offset: i64 }
+    /// Something in a library, by its number in Ghidra.
+    External { at: u64 }
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Reference.Kind {
+    Flow { kind: listing.FlowKind }
+    /// Reads the address where the program goes on.
+    Indirection
+    /// Names an address and does not say what for.
+    Data
+    Read, Write, ReadWrite
+}
+
+/// Who found it.
+@derive(Copy, Eq, bind.Pack)
+pub enum Reference.Source {
+    /// The instruction or the data itself says it.
+    Default
+    Analysis
+    /// The instruction has a number that is an address too, and nothing says that it means one. Ghidra has no name of its own for this.
+    Number
+    Imported
+}
+
+/// The name in Ghidra's RefType.
+pub fn Reference.Kind.name(k: Reference.Kind) -> str {
+    match k { .Flow(f) => f.name(), .Indirection => "INDIRECTION", .Data => "DATA", .Read => "READ", .Write => "WRITE", .ReadWrite => "READ_WRITE" }
+}
+pub fn Reference.Kind.is_flow(k: Reference.Kind) -> bool { k is .Flow(_) | .Indirection }
+
+/// One kind for two references from an operand to the same address. ReferenceDBManager.combineReferenceType.
+pub fn Reference.Kind.join(old: Reference.Kind, new: Reference.Kind) -> Reference.Kind {
+    if new.is_flow() { return new }
+    if old.is_flow() || new is .Data { return old }
+    if old is .Data || old == new { return new }
+    .ReadWrite
+}
+
+/// Put a reference among the others of its instruction. ReferenceDBManager.addRef: one that changes goes to the end, and the first of an operand is primary.
+pub fn insert(mut list: Vec<Reference>, r: Reference) {
+    // An operand refers to memory or to one other thing.
+    let memory = r.to is .Memory(_)
+    list.retain { x => x.operand != r.operand || memory && x.to is .Memory(_) }
+    let (kind, primary) = (r.kind, false)
+    for i in 0..list.len() {
+        let x = list[i]
+        if x.operand != r.operand || x.to != r.to { continue }
+        kind = x.kind.join(r.kind)
+        if kind == x.kind { return }
+        primary = x.primary
+        list.remove(i) ?? x
+        break
+    }
+    primary = primary || !(list.any { x => x.operand == r.operand })
+    list.push(Reference { kind, primary, ..r })
+}
+
+/// The name in Ghidra's SourceType.
+pub fn Reference.Source.name(s: Reference.Source) -> str { match s { .Default => "DEFAULT", .Analysis | .Number => "ANALYSIS", .Imported => "IMPORTED" } }
+
+/// Append its line of ref/m0/references.tsv.
+pub fn Reference.push_row(r: Reference, mut out: std.bytes.Bytes) {
+    out.push_hex(r.from, 8, .Lower)
+    out.push_byte('\t')
+    match r.to {
+        .Memory(at) => out.push_hex(at, 8, .Lower),
+        .Stack(n) => { out.push_str(if n < 0 { "Stack[-0x" } else { "Stack[0x" }); out.push_hex(n.unsigned_abs(), 1, .Lower); out.push_byte(']') }
+        .External(at) => { out.push_str("EXTERNAL:"); out.push_hex(at, 8, .Lower) }
+    }
+    out.push_byte('\t')
+    if r.operand is .Some(n) { out.push_u64(n.to_u64()) } else { out.push_str("-1") }
+    out.push_str("\t${r.kind.name()}\t${r.source.name()}\t${if r.primary { "primary" } else { "-" }}\t")
+    if r.offset is .Some(n) { out.push_str("offset="); out.push_i64(n) } else { out.push_byte('-') }
+    out.push_byte('\n')
+}

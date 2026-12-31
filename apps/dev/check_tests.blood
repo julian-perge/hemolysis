@@ -1,0 +1,65 @@
+namespace dev
+
+test "a step is right when it ends with 0 and says something" {
+    let (line, good) = report("exact", .Code(0), 3, "one\ntwo\n\n", "x.log")
+    assert good && line == "ok    exact         3 s  two"
+    let (_, silent) = report("exact", .Code(0), 3, "\n", "x.log")
+    let (text, only_slot) = report("exact", .Code(0), 9, "slot: waited 7 s\n", "x.log")
+    assert !silent && !only_slot
+    assert text == "FAIL  exact         2 s  it said nothing, x.log (after 7 s of waiting for a place)"
+    for exit in [std.sys.Exit.Code(1), .Code(255), .Signal(9), .Unknown] {
+        let (_, right) = report("exact", exit, 3, "all is equal\n", "x.log")
+        assert !right
+    }
+}
+
+test "a wrong step shows its last 20 lines" {
+    let log = ""
+    for n in 0..30 { log.push("line $n.\n") }
+    let (text, _) = report("exact", .Code(1), 0, log, "x.log")
+    assert !text.contains("line 9.") && text.contains("line 10.") && text.ends_with("      line 29.")
+}
+
+priv fn started(step: Step) -> Running { Running { step: step.clone(), start: 0, log: "", scratch: "" } }
+
+test "a heavy step waits for a place, and a step for the ones that it comes after" {
+    let a = Step { name: "a", is_heavy: true }
+    let b = Step { name: "b", is_heavy: true }
+    let c = Step { name: "c", after: ["a", "z"] }
+    assert next([b.clone()], [started(a)], 1).is_none()
+    assert next([b.clone()], [started(a)], 2) is .Some(0)
+    assert next([c.clone()], [started(a)], 2).is_none()
+    assert next([b.clone(), c.clone()], [started(a)], 1).is_none()
+    assert next([b.clone(), c.clone()], [], 1) is .Some(0)
+    assert next([c.clone(), a.clone()], [], 1) is .Some(1)
+    // z does not run this time.
+    assert next([b.clone(), c.clone()], [started(b)], 1) is .Some(1)
+}
+
+test "an unknown step is an error" {
+    let all: Vec<Step> = [Step { name: "a" }, Step { name: "b" }]
+    let r = request(["b", "--fast"], all)?
+    assert r.is_fast && !r.is_list && r.names == (["b"])
+    for word in ["c", "", "--slow"] {
+        let wrong = try request([word.clone()], all)
+        assert wrong.is_err()
+    }
+}
+
+test "a script needs a line with its reason, and a line needs its script" {
+    let list: Vec<Script> = [Script { path: "tools/a.sh", reason: "x" }]
+    assert wrong_scripts(["tools/a.sh", "proto/b.py", "docs/a.md", "tools/sh"], list).is_empty()
+    for new in ["tools/b.sh", "b.awk", "apps/x/c.PY", "protos/d.sh"] {
+        let wrong = wrong_scripts(["tools/a.sh", new.clone()], list)
+        assert wrong.len() == 1 && wrong[0].starts_with(new)
+    }
+    assert wrong_scripts(["b.md"], list).len() == 1
+    assert wrong_scripts(["tools/a.sh"], [Script { path: "tools/a.sh", reason: " " }]).len() == 1
+}
+
+test "the last step comes after every other one and holds all places" {
+    let t = Table {}
+    let _ = t.light("a") || t.heavy("b") || t.last("c") || t.last("d")
+    assert t.all[3].after == (["a", "b", "c"])
+    assert t.all[2].after == (["a", "b"]) && t.all[2].is_alone && t.all[2].is_heavy && !t.all[1].is_alone
+}

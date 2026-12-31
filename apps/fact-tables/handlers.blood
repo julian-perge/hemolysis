@@ -1,0 +1,208 @@
+namespace fact_tables
+
+priv const LEAST_COUNTED: u64 = 20_368
+priv const LEAST_WITH_HANDLERS_AS_DATA: u64 = 21_462
+
+priv const HANDLER_ROUTINE: str = "___CxxFrameHandler"
+priv const FUNCTION_INFO_MAGIC: u64 = 0x1993_0520
+priv const LOW_32: u64 = 0xffff_ffff
+
+priv fn info_of_stub(m: listing.Image, code: project.Facts, routine: u64, at: u64) -> Option<u64> {
+    let (move_eax, jump) = (m.word(at), m.word(at + 5))
+    let info = (move_eax >> 8) & LOW_32
+    let target = (at + 10 + (jump >> 8)) & LOW_32
+    let is_stub = move_eax & 0xff == 0xb8 && jump & 0xff == 0xe9 && target == routine
+    if is_stub && m.word(info) & LOW_32 == FUNCTION_INFO_MAGIC && code.holder(at) is .None { .Some(info) } else { .None }
+}
+
+priv fn installs_frame(m: listing.Image, push_at: u64, handler: u64) -> bool {
+    let push = m.word(push_at)
+    if push & 0xff != 0x68 || (push >> 8) & LOW_32 != handler { return false }
+    let mov_fs0_esp: u64 = 0x25_8964
+    for at in push_at + 5..push_at + 32 { if m.word(at) & 0xff_ffff_ffff_ffff == mov_fs0_esp { return true } }
+    false
+}
+
+priv fn proven_handlers(m: listing.Image, p: project.Project) -> Map<u64, Vec<u64>> {
+    let code: view project.Facts = p.code
+    let found: Map<u64, Vec<u64>> = Map.new()
+    let routines = [f.entry for f in p.names.functions if f.name == HANDLER_ROUTINE]
+    if routines.len() != 1 { return found }
+    let stubs: Vec<(u64, u64)> = []
+    for r in code.references_to(routines[0]) {
+        if r.from >= 5 && info_of_stub(m, code, routines[0], r.from - 5) is .Some(info) { stubs.push((r.from - 5, info)) }
+    }
+    for (stub, info) in stubs {
+        if stubs.any({ s => s.0 != stub && s.1 == info }) { continue }
+        let uses = code.references_to(stub)
+        if uses.len() == 1 && code.holder(uses[0].from) is .Some(entry) && installs_frame(m, uses[0].from, stub) { found.push_entry(entry, stub) }
+    }
+    let all = program.Program { functions: code.functions.all() }
+    for i in 0..all.functions.len() {
+        if all.functions[i].thunk is .None { continue }
+        if all.behind(i) is .Some(target) && found.get_cloned(target) is .Some(same) { found.insert(all.functions[i].entry, same) }
+    }
+    found
+}
+
+priv struct Pair { entry: u64, ours: Vec<u8>, theirs: Vec<u8> }
+
+priv fn pairs_of(own: [u8], reference: str) -> Vec<Pair> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let out: Vec<Pair> = []
+    let at: u64 = 0
+    while at < own.len() {
+        let end = std.bytes.find_byte(own, at, own.len(), '\n')
+        let line = std.text.from_utf8_lossy(own[at..end])
+        let words = line.split(" ")
+        at = end + 1
+        if words.len() > 3 && words[2] == "failed" { continue }
+        if words.len() != 3 || words[0] != "===" { fail kit.problem("'$line' is no line of an answer") }
+        let (entry, size) = try { (std.num.parse_u64_radix(words[1], 16)?, std.num.parse_u64(words[2])?) } catch { std.Malformed { .. } | std.Overflow { .. } => fail kit.problem("'$line' is no line of an answer") }
+        if at + size >= own.len() || (!out.is_empty() && out[out.len() - 1].entry >= entry) { fail kit.problem("the answer '$line' is cut, or not in order") }
+        out.push(Pair { entry, ours: own[at..at + size].to_vec(), theirs: kit.files.read("$reference/${hex8(entry)}.c")?.into_vec() })
+        at += size + 1
+    }
+    out
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+priv fn with_other_prefix(text: Vec<u8>, at: u64, old: str, new: str) -> Vec<u8> {
+    assert old.len() == new.len()
+    let (out, name) = (text.clone(), std.bytes.of_str("$old${hex8(at)}"))
+    let from: u64 = 0
+    while from < out.len() {
+        let i = std.bytes.find(out, from, out.len(), name)
+        if i == out.len() { break }
+        from = i + name.len()
+        if (i > 0 && is_word(out[i - 1])) || (from < out.len() && is_word(out[from])) { continue }
+        for k in 0..new.len() { out[i + k] = new.byte(k) }
+    }
+    out
+}
+
+priv struct Count { equal: Vec<u64> = [], only_handler_label: Vec<u64> = [] }
+priv fn count(pairs: Vec<Pair>, handlers: Map<u64, Vec<u64>>) -> Count {
+    let n = Count {}
+    for x in pairs {
+        if x.ours.view_of() == x.theirs.view_of() { n.equal.push(x.entry); continue }
+        let text = x.ours.clone()
+        for at in handlers.get_cloned(x.entry) ?? [] { text = with_other_prefix(text, at, "LAB_", "DAT_") }
+        if text.view_of() == x.theirs.view_of() { n.only_handler_label.push(x.entry) }
+    }
+    n
+}
+priv fn total(n: Count) -> u64 { n.equal.len() + n.only_handler_label.len() }
+priv fn is_loss(n: Count) -> bool { total(n) < LEAST_COUNTED }
+
+priv fn with_handlers_as_data(move p: program.Program, handlers: Map<u64, Vec<u64>>) -> program.Program {
+    let stubs: Set<u64> = Set.new()
+    for (_, all) in handlers.entries() { for at in all { let _ = stubs.insert(at) } }
+    for x in p.labels { if stubs.contains(x.at) { p.data.push(program.Data { at: x.at, size: 1, name: "DAT_${hex8(x.at)}", named_by: .Reference, constant: x.constant, ty: program.undefined() }) } }
+    p.labels.retain { x => !stubs.contains(x.at) }
+    p.places.retain { x => !stubs.contains(x.0) }
+    p.sort()
+    p
+}
+
+priv fn equal_with_handler_as_data(f: Facts, p: program.Program, pairs: Vec<Pair>, handlers: Map<u64, Vec<u64>>) -> Vec<u64> needs { std.tasks.Tasks } fails { kit.Problem } {
+    let changed = [i for i in 0..pairs.len() if pairs[i].ours.view_of() != pairs[i].theirs.view_of() && handlers.contains(pairs[i].entry)]
+    if changed.is_empty() { return [] }
+    let again = c_of(f.processor, f.sources.image, with_handlers_as_data(p.clone(), handlers), [pairs[i].entry for i in changed])?
+    let out: Vec<u64> = []
+    for k in 0..changed.len() {
+        if again[k].1 is .C(text) && std.bytes.of_str(text).view_of() == pairs[changed[k]].theirs.view_of() { out.push(again[k].0) }
+    }
+    out
+}
+
+priv fn Check.plant_as_data(mut c: Check, f: Facts, p: program.Program, pairs: Vec<Pair>, whole: u64, as_data: Vec<u64>) needs { std.sys.Stdio, std.tasks.Tasks } fails { kit.Problem } {
+    let m = xbe.listing.image(f.sources.image)
+    let handlers = proven_handlers(m, f.all)
+    let five: Vec<Pair> = []
+    for x in pairs { if five.len() < 5 && as_data.contains(x.entry) && f.all.code.functions.at(x.entry) is .Some(own) && own.thunk is .None { five.push(Pair { entry: x.entry, ours: x.ours.clone(), theirs: x.theirs.clone() }) } }
+    if five.len() < 5 { return c.wrong("no 5 functions are right for the planted errors about handlers as data")? }
+
+    let other_names = p.clone()
+    for x in mut other_names.functions { if five.any({ y => y.entry == x.entry }) { x.name = "another_name" } }
+    let left = equal_with_handler_as_data(f, other_names, five, handlers)?.len()
+    if left == 0 && whole - 5 < LEAST_WITH_HANDLERS_AS_DATA { kit.say("planted, found: another name for 5 functions with handlers as data")? } else { c.wrong("planted, not found: another name for 5 functions with handlers as data. $left of them count, and LEAST_WITH_HANDLERS_AS_DATA has to be above ${whole - 5}")? }
+
+    let stub = (handlers.get_cloned(five[0].entry) ?? [])[0]
+    let found = equal_with_handler_as_data(f, p, five, proven_handlers(with_info(m, stub, stub), f.all))?
+    if found == [x.entry for x in five.slice(1, 5)] { kit.say("planted, found: a handler as data that loads no function info, ${hex8(five[0].entry)}")? } else { c.wrong("planted, not found: a handler as data that loads no function info, ${hex8(five[0].entry)}")? }
+}
+
+pub fn Check.count_c(mut c: Check, folder: str) needs { std.sys.Host, std.tasks.Tasks } fails { kit.Problem } {
+    let f = c.facts(folder) catch { Unreadable { why } => fail kit.problem(why), std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}") }
+    let m = xbe.listing.image(f.sources.image)
+    let (handlers, pairs) = (proven_handlers(m, f.all), pairs_of(kit.files.read("${c.out}/own.c")?, "${c.reference}/m0/c")?)
+    let n = count(pairs, handlers)
+    let rows = ["${hex8(at)}\t${std.text.join([hex8(x) for x in handlers.get_cloned(at) ?? []], ",")}\n" for at in n.only_handler_label]
+    kit.files.write("${c.out}/handlers.tsv", std.bytes.of_str(std.text.join(rows, "")))?
+    let text = "c, set own: ${n.equal.len()} functions equal, and ${total(n)} with those that differ only in the label of a proven handler"
+    if is_loss(n) { c.wrong("$text. There were $LEAST_COUNTED")? } else { kit.say("$text, at least $LEAST_COUNTED")? }
+    let p = f.all.program()
+    let as_data = equal_with_handler_as_data(f, p, pairs, handlers)?
+    let whole = n.equal.len() + as_data.len()
+    let more = "c, set own: $whole functions equal when the engine gets each proven handler as DAT_ and not as LAB_"
+    if whole < LEAST_WITH_HANDLERS_AS_DATA { c.wrong("$more. There were $LEAST_WITH_HANDLERS_AS_DATA")? } else { kit.say("$more, at least $LEAST_WITH_HANDLERS_AS_DATA")? }
+    kit.files.write("${c.out}/handlers-as-data.tsv", std.bytes.of_str(std.text.join(["${hex8(at)}\n" for at in as_data], "")))?
+    if c.part == .All {
+        c.plant_handlers(f.all, m, pairs, n)?
+        c.plant_as_data(f, p, pairs, whole, as_data)?
+    }
+}
+
+priv fn no_longer_counted(old: Count, new: Count) -> Vec<str> { [hex8(at) for at in old.only_handler_label if !new.only_handler_label.contains(at)] }
+
+priv const DATA_NAME: Option<regex.Matcher> = kit.re.compiled(r"\bDAT_[0-9a-f]{8}\b")
+priv fn other_data_name(text: Vec<u8>, but: u64) -> Option<u64> {
+    for name in kit.re.all(DATA_NAME, std.text.from_utf8_lossy(text)) {
+        let at = std.num.parse_u64_radix(name[4..], 16) ?? but
+        if at != but { return .Some(at) }
+    }
+    .None
+}
+
+priv fn with_info(m: listing.Image, stub: u64, info: u64) -> listing.Image {
+    let new = listing.Image { sections: [listing.Section { data: s.data.clone(), name: s.name.clone(), ..s } for s in m.sections] }
+    for s in mut new.sections { if stub >= s.start && stub + 5 <= s.start + s.data.len() { s.data.put_u32_le(stub + 1 - s.start, info.to_u32()) } }
+    new
+}
+
+@derive(Copy)
+priv struct Target { pair: u64, stub: u64, other: u64 }
+priv fn targets(p: project.Project, handlers: Map<u64, Vec<u64>>, pairs: Vec<Pair>, n: Count) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for i in 0..pairs.len() {
+        if !n.only_handler_label.contains(pairs[i].entry) { continue }
+        let is_thunk = p.code.functions.at(pairs[i].entry) is .Some(f) && f.thunk is .Some(_)
+        let stub = (handlers.get_cloned(pairs[i].entry) ?? [])[0]
+        if !is_thunk && other_data_name(pairs[i].ours, stub) is .Some(other) { out.push(Target { pair: i, stub, other }) }
+    }
+    out
+}
+
+priv fn Check.plant_handlers(mut c: Check, p: project.Project, m: listing.Image, pairs: Vec<Pair>, n: Count) needs { std.sys.Env, std.sys.Stdio } fails { kit.Problem } {
+    let handlers = proven_handlers(m, p)
+    let all = targets(p, handlers, pairs, n)
+    if all.len() < 2 { return c.wrong("no function is right for the planted errors about handlers")? }
+    let (stub, i) = (all[0].stub, all[0].pair)
+    let wanted: Vec<str> = [hex8(pairs[i].entry)]
+
+    let bad = pairs.clone()
+    bad[i].ours.push(' ')
+    c.expect("a second difference beside the label of a handler", no_longer_counted(n, count(bad, handlers)), wanted)?
+    bad[i].ours = with_other_prefix(pairs[i].ours, all[0].other, "DAT_", "LAB_")
+    c.expect("LAB_${hex8(all[0].other)}, which is no handler", no_longer_counted(n, count(bad, handlers)), wanted)?
+
+    let (info, other_info) = ((m.word(stub) >> 8) & LOW_32, (m.word(all[1].stub) >> 8) & LOW_32)
+    for (what, wrong) in [("no function info", info + 4), ("the function info of another frame", other_info)] {
+        c.expect("a handler that loads $what", no_longer_counted(n, count(pairs, proven_handlers(with_info(m, stub, wrong), p))), wanted)?
+    }
+
+    let few = pairs.clone()
+    for x in mut few { if n.equal.slice(0, std.num.min(5, n.equal.len())).contains(x.entry) { x.ours.push(' ') } }
+    if is_loss(count(few, handlers)) { kit.say("planted, found: 5 functions lost")? } else { c.wrong("planted, not found: 5 functions lost. ${total(n)} count now, so LEAST_COUNTED has to be raised")? }
+}

@@ -1,0 +1,50 @@
+namespace stack_tables
+
+priv const INPUT: str = "ghidra-stack"
+priv const OWN: str = "own"
+
+priv struct Evidence {
+    causes: Map<str, str> = Map.new()
+    settled: Set<str> = Set.new()
+    made_again: Set<str> = Set.new()
+    ours: Map<str, str> = Map.new()
+}
+
+priv fn row_name(table: str, w: Vec<str>) -> str { "$table/${w[0]}|${w[1]}|${w[2]}" }
+
+priv fn evidence(causes: str, again: str, ours: str) -> Evidence needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let e = Evidence {}
+    for l in kit.files.read_text(causes)?.lines() { let w = l.split("\t"); if w[2] != "-" { e.causes.insert("${w[0]}/${w[1]}", w[2].clone()) } }
+    for l in kit.files.read_text("$again/again.tsv")?.lines() { if l.starts_with("+\t") { let _ = e.made_again.insert(l[2..].clone()) } }
+    for table in ["references", "variables"] {
+        for l in kit.files.read_text("$again/settled/$table.tsv")?.lines() { let _ = e.settled.insert("$table\t$l") }
+        for l in kit.files.read_text("$ours/$table.tsv")?.lines() { e.ours.insert(row_name(table, l.split("\t")), l.clone()) }
+    }
+    if e.causes.is_empty() || e.made_again.is_empty() || e.settled.is_empty() { fail kit.problem("$causes or a table in $again is empty") }
+    e
+}
+
+priv fn is_about_stack(d: check.Listed) -> bool {
+    (d.set == INPUT || d.set == OWN) && (d.table == "variables" || d.table == "functions" && d.what == "frame" || d.table == "references" && d.key.contains("|Stack["))
+}
+
+priv fn with_reasons(e: Evidence, rows: Vec<check.Listed>) -> Vec<check.Listed> {
+    let functions: Set<str> = Set.new()
+    for d in rows { if d.table == "functions" && d.set == OWN { let _ = functions.insert(d.key.clone()) } }
+    let out = rows.clone()
+    for d in mut out {
+        if !is_about_stack(d) { continue }
+        d.reason = ""
+        d.evidence = ""
+        let name = "${d.table}/${d.key}"
+        if e.causes.lookup(name) is .Some(f) && functions.contains(f) {
+            d.reason = "follows:functions/$f"
+            d.evidence = "stack_tables causes: with Ghidra's facts about $f the row is Ghidra's"
+            if e.ours.lookup(name) is .Some(row) && e.settled.contains("${d.table}\t$row") { d.evidence.push(". ref/c5/settled: with settled purges Ghidra has our row") }
+        } else if d.what == "extra" && e.made_again.contains("${d.table}\t${d.key.replace("|", "\t")}\t${d.ours.replace("|", "\t")}") {
+            d.reason = "order"
+            d.evidence = "ref/c5/again.tsv: Ghidra makes it when it looks at the stack of this function again"
+        }
+    }
+    out
+}

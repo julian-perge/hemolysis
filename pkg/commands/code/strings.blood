@@ -1,0 +1,99 @@
+namespace commands.code
+
+priv fn strings_command() -> commands.Command {
+    commands.Command {
+        name: "strings"
+        help: "the texts of the game, or with --by-func those that each function uses"
+        when: "Use it to find a text, and with by-func the functions that use it."
+        params: [
+            commands.Param { name: "text", kind: .Text, help: "only those that hold TEXT, in capital or small letters", positional: true }
+            commands.Param { name: "by-func", kind: .Flag, help: "each function with the texts that it refers to" }
+            commands.limit()
+        ]
+        inputs: [.Facts]
+        more: """
+            Each line has the address and the text. A line end is \\n, a tab \\t and a backslash \\\\.
+
+              hemo strings LoadBar
+              002E6ACC  showLoadBar
+              002E6AE0  resetLoadBar
+              002E6AF4  hideLoadBar
+
+            With --by-func, the function and its name stand before the address of the text. A text counts there also when nobody marked it as one: 4 or
+            more letters with a zero behind them.
+
+              hemo strings LoadBar --by-func
+              00097330  ShowLoadBar  002E6ACC  showLoadBar
+            """
+        answer: strings
+    }
+}
+
+@derive(std.Json)
+priv struct StringRow { address: str, text: str, r#type: str, size: u32 }
+@derive(std.Json)
+priv struct Used { function: str, name: str, address: str, text: str }
+
+priv fn strings(g: commands.Game, a: commands.Args) -> commands.Answer {
+    let out = commands.Answer.of(a)
+    let p: view project.Project = match g.facts { .Ok(p) => p, .Err(why) => { out.failed(NO_CODE, why); return out } }
+    if p.code.strings.len() == 0 { out.failed(NO_CODE, "they have no texts"); return out }
+    let wanted = a.text("text") ?? ""
+    let any = false
+    if !a.has("by-func") {
+        for s in p.code.strings.all() {
+            let text = text_of(s)
+            if !commands.holds_text(text, wanted) { continue }
+            any = true
+            out.line(if a.json { std.json.encode(StringRow { address: address(s.at), text, r#type: s.ty.clone(), size: s.size }) } else { "${hex8(s.at)}  ${commands.one_line(text)}" })
+        }
+    } else {
+        for u in used_texts(g, p, true) {
+            if !commands.holds_text(u.text, wanted) { continue }
+            any = true
+            let name = p.function_name(u.function)
+            out.line(if a.json { std.json.encode(Used { function: address(u.function), name, address: address(u.at), text: u.text.clone() }) } else { "${hex8(u.function)}  $name  ${hex8(u.at)}  ${commands.one_line(u.text)}" })
+        }
+    }
+    if !any { out.code = commands.NOT_FOUND; out.errors.push("no text has '$wanted' in it") }
+    out
+}
+
+/// A text that a function refers to.
+pub struct Use { pub function: u64, pub at: u64, pub text: str }
+
+pub fn used_texts(g: commands.Game, p: project.Project, with_numbers: bool = false) -> Vec<Use> {
+    let out: Vec<Use> = []
+    for f in p.code.functions.all() {
+        let seen: Set<u64> = Set.new()
+        for s in f.body { for r in p.code.references.between(s.first, s.last) {
+            let .Memory(to) = r.to else { continue }
+            if r.kind.is_flow() || !with_numbers && !commands.is_shown(r) || seen.contains(to) || p.code.holder(to) is .Some(_) { continue }
+            let .Some(text) = text_at(g, p, to) else { continue }
+            let _ = seen.insert(to)
+            out.push(Use { function: f.entry, at: to, text })
+        } }
+    }
+    out
+}
+
+priv fn text_of(s: program.Text) -> str { if s.text is .Some(t) { std.text.from_utf8_lossy(t) } else { "" } }
+
+/// The text at an address, as ExportStringRefs.java of the decomp finds it: a text that the facts know, or else 4 to 1023 letters of one or two bytes.
+priv fn text_at(g: commands.Game, p: project.Project, at: u64) -> Option<str> {
+    if p.code.strings.at(at) is .Some(s) { return some(text_of(s)) }
+    if letters(g.sources.image, at.to_u32(), 1) is .Some(t) { return .Some(t) }
+    letters(g.sources.image, at.to_u32(), 2)
+}
+priv const LONGEST: u32 = 1024
+priv fn letters(x: xbe.Image, at: u32, width: u32) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..LONGEST {
+        let .Some(d) = x.read(at + i * width, width.to_u64()) else { return .None }
+        if width == 2 && d[1] != 0 { return .None }
+        if d[0] == 0 { return if out.len() >= 4 { .Some(std.text.from_utf8_lossy(out)) } else { .None } }
+        if d[0] < ' ' && d[0] != '\t' && d[0] != '\n' && d[0] != '\r' || d[0] > '~' { return .None }
+        out.push_byte(d[0])
+    }
+    .None
+}

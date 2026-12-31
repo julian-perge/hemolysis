@@ -1,0 +1,32 @@
+namespace analysis.data
+
+// What the loader of an XBE places: the structures, a pointer to the kernel for each import, and .XTLID as pairs of a number and a pointer.
+
+pub fn loaded(x: xbe.Image) -> Vec<Loaded> {
+    let out: Vec<Loaded> = []
+    for p in x.structures {
+        let l = x.layout(p.kind)
+        let v = Loaded { item: Item { at: p.address.to_u64(), size: l.size, what: .Structure(p.kind) } }
+        for f in l.fields { if f.unit == .Pointer { v.point(p.address + f.offset, x.value(p, f.name) ?? 0) } }
+        out.push(move v)
+    }
+    for k in 0..x.imports.len() {
+        let at = x.imports[k].address.to_u64()
+        // Ghidra numbers what is in a library from 1 on.
+        if !x.imports[k].name.is_empty() { out.push(Loaded { item: Item { at, size: 4, what: .Import }, pointers: [(at, .External(k + 1))] }) }
+    }
+    for b in x.blocks {
+        if b.name != ".XTLID" { continue }
+        for i in 0..b.size / 8 {
+            let at = b.start + i * 8
+            out.push(Loaded { item: Item { at: at.to_u64(), size: 4, what: .Dword } })
+            let v = Loaded { item: Item { at: at.to_u64() + 4, size: 4, what: .Pointer } }
+            v.point(at + 4, x.dword(at + 4) ?? 0)
+            out.push(move v)
+        }
+        break
+    }
+    out
+}
+/// Ghidra takes 0 and the highest address for no pointer.
+priv fn Loaded.point(mut l: Loaded, from: u32, to: u32) { if to != 0 && to != std.u32.MAX { l.pointers.push((from.to_u64(), .Memory(to.to_u64()))) } }

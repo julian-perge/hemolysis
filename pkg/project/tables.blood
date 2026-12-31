@@ -1,0 +1,130 @@
+namespace project
+
+// Facts from a folder with the tables that Ghidra's scripts write, such as ref/m0, for tests of what works with facts. program.txt has the facts for the
+// decompiler, and the other files what it does not say.
+
+priv const FILES: [str; 5] = ["program.txt", "functions.tsv", "instructions.tsv", "references.tsv", "strings.tsv"]
+/// Ghidra's references in the order in which it made them, from `dev reference order`. references.tsv is sorted and has lost that order.
+priv const MADE: str = "../c4/when.tsv"
+
+/// The facts of a folder, names included, in place of what the analysis finds out. The first call for these files takes seconds, and then the cache has them.
+pub fn read_tables(folder: str, c: Cache) -> Project needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let files: Vec<Vec<u8>> = []
+    let all = std.bytes.of_str("tables ${c.build}")
+    for name in FILES {
+        let bytes = std.sys.Fs.read("$folder/$name") catch { std.sys.IoError { kind, .. } => fail Failed { why: "cannot read $folder/$name: ${kind.message()}" } }
+        // SHA-256 of 90 MB would take longer than all else that a call does.
+        all.push_u64_le(std.hash.xxh64(bytes, 0))
+        all.push_u64_le(std.hash.xxh64(bytes, 1))
+        files.push(move bytes)
+    }
+    // A copy of the folder can be without it. The references of one instruction then have the order of the table.
+    let made = std.sys.Fs.read("$folder/$MADE") catch { std.sys.IoError { kind: .NotFound, .. } => [], std.sys.IoError { kind, .. } => fail Failed { why: "cannot read $folder/$MADE: ${kind.message()}" } }
+    all.push_u64_le(std.hash.xxh64(made, 0))
+    all.push_u64_le(std.hash.xxh64(made, 1))
+    let key = std.text.to_hex(std.crypto.sha256(all).to_vec())
+    let k = c.get<Failed>(key, { => write_facts(facts_of_tables(folder, files, made)?) })?
+    with_names(key, move k)?
+}
+
+/// Every name of each place where no function begins, from symbols.tsv. `read_tables` leaves them out, because few commands need them.
+pub fn read_labels(folder: str) -> Vec<names.Symbol> needs { std.sys.Fs } fails { Failed } {
+    let path = "$folder/symbols.tsv"
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failed { why: "cannot read $path: ${kind.message()}" } }
+    let t = try { check.Table.parse(check.layout_of("symbols")?, path, move bytes)? } catch { check.Stop { why, .. } => fail Failed { why } }
+    let out: Vec<names.Symbol> = []
+    for r in t.rows {
+        let .Some(at) = address(text(t, r, 0)) else { continue }
+        if text(t, r, 3) != "Label" { continue }
+        let within = text(t, r, 2)
+        out.push(names.Symbol { at: at.to_u32(), name: text(t, r, 1), within: if within == "Global" { "" } else { within }, source: .Analysis, primary: text(t, r, 5) == "primary" })
+    }
+    out
+}
+
+priv fn facts_of_tables(folder: str, files: Vec<Vec<u8>>, made: Vec<u8>) -> Facts fails { Failed } {
+    let p = program.read(files[0].clone()) catch { program.Bad { line, why } => fail Failed { why: "$folder/program.txt:$line: $why" } }
+    try {
+        let functions = check.Table.parse(check.layout_of("functions")?, "$folder/functions.tsv", files[1].clone())?
+        for r in functions.rows {
+            // The functions of a library that the program imports have no place in it.
+            let .Some(at) = address(text(functions, r, 0)) else { continue }
+            let .Some(i) = p.function_at(at) else { fail bad(functions, r, "program.txt has no such function") }
+            let to = text(functions, r, 5)
+            p.functions[i].thunk = if to == "-" { .None } else { .Some(address(to) ?? import_address(p, to) ?? fail bad(functions, r, "'$to' is no address")) }
+        }
+        let strings = check.Table.parse(check.layout_of("strings")?, "$folder/strings.tsv", files[4].clone())?
+        p.strings = []
+        for r in strings.rows {
+            let .Some(shown) = names.unescaped(text(strings, r, 3)) else { fail bad(strings, r, "a backslash stands before something else than n, t, r or another one") }
+            p.strings.push(program.Text { at: address_of(strings, r, 0)?, ty: text(strings, r, 2), size: number(strings, r, 1)?, text: .Some(std.bytes.of_str(shown)) })
+        }
+        let f = facts_in(p)
+        let code = check.Table.parse(check.layout_of("instructions")?, "$folder/instructions.tsv", files[2].clone())?
+        let instructions: Vec<Instruction> = Vec.with_capacity(code.rows.len())
+        for r in code.rows {
+            let at = address_of(code, r, 0)?
+            instructions.push(Instruction { at: at.to_u32(), length: number(code, r, 1)?, owner: if f.holder(at) is .Some(o) { .Some(o.to_u32()) } else { .None } })
+        }
+        f.instructions = Table.of(instructions, { x => x.at.to_u64() })
+        let references = check.Table.parse(check.layout_of("references")?, "$folder/references.tsv", files[3].clone())?
+        put_references(mut f, [reference(references, r)? for r in as_made(references, made)])
+        f
+    } catch {
+        check.Stop { why, .. } => fail Failed { why }
+        Failed { why } => fail Failed { why }
+    }
+}
+
+/// The rows in the order of the log. Those that are not in it came with the instruction itself and are first.
+priv fn as_made(t: check.Table, log: Vec<u8>) -> Vec<check.Row> {
+    let made: Map<str, u64> = Map.new()
+    for l in std.text.from_utf8_lossy(log).lines() { made.insert(std.text.join(l.split("\t").slice(0, 4), "\t"), made.len() + 1) }
+    // From, to, operand and kind.
+    let rows: Vec<(check.Row, u64)> = [(r, made.lookup(std.text.join([text(t, r, i) for i in 0u64..4], "\t")) ?? 0) for r in t.rows]
+    rows.sort_by { a, b => if a.1 == b.1 { a.0.line.cmp(b.0.line) } else { a.1.cmp(b.1) } }
+    [r.0 for r in rows]
+}
+
+priv fn text(t: check.Table, r: check.Row, column: u64) -> str { std.text.from_utf8_lossy(t.cell(r, column)) }
+priv fn bad(t: check.Table, r: check.Row, why: str) -> Failed { Failed { why: "${t.path}:${r.line}: $why" } }
+/// 8 hex digits.
+priv fn address(cell: str) -> Option<u64> { if cell.len() == 8 { (try std.num.parse_u64_radix(cell, 16)).ok() } else { .None } }
+priv fn address_of(t: check.Table, r: check.Row, column: u64) -> u64 fails { Failed } { address(text(t, r, column)) ?? fail bad(t, r, "'${text(t, r, column)}' is no address") }
+priv fn number(t: check.Table, r: check.Row, column: u64) -> u32 fails { Failed } { std.num.parse_u32(text(t, r, column)) ?? fail bad(t, r, "'${text(t, r, column)}' is no number") }
+
+/// Ghidra numbers the imports from 1 on, in order of address.
+priv fn import_number(cell: str) -> Option<u64> { if cell.starts_with("EXTERNAL:") { address(cell[9..].clone()) } else { .None } }
+priv fn import_address(p: program.Program, cell: str) -> Option<u64> {
+    let .Some(n) = import_number(cell) else { return .None }
+    if n > 0 && n <= p.imports.len() { .Some(p.imports[n - 1].at) } else { .None }
+}
+
+priv fn reference(t: check.Table, r: check.Row) -> analysis.Reference fails { Failed } {
+    let (to, kind, offset) = (text(t, r, 1), text(t, r, 3), text(t, r, 6))
+    let .Some(k) = KINDS.find_index({ k => k.name() == kind }) else { fail bad(t, r, "'$kind' is no kind of reference") }
+    analysis.Reference {
+        from: address_of(t, r, 0)?
+        to: target(to) ?? fail bad(t, r, "'$to' is no place")
+        operand: if text(t, r, 2) == "-1" { .None } else { .Some(number(t, r, 2)?) }
+        kind: KINDS[k]
+        source: match text(t, r, 4) { "DEFAULT" => .Default, "ANALYSIS" => .Analysis, "IMPORTED" => .Imported, other => fail bad(t, r, "'$other' is no source") }
+        primary: text(t, r, 5) == "primary"
+        offset: if offset == "-" { .None } else { .Some(std.num.parse_i64(offset.replace("offset=", "")) ?? fail bad(t, r, "'$offset' is no offset")) }
+    }
+}
+/// As `analysis.Reference.push_row` writes it.
+priv fn target(cell: str) -> Option<analysis.Reference.Target> {
+    if address(cell) is .Some(at) { return .Some(.Memory(at)) }
+    if import_number(cell) is .Some(n) { return .Some(.External(n)) }
+    let below = cell.starts_with("Stack[-0x")
+    if !below && !cell.starts_with("Stack[0x") || !cell.ends_with("]") { return .None }
+    let n = std.num.parse_u64_radix(cell[if below { 9 } else { 8 }..cell.len() - 1], 16) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(.Stack(if below { -n.to_i64() } else { n.to_i64() }))
+}
+priv const KINDS: [analysis.Reference.Kind; 20] = [
+    .Data, .Read, .Write, .ReadWrite, .Indirection,
+    .Flow(.FallThrough), .Flow(.Jump), .Flow(.ConditionalJump), .Flow(.ComputedJump), .Flow(.ConditionalComputedJump), .Flow(.Call), .Flow(.ConditionalCall),
+    .Flow(.ComputedCall), .Flow(.ConditionalComputedCall), .Flow(.Terminator), .Flow(.ConditionalTerminator), .Flow(.JumpTerminator),
+    .Flow(.CallTerminator), .Flow(.ComputedCallTerminator), .Flow(.Invalid),
+]

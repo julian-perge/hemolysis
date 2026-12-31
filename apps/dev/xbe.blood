@@ -1,0 +1,164 @@
+/// Does pkg/xbe read an XBE as ghidra-xbe does?
+///   1. default.xbe against Ghidra after the loader and after its XTLID analyzer, with apps/check
+///   2. the same tables against the older ones in xbe-delinker/loader of the reference, and blocks and structures against m0
+///   3. one wrong byte in the header, the thunk table, a section header and .XTLID. Each has to change the row that it belongs to
+///   4. the other games in xbe of the reference, and damaged files
+/// `dev reference xbe` makes the tables of Ghidra.
+namespace dev
+
+/// A wrong bit in the byte `at` of the game, and the line that the comparison of `table` in `folder` has to have then.
+priv struct WrongByte { what: str, at: u64, table: str, folder: str, line: str }
+
+priv const WRONG_BYTES: [WrongByte; 6] = [
+    WrongByte { what: "the header, AddressOfEntryPoint", at: 0x128, table: "symbols", folder: "loader", line: "00100ea2|entry|Global lost" }
+    WrongByte { what: "the first section header, Flags", at: 0x370, table: "blocks", folder: "loader", line: ".text flags" }
+    WrongByte { what: "the first section header, VirtualSize", at: 0x378, table: "blocks", folder: "loader", line: ".text end" }
+    WrongByte { what: "the thunk table, first slot", at: 0x2D0000, table: "externals", folder: "loader", line: "xboxkrnl.exe|NtCreateEvent lost" }
+    WrongByte { what: "the thunk table, first slot", at: 0x2D0000, table: "symbols", folder: "loader", line: "002e1c00|NtCreateEvent|Global lost" }
+    WrongByte { what: ".XTLID, a number", at: 0x30F008, table: "symbols", folder: "xtlid", line: "00100200|SetEvent|XAPILIB lost" }
+]
+
+/// A game that ends after so many bytes, and what the program has to say about it.
+priv const CUTS: [(str, u64, str); 3] = [
+    ("cut in the header", 300, "XBE_FILE_HEADER: ")
+    ("cut in the headers", 2000, "XBE_FILE_HEADER SizeOfHeaders: ")
+    ("cut in a section", 3_000_000, "XBE_SECTION_HEADER 6 (.rdata) FileSize: ")
+]
+
+/// The bytes with one bit of one of them changed.
+priv fn with_wrong_bit(bytes: [u8], at: u64) -> Vec<u8> {
+    let new = bytes.to_vec()
+    new[at] = new[at] ^ 1
+    new
+}
+
+/// The same lines, in any order.
+priv fn same_lines(what: str, wanted: Vec<str>, found: Vec<str>) -> bool needs { std.sys.Stdio } fails { kit.Problem } {
+    same(what, std.bytes.of_str(sorted_lines(wanted.clone())), std.bytes.of_str(sorted_lines(found.clone())))?
+}
+
+priv fn cells_of(path: str) -> Vec<Vec<str>> needs { Machine } fails { kit.Problem } { [line.split("\t") for line in kit.files.read_text(path)?.lines()] }
+
+priv fn upper(address: str) -> str { std.text.ascii_upper_str(address) }
+
+/// Address, kind, source, whether it is the primary one, and the whole name, as the older tables have a symbol.
+priv fn long_symbols(path: str) -> Vec<Vec<str>> needs { Machine } fails { kit.Problem } {
+    [[upper(c[0]), c[3].clone(), c[4].clone(), c[5].clone(), "${if c[2] == "Global" { "" } else { "${c[2]}::" }}${c[1]}"] for c in cells_of(path)? if !c[0].starts_with("EXTERNAL")]
+}
+
+/// Address and name.
+priv fn names_in(rows: Vec<Vec<str>>) -> Set<str> {
+    let all: Set<str> = Set.new()
+    for c in rows { let _ = all.insert("${c[0]}\t${c[4]}") }
+    all
+}
+
+priv fn missing_in(all: Set<str>, others: Set<str>) -> u64 {
+    let n: u64 = 0
+    for name in all.items_view() { if !others.contains(name) { n += 1 } }
+    n
+}
+
+/// Ghidra's row of a structure names the file, which is another one for each game.
+priv fn structures(path: str) -> Vec<str> needs { Machine } fails { kit.Problem } {
+    let rows: Vec<str> = []
+    for c in cells_of(path)? {
+        if !c[0].starts_with("/XBE/") { continue }
+        rows.push(std.text.join(with_cell(c, 3, "NAME"), "\t"))
+    }
+    rows
+}
+
+priv fn compare_xbe(at: Place, table: str, ours: str, reference: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    kit.run.output_in([tool(at, "check"), "table", table.clone(), "$ours/$table.tsv", "--reference", reference.clone(), "--set", "xbe-loader", "--differences", "${at.set.root}/docs/differences.tsv"], at.set.root)?
+}
+
+priv fn is_same_xbe(at: Place, table: str, ours: str, reference: str) -> bool needs { Machine } fails { kit.Problem } {
+    let done = compare_xbe(at, table, ours, reference)?
+    kit.say("${done.stdout}${done.stderr}".trim())?
+    done.status is .Code(0)
+}
+
+/// The older tables have other columns, so ours are put into their form.
+priv fn is_same_as_older(at: Place, ours: str) -> bool needs { Machine } fails { kit.Problem } {
+    let (old, loader) = ("${at.set.reference.value}/xbe-delinker/loader", "$ours/loader")
+    let blocks = ["${c[0]}\t${upper(c[1])}\t${upper(c[2])}\t${std.text.fmt_hex_u64_upper(std.num.parse_u64(c[3]) ?? 0, 1)}\t${c[4]}\tinit" for c in cells_of("$loader/blocks.tsv")?]
+    let data = ["${upper(c[0])}\t${c[1]}\t${c[2]}" for c in cells_of("$loader/data.tsv")?]
+    let imports: Map<str, str> = Map.new()
+    for c in cells_of("$loader/externals.tsv")? { imports.insert(c[3].clone(), "${c[0]}::${c[1]}") }
+    let externals = ["${upper(c[0])}\t${imports.lookup(c[1]) ?? ""}" for c in cells_of("$loader/references.tsv")? if imports.contains(c[1])]
+    let symbols = [std.text.join(c, "\t") for c in long_symbols("$loader/symbols.tsv")?]
+    let good = true
+    for (name, rows) in [("blocks", blocks), ("data", data), ("externals", externals), ("symbols", symbols)] {
+        good = same_lines("1-loader, $name", kit.files.read_text("$old/1-loader/$name.tsv")?.lines(), rows)? && good
+    }
+
+    // 3-xtlid also has the labels of the symbol database, which came first. So: every name of ours is there, and what is new there is one of ours.
+    let analysis: Vec<Vec<str>> = [c.clone() for c in long_symbols("$ours/xtlid/symbols.tsv")? if c[2] == "ANALYSIS"]
+    let (names, before, after) = (names_in(analysis), names_in(cells_of("$old/2-xbsdb/symbols.tsv")?), names_in(cells_of("$old/3-xtlid/symbols.tsv")?))
+    let new: Set<str> = Set.new()
+    for name in after.items_view() { if !before.contains(name) { let _ = new.insert(name.clone()) } }
+    let (lost, extra) = (missing_in(names, after), missing_in(new, names))
+    kit.say("3-xtlid: ${names.len()} names of ours, $lost of them not there. ${new.len()} new there, $extra of them not ours")?
+    names.len() > 0 && lost == 0 && extra == 0 && good
+}
+
+/// The errors in the game file, each with the line that check has to print.
+priv fn sees_wrong_bytes(at: Place, program: str, game: [u8], ghidra: str) -> bool needs { Machine } fails { kit.Problem } {
+    let good = true
+    for wrong in WRONG_BYTES {
+        kit.files.write("${at.scratch}/planted.xbe", with_wrong_bit(game, wrong.at))?
+        let _ = kit.run.text([program.clone(), "${at.scratch}/planted.xbe", "${at.scratch}/planted"])?
+        let done = compare_xbe(at, wrong.table, "${at.scratch}/planted/${wrong.folder}", "$ghidra/${wrong.folder}")?
+        let is_found = done.status is .Code(1) && done.stdout.lines().contains("not listed: ${wrong.table}/${wrong.line}")
+        kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: wrong byte in ${wrong.what}: ${wrong.line}")?
+        if !is_found { kit.say(cut("${done.stdout}${done.stderr}".trim()))? }
+        good = is_found && good
+    }
+    for (what, length, words) in CUTS {
+        kit.files.write("${at.scratch}/cut", game[..length])?
+        let done = kit.run.output([program.clone(), "${at.scratch}/cut", "${at.scratch}/damaged"])?
+        let is_refused = done.status is .Code(1) && done.stderr.contains(words)
+        kit.say("planted, ${if is_refused { "found" } else { "NOT FOUND, it ended with ${done.status}" }}: $what: ${done.stderr.trim()}")?
+        good = is_refused && good
+    }
+    good
+}
+
+priv fn xbe_tables(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let reference = at.set.reference.value.clone()
+    let program = built(at, "xbe_tables")?
+    let (ghidra, ours) = ("$reference/xbe/default", "${at.scratch}/default")
+    let _ = kit.run.text([program.clone(), "$reference/default.xbe", ours.clone()])?
+    let good = true
+    for table in ["blocks", "data", "externals", "references", "symbols"] { good = is_same_xbe(at, table, "$ours/loader", "$ghidra/loader")? && good }
+    good = is_same_xbe(at, "symbols", "$ours/xtlid", "$ghidra/xtlid")? && good
+    good = is_same_xbe(at, "blocks", "$ours/loader", "$reference/m0")? && good
+    for from in ["$ghidra/loader", "$reference/m0"] {
+        // After the loader Ghidra also has the types that every program has.
+        let own = [line.clone() for line in kit.files.read_text("$from/types.tsv")?.lines() if line.starts_with("/XBE/")]
+        kit.files.write("${at.scratch}/types/types.tsv", std.bytes.of_str("${std.text.join(own, "\n")}\n"))?
+        good = is_same_xbe(at, "types", "$ours/loader", "${at.scratch}/types")? && good
+    }
+    for (what, name) in [("names of kernel exports", "kernel.tsv"), ("names of XTLID", "xtlid.tsv")] {
+        good = same_lines(what, kit.files.read_text("$ghidra/$name")?.lines(), kit.files.read_text("$ours/$name")?.lines())? && good
+    }
+    good = is_same_as_older(at, ours)? && good
+    good = sees_wrong_bytes(at, program, kit.files.read("$reference/default.xbe")?, ghidra)? && good
+
+    // Two blocks of one game have the same name, which check does not take as a key.
+    let games = kit.files.names("$reference/xbe")?
+    for name in games {
+        if name == "default" { continue }
+        let (game, out) = ("$reference/xbe/$name", "${at.scratch}/$name")
+        let _ = kit.run.text([program.clone(), "$game/file.xbe", out.clone()])?
+        for table in ["blocks", "data", "externals", "references", "symbols"] {
+            good = same_lines("$name, $table", kit.files.read_text("$game/loader/$table.tsv")?.lines(), kit.files.read_text("$out/loader/$table.tsv")?.lines())? && good
+        }
+        good = same_lines("$name, structures", structures("$game/loader/types.tsv")?, structures("$out/loader/types.tsv")?)? && good
+        good = same_lines("$name, symbols with .XTLID", kit.files.read_text("$game/xtlid/symbols.tsv")?.lines(), kit.files.read_text("$out/xtlid/symbols.tsv")?.lines())? && good
+    }
+    if !good || games.len() < 2 { return 1 }
+    kit.say("the tables of ${games.len()} XBE files equal those of ghidra-xbe, and ${WRONG_BYTES.len() + CUTS.len()} planted errors are seen")?
+    0
+}

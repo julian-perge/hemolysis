@@ -1,0 +1,11 @@
+Package {
+    name: "dev"
+    entry: "dev.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Clock, .Net]
+    deps: [
+        Dep { name: "kit", caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "settings", caps: [.Env, .Fs] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "memory", allow_ffi: true }
+    ]
+}

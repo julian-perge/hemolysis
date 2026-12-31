@@ -1,0 +1,39 @@
+namespace builtin
+
+// Ghidra's files for x86 with 32 bits and the compiler of Windows, inside the program. So hemo needs neither a folder nor an installed Ghidra.
+
+pub const LANGUAGE: str = "x86:LE:32:default"
+pub const COMPILER: str = "windows"
+
+priv struct File { name: str, sha256: str, base64: str }
+
+/// The bytes of one of the files, such as x86.sla.
+pub fn file(name: str) -> Vec<u8> fails { NotFound } {
+    let .Some(i) = FILES.find_index({ f => f.name == name }) else { fail NotFound {} }
+    std.enc.base64_decode_vec(std.bytes.of_str(FILES[i].base64.replace("\n", "")), .Standard) catch { std.Malformed { .. } => fail NotFound {} }
+}
+
+/// The names of all files.
+pub fn names() -> Vec<str> { [f.name.clone() for f in FILES] }
+
+/// The processor and the compiler, as `langs.Shelf` makes them from a folder. `files`, with their names, stand in place of the built-in ones.
+pub fn env(files: Vec<(str, Vec<u8>)> = []) -> ir.Env fails { ir.BadEnv } {
+    try {
+        let list = proto.read_languages(one(files, "x86.ldefs")?)?
+        let .Some(i) = list.find_index({ l => l.id == LANGUAGE }) else { fail NotFound {} }
+        let sla = one(files, list[i].sla)?
+        let env = ir.Env.load("$LANGUAGE:$COMPILER", list[i].cuts, sla, one(files, list[i].spec)?, one(files, list[i].compiler(COMPILER).spec)?)?
+        env.set_code(sla)?
+        langs.compile_snippets(mut env)?
+        env
+    } catch {
+        ir.BadEnv { why } => fail ir.BadEnv { why }
+        proto.Bad { why } => fail ir.BadEnv { why }
+        NotFound { .. } => fail ir.BadEnv { why: "a language file is missing or damaged" }
+    }
+}
+priv fn one(files: Vec<(str, Vec<u8>)>, name: str) -> Vec<u8> fails { NotFound } {
+    if files.is_empty() { return file(name)? }
+    let .Some(i) = files.find_index({ f => f.0 == name }) else { fail NotFound {} }
+    files[i].1.clone()
+}

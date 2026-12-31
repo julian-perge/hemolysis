@@ -1,0 +1,166 @@
+namespace dev
+
+priv const EXPORTED: [(str, str); 3] = [("relocs", "target/relocs.tsv"), ("delink-symbols", "target/symbols.tsv"), ("string-refs", "strings.tsv")]
+
+priv const EXPORT_SET: str = "export"
+
+priv const GAME_BASE: u64 = 0x10000
+
+pub struct NoJava { folder: str, log: str }
+
+priv fn no_java(at: Place) -> NoJava needs { Machine } fails { kit.Problem } {
+    let j = NoJava { folder: "${at.scratch}/java", log: "${at.scratch}/java-calls.txt" }
+    std.sys.Fs.make_dir_all("${j.folder}/bin") catch { e => fail broken(e) }
+    let done = kit.run.output_in([at.blood.clone(), "build", "dev.java.main", "--release", "-o", "${j.folder}/bin/java${ending()}"], at.set.root)?
+    if !(done.status is .Code(0)) { fail kit.problem("dev.java does not build:\n${done.stdout}${done.stderr}") }
+    j
+}
+
+pub fn NoJava.env(j: NoJava) -> Vec<(str, str)> needs { Machine } {
+    let separator = if std.os.target() is .Windows { ";" } else { ":" }
+    [
+        ("PATH", "${j.folder}/bin$separator${std.sys.Env.var_non_empty("PATH") ?? ""}")
+        ("JAVA_HOME", j.folder.clone())
+        ("HEMO_JAVA", "${j.folder}/bin/java${ending()}")
+        (java.LOG, j.log.clone())
+    ]
+}
+
+priv fn NoJava.calls(j: NoJava) -> u64 needs { Machine } { (std.sys.Fs.read_text(j.log) ?? "").lines().len() }
+
+pub fn NoJava.was_not_called(j: NoJava) -> bool needs { Machine } fails { kit.Problem } {
+    let calls = j.calls()
+    let _ = kit.run.Start { words: ["python3", "-c", "import subprocess; subprocess.run(['java', '-planted'], stderr=subprocess.DEVNULL)"], env: j.env() }.output()?
+    let is_found = j.calls() == calls + 1
+    kit.say("$calls calls of java. planted, ${if is_found { "found" } else { "NOT FOUND" }}: a program that calls java")?
+    calls == 0 && is_found
+}
+
+priv fn copy_inputs(at: Place, to: str) needs { Machine } fails { kit.Problem } {
+    kit.files.write("$to/default.xbe", kit.files.read("${at.set.reference.value}/default.xbe")?)?
+    kit.files.write("$to/symbols.txt", kit.files.read("${at.set.reference.value}/m0/symbols.txt")?)?
+    for name in ["library", "types", "xbsymdb"] { kit.files.write("$to/$name.tsv", kit.files.read("${at.set.root}/games/bustinout/$name.tsv")?)? }
+}
+
+priv fn with_own_facts(at: Place, inputs: str, java: NoJava) -> Hemo needs { Machine } {
+    let env = java.env()
+    env.append_move([
+        ("HEMO_GAME", "$inputs/default.xbe"), ("HEMO_SYMBOLS", "$inputs/symbols.txt"), ("HEMO_TABLES", inputs.clone()), ("HEMO_CACHE", "${at.scratch}/cache")
+        ("HEMO_REF", "$inputs/nowhere"), ("HEMO_GHIDRA", "$inputs/nowhere"), ("HEMO_PROCESSORS", ""), ("HEMO_FACTS", "")
+    ])
+    Hemo { program: tool(at, "hemo"), how: Manner { env }, folder: inputs.clone() }
+}
+
+priv fn compared_export(at: Place, table: str, file: str, list: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    kit.run.output_in([tool(at, "check"), "table", table.clone(), file.clone(), "--set", EXPORT_SET.clone(), "--reference", "${at.set.reference.value}/m0", "--differences", list.clone()], at.set.root)?
+}
+
+priv fn unlisted_rows(said: str) -> Vec<str> { [line["not listed: ".len()..].clone() for line in said.lines() if line.starts_with("not listed: ")] }
+
+priv struct WrongInput { what: str, file: str, old: str = "", new: str = "", at: u64 = 0, bytes: Vec<u8> = [], table: u64, rows: Vec<str> }
+
+priv fn wrong_inputs() -> Vec<WrongInput> {
+    [
+        WrongInput { what: "a lost relocation, because MOV EAX,[0x3dce94] is MOV EAX,0x1", file: "default.xbe", at: 0x11040, bytes: [0xb8, 1, 0, 0, 0], table: 0, rows: ["relocs/00011041 lost"] }
+        WrongInput { what: "a wrong target, because the instruction holds another address", file: "default.xbe", at: 0x11041, bytes: [0x98], table: 0, rows: ["relocs/00011041 target"] }
+        WrongInput { what: "a renamed label", file: "symbols.txt", old: "\tg_XapiMountedMUs\t", new: "\tg_XapiMountedMU\t", table: 1, rows: ["delink-symbols/0035B760 name"] }
+        WrongInput { what: "a function that does not begin", file: "symbols.txt", old: "0x000111C0\tfunction", new: "0x000111C0\tdata", table: 1, rows: ["delink-symbols/000111C0 function"] }
+    ]
+}
+
+priv fn sees_wrong_input(at: Place, java: NoJava, x: WrongInput) -> bool needs { Machine } fails { kit.Problem } {
+    let (inputs, out) = ("${at.scratch}/wrong", "${at.scratch}/wrong-build")
+    copy_inputs(at, inputs)?
+    if x.bytes.is_empty() {
+        let text = kit.files.read_text("$inputs/${x.file}")?
+        if text.split(x.old).len() != 2 { fail kit.problem("${x.file} does not have '${x.old}' once") }
+        kit.files.write("$inputs/${x.file}", std.bytes.of_str(text.replace(x.old, x.new)))?
+    } else {
+        let game = kit.files.read("$inputs/${x.file}")?.into_vec()
+        for i in 0..x.bytes.len() { game[x.at - GAME_BASE + i] = x.bytes[i] }
+        kit.files.write("$inputs/${x.file}", game)?
+    }
+    let _ = with_own_facts(at, inputs, java).lines(["export", out.clone()])?
+    let (table, file) = EXPORTED[x.table]
+    let rows = unlisted_rows(compared_export(at, table, "$out/$file", "${at.set.root}/docs/differences.tsv")?.stdout)
+    let is_found = x.rows.all({ want => rows.any({ row => row.starts_with(want) }) })
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: ${x.what}, ${rows.len()} rows such as ${rows.get_cloned(0) ?? "none"}")?
+    is_found
+}
+
+priv fn wrong_lines() -> Vec<(u64, Fault)> {
+    [
+        (0, Fault { what: "no relocation", table: "", address: "0001114D", change: no_row, row: "0001114D", says: "lost" })
+        (0, Fault { what: "wrong target", table: "", address: "000110A4", change: { cells => with_cell(cells, 4, "0035D1A4") }, row: "000110A4", says: "target" })
+        (1, Fault { what: "renamed label", table: "", address: "00010000", change: { cells => with_cell(cells, 3, "XBE") }, row: "00010000", says: "name" })
+        (2, Fault { what: "another text", table: "", address: "00011610", change: { cells => with_cell(cells, 2, "x") }, row: "00011610|", says: "" })
+    ]
+}
+
+priv fn sees_wrong_line(at: Place, build: str, which: u64, fault: Fault) -> bool needs { Machine } fails { kit.Problem } {
+    let (table, file) = EXPORTED[which]
+    let (before, planted) = (kit.files.read_text("$build/$file")?, "${at.scratch}/planted.tsv")
+    let after = with_fault(before, fault)
+    if after == before { fail kit.problem("$file has nothing to change at ${fault.address}") }
+    kit.files.write(planted, std.bytes.of_str(after))?
+    let done = compared_export(at, table, planted, "${at.set.root}/docs/differences.tsv")?
+    let rows = unlisted_rows(done.stdout)
+    let is_found = done.status is .Code(1) && !rows.is_empty() && rows.all({ row => row.starts_with("$table/${fault.row}") && row.contains(fault.says) })
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: ${fault.what} in $file, ${rows.get_cloned(0) ?? "no row"}")?
+    is_found
+}
+
+priv fn sees_wrong_reason(at: Place, why: Vec<str>) -> bool needs { Machine } fails { kit.Problem } {
+    let (list, planted) = (kit.files.read_text("${at.set.root}/docs/differences.tsv")?, "${at.scratch}/planted-list.tsv")
+    let lines = list.lines()
+    let rows = [i for i in 0..lines.len() if lines[i].starts_with("relocs\t") && lines[i].contains("\tfollows:references/")]
+    if rows.len() < 2 { fail kit.problem("no two relocations in the list follow from a reference") }
+    let (row, other) = (lines[rows[0]].split("\t"), lines[rows[rows.len() - 1]].split("\t"))
+    lines[rows[0]] = std.text.join(with_cell(row, 6, other[6]), "\t")
+    kit.files.write(planted, std.bytes.of_str("${std.text.join(lines, "\n")}\n"))?
+    let words = why.slice(0, why.len() - 1)
+    words.push(planted)
+    let done = kit.run.output_in(words, at.set.root)?
+    let is_found = done.status is .Code(1) && done.stdout.contains("the reason of relocs/${row[1]} ${row[3]} is '${row[6]}: ") && done.stdout.contains("NOT EQUAL: 1 of ")
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: a listed row that does not explain relocs/${row[1]}")?
+    is_found
+}
+
+priv fn exported(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo", "check"])?
+    let java = no_java(at)?
+    let (inputs, out, tables) = ("${at.scratch}/inputs", "${at.scratch}/build", "${at.scratch}/tables")
+    copy_inputs(at, inputs)?
+    let h = with_own_facts(at, inputs, java)
+    for what in ["new facts", "kept facts"] {
+        let start = std.sys.Clock.now()
+        let said = h.lines(["export", out.clone()])?
+        kit.say("hemo export with $what: ${std.text.fmt_f64_fixed((std.sys.Clock.now() - start).to_f64() / 1e9, 2)} s, ${said.len()} files")?
+    }
+    let refused = h.with("HEMO_FACTS", "$inputs/nowhere").asked(["export", "${at.scratch}/refused"])?
+    let good = refused.status is .Code(3) && !kit.path.is_there("${at.scratch}/refused")
+    kit.say("facts that lead nowhere are ${if good { "refused, and nothing is written" } else { "NOT refused" }}")?
+
+    let list = "${at.set.root}/docs/differences.tsv"
+    for (table, file) in EXPORTED {
+        let done = compared_export(at, table, "$out/$file", list)?
+        kit.say("${done.stdout}${done.stderr}".trim())?
+        good = done.status is .Code(0) && good
+    }
+
+    let tabled = kit.run.Start { words: [built(at, "fact_tables")?, "tables", "default.xbe", "symbols.txt", ".", tables.clone()], folder: inputs.clone(), env: h.how.env.clone() }.output()?
+    if !(tabled.status is .Code(0)) { fail kit.problem("fact_tables ended with ${tabled.status}: ${tabled.stderr.trim()}") }
+    kit.files.write("$tables/types.tsv", kit.files.read("${at.set.reference.value}/m0/types.tsv")?)?
+    let why: Vec<str> = [built(at, "delink_tables.why")?, tables, "${at.set.reference.value}/m0", "$inputs/default.xbe", out.clone(), list]
+    let reasons = kit.run.output_in(why, at.set.root)?
+    kit.say("${reasons.stdout}${reasons.stderr}".trim())?
+    good = reasons.status is .Code(0) && good
+
+    good = sees_wrong_reason(at, why)? && good
+    for (which, fault) in wrong_lines() { good = sees_wrong_line(at, out, which, fault)? && good }
+    for x in wrong_inputs() { good = sees_wrong_input(at, java, x)? && good }
+    good = java.was_not_called()? && good
+    if !good { return 1 }
+    kit.say("what hemo exports with nothing from Ghidra is the delinker's or listed, each reason holds, and ${wrong_lines().len() + wrong_inputs().len() + 2} planted errors are found")?
+    0
+}

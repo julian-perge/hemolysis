@@ -1,0 +1,772 @@
+address	kind	value	source
+0x0001258D	call	int (char *, char *, ..., int, int)	Variadic Function Signature Override
+0x00019D0D	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x00019D4F	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x00019D91	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x00019DD3	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x00019E15	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x00019E4D	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00019F31	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A051	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A093	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A0D5	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A1A1	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A1E3	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A225	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A2F1	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001A4C5	call	int (char *, char *, ..., uchar)	Variadic Function Signature Override
+0x0001A504	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0001A543	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0001A585	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0001A5F2	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0001A634	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0001A9D6	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0001AA23	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0001AA7C	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00026E0D	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00026E60	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00026EB3	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00026F06	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00026F59	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00026FAC	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00026FFF	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00027052	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x000270A5	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x000270F8	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x0002714B	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x0002719E	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x000271F1	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00027244	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x00027297	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x000272EA	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x0002733D	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x0004D756	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0004D7BC	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0004D828	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0004D86C	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0004D8F8	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0004D957	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0004D9F8	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0006F62B	call	int (char *, char *, ..., int, int)	Variadic Function Signature Override
+0x0006F894	call	int (char *, char *, ..., int, int)	Variadic Function Signature Override
+0x00077223	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000772A3	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0007736A	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0007A2E6	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0007A347	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0007A38D	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A3D0	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A413	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A459	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A49F	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A53F	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A582	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A5C5	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A608	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A64B	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A68E	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A6D1	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A714	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A75A	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A7A0	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A7E6	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A82F	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007A8A8	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0007AF39	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007AF54	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007AFA5	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007AFEB	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007B006	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007B057	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0007BD8A	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0007BDCE	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000911CC	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0009122B	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0009128A	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000912E9	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00091348	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000913A7	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00091406	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00091465	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000914E1	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0009259A	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00092602	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00092669	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000926D1	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00092739	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000927A0	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00092808	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096445	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000967C5	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0009684D	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096899	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096908	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000969A9	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096A87	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096BAB	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096C27	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096CA3	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096D1F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096D9B	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00096E17	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000970DB	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00097112	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0009716B	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000971AE	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00097246	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0009B0FE	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009B119	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009B169	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009B1AD	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009B1C8	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009B218	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009EF1D	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009EF38	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009EF85	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009EFCA	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009EFE5	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009F032	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009FF7E	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009FF9A	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0009FFBF	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0029	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0048	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A006A	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A00D2	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A00EE	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0110	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A017B	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A019A	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A01BC	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0226	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0245	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0267	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A02D2	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A02F1	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0313	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A0385	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A03A4	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A03E3	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A2027	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A2042	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A208E	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A20D2	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A20ED	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A213A	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A36DF	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A36FA	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A3762	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A4FEE	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A5009	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A506E	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A8494	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A84B1	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A84CE	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A8537	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000A8589	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB0B8	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB104	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB14A	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB190	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB1D6	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB254	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AB275	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AB2FE	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AB31F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AB36D	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB4EC	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AB614	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AB6D5	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000AB8AB	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000ABA5F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000ABD72	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000ABDA2	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000ABE24	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000ABE6E	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000ABE9B	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000ABF1C	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000ABF84	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AC00E	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AC047	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AC0B3	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000AC0EC	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000B38A6	call	int (char *, char *, ..., char *)	Variadic Function Signature Override
+0x000C94C2	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000C95DA	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000CA1C4	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000CA1FA	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000CA26E	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000CF25E	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000CF2EC	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000CF330	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000CF374	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000D37DD	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x000D37F1	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D3C8C	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x000D3CA0	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D3D5F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D3E0B	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x000D3E1F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D3FD5	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D5B52	call	int (char *, char *, ..., int, int)	Variadic Function Signature Override
+0x000D64CF	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000D76A4	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D80AA	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D8101	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D8227	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000D827F	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000D82DC	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000D87BB	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000D87E6	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000DCC49	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000DCFB9	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000DD064	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000DD0CB	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000DD10E	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000DD220	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000DF381	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000DF3AE	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000DF3D9	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000E5CB9	call	int (char *, char *, ..., int, int)	Variadic Function Signature Override
+0x000E5F22	call	int (char *, char *, ..., int, int)	Variadic Function Signature Override
+0x000F269F	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F26DD	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F277C	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F27BA	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F27F9	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000F33DE	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F33F9	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F3412	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F3458	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F3473	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000F348C	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x000FE95F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000FE99C	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000FE9C6	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000FE9EE	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000FEA18	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000FEA3A	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000FEA5C	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x000FEA7E	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0010165E	call	int (char *, char *, ..., ulong)	Variadic Function Signature Override
+0x001037FE	call	int (char *, char *, ..., uchar)	Variadic Function Signature Override
+0x001038B3	call	int (char *, char *, ..., ulong)	Variadic Function Signature Override
+0x00103923	call	int (char *, char *, ..., uchar)	Variadic Function Signature Override
+0x00103ACA	call	int (char *, char *, ..., uchar)	Variadic Function Signature Override
+0x00108526	call	int (char *, char *, ..., uint, uint)	Variadic Function Signature Override
+0x0010A966	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0010B0A1	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0010B14B	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0010FC6F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0010FCAB	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0010FCCA	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0010FD0F	call	int (char *, char *, ..., uint)	Variadic Function Signature Override
+0x001159DA	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00115A88	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00115B22	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00115BC8	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00138274	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x001382CF	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0013A554	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0013A5BF	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0014BB54	call	int (char *, char *, ..., char *)	Variadic Function Signature Override
+0x0014BD48	call	int (char *, char *, ..., char *)	Variadic Function Signature Override
+0x00156249	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00157FCD	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x00158026	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x0015806C	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x001580C0	call	int (char *, char *, ..., char *)	Variadic Function Signature Override
+0x00165962	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00165A0C	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x00165AA3	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0017F690	call	int (char *, char *, ..., uint)	Variadic Function Signature Override
+0x0017F6EC	call	int (char *, char *, ..., uint)	Variadic Function Signature Override
+0x0017FEE2	call	int (char *, char *, ..., uint, uint)	Variadic Function Signature Override
+0x001826F9	call	int (char *, char *, ..., char *)	Variadic Function Signature Override
+0x00182803	call	int (char *, char *, ..., char *, char *)	Variadic Function Signature Override
+0x00188B6E	call	int (char *, char *, ..., char *, uint)	Variadic Function Signature Override
+0x00188C19	call	int (char *, char *, ..., char *)	Variadic Function Signature Override
+0x0018912D	call	int (char *, char *, ..., char *)	Variadic Function Signature Override
+0x0018DBD7	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0018DC6F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x001949B5	call	int (char *, char *, ..., double)	Variadic Function Signature Override
+0x001949EE	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00194A2E	call	int (char *, char *, ..., uint)	Variadic Function Signature Override
+0x00194A6F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00194AAE	call	int (char *, char *, ..., long)	Variadic Function Signature Override
+0x00198A5E	call	int (__FILE *, wchar_t *, ..., int, int, int, int)	Variadic Function Signature Override
+0x001A4C0E	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x001A531F	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x001A53BF	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x001A94C2	call	int (char *, char *, ..., char *, char *, int)	Variadic Function Signature Override
+0x001B5997	call	int (char *, char *, ..., char *, char *, int)	Variadic Function Signature Override
+0x001BB84B	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x001BC2BF	call	int (char *, char *, ..., char *, int)	Variadic Function Signature Override
+0x001CF053	call	int (char *, char *, ..., char *, char *)	Variadic Function Signature Override
+0x001D66F5	call	int (char *, char *, ..., uint)	Variadic Function Signature Override
+0x001DB21F	call	int (char *, char *, ..., char *, char *, int, char *, char *)	Variadic Function Signature Override
+0x001DC77A	call	int (__FILE *, wchar_t *, ..., int, int)	Variadic Function Signature Override
+0x001DC79D	call	int (__FILE *, wchar_t *, ..., int, int)	Variadic Function Signature Override
+0x001DC7DE	call	int (__FILE *, wchar_t *, ..., int, int, int)	Variadic Function Signature Override
+0x001DC8BA	call	int (__FILE *, wchar_t *, ..., double, int, int)	Variadic Function Signature Override
+0x001E936E	call	int (char *, char *, ..., uint, int, int)	Variadic Function Signature Override
+0x001E93BF	call	int (char *, char *, ..., uint)	Variadic Function Signature Override
+0x001F307C	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x001F30DD	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x001F8DC7	call	int (char *, char *, ..., char *, char *, int)	Variadic Function Signature Override
+0x001FC5C7	call	int (char *, char *, ..., char *, char *, int)	Variadic Function Signature Override
+0x0021DF00	name	_memmove	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x0021DF00	signature	void * __cdecl (void * __dest, void * __src, size_t __n)	generic_clib.gdt
+0x0021DF00	comment	Library Function - Single Match\n _memmove\n\nLibraries: Visual Studio 2003 Debug, Visual Studio 2003 Release	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x0021E23D	name	_atol	Visual Studio 2003 Release
+0x0021E23D	signature	long __cdecl (char * __nptr)	generic_clib.gdt
+0x0021E23D	comment	Library Function - Single Match\n _atol\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E330	name	_strchr	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x0021E330	signature	char * __cdecl (char * __s, int __c)	generic_clib.gdt
+0x0021E330	comment	Library Function - Single Match\n _strchr\n\nLibraries: Visual Studio 2003 Debug, Visual Studio 2003 Release	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x0021E3EE	name	?_JumpToContinuation@@YGXPAXPAUEHRegistrationNode@@@Z	Visual Studio 2003 Release
+0x0021E3EE	comment	Library Function - Single Match\n ?_JumpToContinuation@@YGXPAXPAUEHRegistrationNode@@@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E41E	name	?_CallMemberFunction0@@YGXPAX0@Z	Visual Studio 2003 Release
+0x0021E41E	comment	Library Function - Single Match\n ?_CallMemberFunction0@@YGXPAX0@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E425	name	FID_conflict:?_CallMemberFunction1@@YGXPAX00@Z	Visual Studio 2003 Release
+0x0021E425	name	?_CallMemberFunction1@@YGXPAX00@Z	Visual Studio 2003 Release
+0x0021E425	name	?_CallMemberFunction2@@YGXPAX00H@Z	Visual Studio 2003 Release
+0x0021E425	comment	Library Function - Multiple Matches With Different Base Names\n ?_CallMemberFunction1@@YGXPAX00@Z\n ?_CallMemberFunction2@@YGXPAX00H@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E42C	name	FID_conflict:?_CallMemberFunction1@@YGXPAX00@Z	Visual Studio 2003 Release
+0x0021E42C	name	?_CallMemberFunction1@@YGXPAX00@Z	Visual Studio 2003 Release
+0x0021E42C	name	?_CallMemberFunction2@@YGXPAX00H@Z	Visual Studio 2003 Release
+0x0021E42C	comment	Library Function - Multiple Matches With Different Base Names\n ?_CallMemberFunction1@@YGXPAX00@Z\n ?_CallMemberFunction2@@YGXPAX00H@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E433	name	?_UnwindNestedFrames@@YGXPAUEHRegistrationNode@@PAUEHExceptionRecord@@@Z	Visual Studio 2003 Release
+0x0021E433	comment	Library Function - Single Match\n ?_UnwindNestedFrames@@YGXPAUEHRegistrationNode@@PAUEHExceptionRecord@@@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E485	name	___CxxFrameHandler	Visual Studio 2003 Release
+0x0021E485	comment	Library Function - Single Match\n ___CxxFrameHandler\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E510	name	?_CallSETranslator@@YAHPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAX2PBU_s_FuncInfo@@H1@Z	Visual Studio 2003 Release
+0x0021E510	comment	Library Function - Single Match\n ?_CallSETranslator@@YAHPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAX2PBU_s_FuncInfo@@H1@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E5D7	name	?TranslatorGuardHandler@@YA?AW4_EXCEPTION_DISPOSITION@@PAUEHExceptionRecord@@PAUTranslatorGuardRN@@PAX2@Z	Visual Studio 2003 Release
+0x0021E5D7	comment	Library Function - Single Match\n ?TranslatorGuardHandler@@YA?AW4_EXCEPTION_DISPOSITION@@PAUEHExceptionRecord@@PAUTranslatorGuardRN@@PAX2@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E689	name	?_GetRangeOfTrysToCheck@@YAPBU_s_TryBlockMapEntry@@PBU_s_FuncInfo@@HHPAI1@Z	Visual Studio 2003 Release
+0x0021E689	comment	Library Function - Single Match\n ?_GetRangeOfTrysToCheck@@YAPBU_s_TryBlockMapEntry@@PBU_s_FuncInfo@@HHPAI1@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E74C	name	?_FindAndUnlinkFrame@@YAXPAUFrameInfo@@@Z	Visual Studio 2003 Release
+0x0021E74C	comment	Library Function - Single Match\n ?_FindAndUnlinkFrame@@YAXPAUFrameInfo@@@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E798	name	?_CallCatchBlock2@@YAPAXPAUEHRegistrationNode@@PBU_s_FuncInfo@@PAXHK@Z	Visual Studio 2003 Release
+0x0021E798	comment	Library Function - Single Match\n ?_CallCatchBlock2@@YAPAXPAUEHRegistrationNode@@PBU_s_FuncInfo@@PAXHK@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E7F4	name	__global_unwind2	Visual Studio
+0x0021E7F4	comment	Library Function - Single Match\n __global_unwind2\n\nLibrary: Visual Studio	Visual Studio
+0x0021E836	name	__local_unwind2	Visual Studio 2003 Release
+0x0021E836	comment	Library Function - Single Match\n __local_unwind2\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E8C1	name	__NLG_Notify1	Visual Studio 2017 Debug, Visual Studio 2017 Release, Visual Studio 2019 Debug, Visual Studio 2019 Release
+0x0021E8C1	comment	Library Function - Single Match\n __NLG_Notify1\n\nLibraries: Visual Studio 2017 Debug, Visual Studio 2017 Release, Visual Studio 2019 Debug, Visual Studio 2019 Release	Visual Studio 2017 Debug, Visual Studio 2017 Release, Visual Studio 2019 Debug, Visual Studio 2019 Release
+0x0021E8E2	name	_sprintf	Visual Studio 2003 Release
+0x0021E8E2	signature	int __cdecl (char * __s, char * __format, ...)	generic_clib.gdt
+0x0021E8E2	comment	Library Function - Single Match\n _sprintf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021E99B	fixup	security_check_cookie	x86win.cspec, Call-Fixup Installer
+0x0021E9E2	name	__onexit_lk	Visual Studio 2003 Release
+0x0021E9E2	comment	Library Function - Single Match\n __onexit_lk\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EA62	name	___onexitinit	Visual Studio 2003 Release
+0x0021EA62	comment	Library Function - Single Match\n ___onexitinit\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EA8A	name	__onexit	Visual Studio 2003 Release
+0x0021EA8A	comment	Library Function - Single Match\n __onexit\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EAC2	name	_atexit	Visual Studio 2003 Release
+0x0021EAC2	signature	int __cdecl (__func * __func)	generic_clib.gdt
+0x0021EAC2	comment	Library Function - Single Match\n _atexit\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EBB1	name	?__ArrayUnwind@@YGXPAXIHP6EX0@Z@Z	Visual Studio 2003 Release
+0x0021EBB1	comment	Library Function - Single Match\n ?__ArrayUnwind@@YGXPAXIHP6EX0@Z@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EC0F	name	??_M@YGXPAXIHP6EX0@Z@Z	Visual Studio 2003 Release
+0x0021EC0F	comment	Library Function - Single Match\n ??_M@YGXPAXIHP6EX0@Z@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EC6F	name	??_L@YGXPAXIHP6EX0@Z1@Z	Visual Studio 2003 Release
+0x0021EC6F	comment	Library Function - Single Match\n ??_L@YGXPAXIHP6EX0@Z1@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021ECDE	name	_rand	Visual Studio 2003 Release, Visual Studio 2005 Release, Visual Studio 2008 Release
+0x0021ECDE	signature	int (void)	generic_clib.gdt
+0x0021ECDE	comment	Library Function - Single Match\n _rand\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release, Visual Studio 2008 Release	Visual Studio 2003 Release, Visual Studio 2005 Release, Visual Studio 2008 Release
+0x0021ED00	name	_wcscat	Visual Studio 2003 Release
+0x0021ED00	signature	wchar_t * __cdecl (wchar_t * __dest, wchar_t * __src)	generic_clib.gdt
+0x0021ED00	comment	Library Function - Single Match\n _wcscat\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021ED46	name	_wcsncpy	Visual Studio 2003 Release
+0x0021ED46	signature	wchar_t * __cdecl (wchar_t * __dest, wchar_t * __src, size_t __n)	generic_clib.gdt
+0x0021ED46	comment	Library Function - Single Match\n _wcsncpy\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EDC0	name	_strncpy	Visual Studio 2003 Release
+0x0021EDC0	signature	char * __cdecl (char * __dest, char * __src, size_t __n)	generic_clib.gdt
+0x0021EDC0	comment	Library Function - Single Match\n _strncpy\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EF20	name	_strncmp	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x0021EF20	signature	int __cdecl (char * __s1, char * __s2, size_t __n)	generic_clib.gdt
+0x0021EF20	comment	Library Function - Single Match\n _strncmp\n\nLibraries: Visual Studio 2003 Debug, Visual Studio 2003 Release	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x0021EF59	name	__fclose_lk	Visual Studio 2003 Release
+0x0021EF59	comment	Library Function - Single Match\n __fclose_lk\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EFA5	name	_fclose	Visual Studio 2003 Release
+0x0021EFA5	signature	int __cdecl (FILE * __stream)	generic_clib.gdt
+0x0021EFA5	comment	Library Function - Single Match\n _fclose\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021EFF6	name	_fgets	Visual Studio 2003 Release
+0x0021EFF6	signature	char * __cdecl (char * __s, int __n, FILE * __stream)	generic_clib.gdt
+0x0021EFF6	comment	Library Function - Single Match\n _fgets\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F07C	name	__fsopen	Visual Studio 2003 Release
+0x0021F07C	comment	Library Function - Single Match\n __fsopen\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F110	name	_shortsort	Visual Studio 2003 Release
+0x0021F110	comment	Library Function - Single Match\n _shortsort\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F180	name	_qsort	Visual Studio 2003 Release
+0x0021F180	signature	void __cdecl (void * __base, size_t __nmemb, size_t __size, __compar_fn_t __compar)	generic_clib.gdt
+0x0021F180	comment	Library Function - Single Match\n _qsort\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F4C9	name	_isalpha	Visual Studio 2003 Release
+0x0021F4C9	signature	int __cdecl (int)	generic_clib.gdt
+0x0021F4C9	comment	Library Function - Single Match\n _isalpha\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F549	name	_isdigit	Visual Studio 2003 Release
+0x0021F549	signature	int __cdecl (int)	generic_clib.gdt
+0x0021F549	comment	Library Function - Single Match\n _isdigit\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F5A0	name	_isspace	Visual Studio 2003 Release
+0x0021F5A0	signature	int __cdecl (int)	generic_clib.gdt
+0x0021F5A0	comment	Library Function - Single Match\n _isspace\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F5F2	name	_isalnum	Visual Studio 2003 Release
+0x0021F5F2	signature	int __cdecl (int)	generic_clib.gdt
+0x0021F5F2	comment	Library Function - Single Match\n _isalnum\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F64E	name	_isgraph	Visual Studio 2003 Release
+0x0021F64E	signature	int __cdecl (int)	generic_clib.gdt
+0x0021F64E	comment	Library Function - Single Match\n _isgraph\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F75D	name	_wcscmp	Visual Studio 2003 Release
+0x0021F75D	signature	int __cdecl (wchar_t * __s1, wchar_t * __s2)	generic_clib.gdt
+0x0021F75D	comment	Library Function - Single Match\n _wcscmp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F78F	name	_wcsncmp	Visual Studio 2003 Release
+0x0021F78F	signature	int __cdecl (wchar_t * __s1, wchar_t * __s2, size_t __n)	generic_clib.gdt
+0x0021F78F	comment	Library Function - Single Match\n _wcsncmp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F801	name	__nh_malloc	Visual Studio 2003 Release
+0x0021F801	comment	Library Function - Single Match\n __nh_malloc\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F82D	name	_malloc	Visual Studio 2003 Release
+0x0021F82D	signature	void * __cdecl (size_t __size)	generic_clib.gdt
+0x0021F82D	comment	Library Function - Single Match\n _malloc\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F840	name	__allshl	Visual Studio
+0x0021F840	comment	Library Function - Single Match\n __allshl\n\nLibrary: Visual Studio	Visual Studio
+0x0021F913	name	_wcschr	Visual Studio 2003 Release
+0x0021F913	signature	wchar_t * __cdecl (wchar_t * __wcs, wchar_t __wc)	generic_clib.gdt
+0x0021F913	comment	Library Function - Single Match\n _wcschr\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021F935	name	__floor_default	Visual Studio 2003 Release
+0x0021F935	comment	Library Function - Single Match\n __floor_default\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021FA10	name	_strncat	Visual Studio
+0x0021FA10	signature	char * __cdecl (char * __dest, char * __src, size_t __n)	generic_clib.gdt
+0x0021FA10	comment	Library Function - Single Match\n _strncat\n\nLibrary: Visual Studio	Visual Studio
+0x0021FB45	name	_wcsstr	Visual Studio 2003 Release
+0x0021FB45	signature	wchar_t * __cdecl (wchar_t * __haystack, wchar_t * __needle)	generic_clib.gdt
+0x0021FB45	comment	Library Function - Single Match\n _wcsstr\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021FBA3	name	FID_conflict:_fwprintf	Visual Studio 2003 Release
+0x0021FBA3	name	_fprintf	Visual Studio 2003 Release
+0x0021FBA3	name	_fwprintf	Visual Studio 2003 Release
+0x0021FBA3	signature	int __cdecl (__FILE * __stream, wchar_t * __format, ...)	generic_clib.gdt
+0x0021FBA3	comment	Library Function - Multiple Matches With Different Base Names\n _fprintf\n _fwprintf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021FCF0	name	__allmul	Visual Studio
+0x0021FCF0	comment	Library Function - Single Match\n __allmul\n\nLibrary: Visual Studio	Visual Studio
+0x0021FD24	name	FID_conflict:?swprintf@@YAHPA_WIPB_WZZ	Visual Studio 2003 Release
+0x0021FD24	name	?swprintf@@YAHPA_WIPB_WZZ	Visual Studio 2003 Release
+0x0021FD24	name	__snwprintf	Visual Studio 2003 Release
+0x0021FD24	comment	Library Function - Multiple Matches With Different Base Names\n ?swprintf@@YAHPA_WIPB_WZZ\n __snwprintf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021FD94	name	__SEH_prolog	Visual Studio
+0x0021FD94	fixup	SEH_prolog	x86win.cspec, Call-Fixup Installer
+0x0021FD94	comment	Library Function - Single Match\n __SEH_prolog\n\nLibrary: Visual Studio	Visual Studio
+0x0021FDCF	name	__SEH_epilog	Visual Studio
+0x0021FDCF	fixup	EH_epilog3	x86win.cspec, Call-Fixup Installer
+0x0021FDCF	comment	Library Function - Single Match\n __SEH_epilog\n\nLibrary: Visual Studio	Visual Studio
+0x0021FED5	name	__stricmp	Visual Studio 2003 Release
+0x0021FED5	comment	Library Function - Single Match\n __stricmp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021FF18	name	__snprintf	Visual Studio 2003 Release
+0x0021FF18	comment	Library Function - Single Match\n __snprintf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021FF6F	name	__strnicmp	Visual Studio 2003 Release
+0x0021FF6F	comment	Library Function - Single Match\n __strnicmp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0021FFD0	name	__aulldiv	Visual Studio
+0x0021FFD0	comment	Library Function - Single Match\n __aulldiv\n\nLibrary: Visual Studio	Visual Studio
+0x00220040	name	__alldiv	Visual Studio
+0x00220040	comment	Library Function - Single Match\n __alldiv\n\nLibrary: Visual Studio	Visual Studio
+0x002200EA	name	__wcsicmp	Visual Studio 2003 Release
+0x002200EA	comment	Library Function - Single Match\n __wcsicmp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002201AC	name	_asctime	Visual Studio 2003 Release
+0x002201AC	signature	char * __cdecl (tm * __tp)	generic_clib.gdt
+0x002201AC	comment	Library Function - Single Match\n _asctime\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002202B7	name	__make_time_t	Visual Studio 2003 Release
+0x002202B7	comment	Library Function - Single Match\n __make_time_t\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00220477	name	_mktime	Visual Studio 2003 Release
+0x00220477	signature	time_t __cdecl (tm * __tp)	generic_clib.gdt
+0x00220477	comment	Library Function - Single Match\n _mktime\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00220670	name	_strstr	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x00220670	signature	char * __cdecl (char * __haystack, char * __needle)	generic_clib.gdt
+0x00220670	comment	Library Function - Single Match\n _strstr\n\nLibraries: Visual Studio 2003 Debug, Visual Studio 2003 Release	Visual Studio 2003 Debug, Visual Studio 2003 Release
+0x002207D4	name	_vsprintf	Visual Studio 2003 Release
+0x002207D4	signature	int __cdecl (char * __s, char * __format, __gnuc_va_list __arg)	generic_clib.gdt
+0x002207D4	comment	Library Function - Single Match\n _vsprintf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00220927	name	__ceil_default	Visual Studio 2003 Release
+0x00220927	comment	Library Function - Single Match\n __ceil_default\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00220C20	name	_strrchr	Visual Studio
+0x00220C20	signature	char * __cdecl (char * __s, int __c)	generic_clib.gdt
+0x00220C20	comment	Library Function - Single Match\n _strrchr\n\nLibrary: Visual Studio	Visual Studio
+0x00220D45	name	FID_conflict:_fread	Visual Studio 2003 Release
+0x00220D45	name	_fread	Visual Studio 2003 Release
+0x00220D45	name	_fwrite	Visual Studio 2003 Release
+0x00220D45	signature	size_t __cdecl (void * __ptr, size_t __size, size_t __n, FILE * __s)	generic_clib.gdt
+0x00220D45	comment	Library Function - Multiple Matches With Different Base Names\n _fread\n _fwrite\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00220D91	name	__fseek_lk	Visual Studio 2003 Release
+0x00220D91	comment	Library Function - Single Match\n __fseek_lk\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00220E20	name	_fseek	Visual Studio 2003 Release
+0x00220E20	signature	int __cdecl (FILE * __stream, long __off, int __whence)	generic_clib.gdt
+0x00220E20	comment	Library Function - Single Match\n _fseek\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00220FCC	name	__ftell_lk	Visual Studio 2003 Release
+0x00220FCC	comment	Library Function - Single Match\n __ftell_lk\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00221371	name	__forcdecpt	Visual Studio 2003 Release
+0x00221371	comment	Library Function - Single Match\n __forcdecpt\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022142E	name	__fassign	Visual Studio 2003 Release
+0x0022142E	comment	Library Function - Single Match\n __fassign\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022171C	name	__cfltcvt	Visual Studio 2003 Release
+0x0022171C	comment	Library Function - Single Match\n __cfltcvt\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022183F	name	___FrameUnwindToState	Visual Studio 2003 Release
+0x0022183F	comment	Library Function - Single Match\n ___FrameUnwindToState\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00221933	name	___DestructExceptionObject	Visual Studio 2003 Release
+0x00221933	comment	Library Function - Single Match\n ___DestructExceptionObject\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00221978	name	?AdjustPointer@@YAPAXPAXABUPMD@@@Z	Visual Studio 2003 Release
+0x00221978	comment	Library Function - Single Match\n ?AdjustPointer@@YAPAXPAXABUPMD@@@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00221D06	name	?BuildCatchObject@@YAXPAUEHExceptionRecord@@PAXPBU_s_HandlerType@@PBU_s_CatchableType@@@Z	Visual Studio 2003 Release
+0x00221D06	comment	Library Function - Single Match\n ?BuildCatchObject@@YAXPAUEHExceptionRecord@@PAXPBU_s_HandlerType@@PBU_s_CatchableType@@@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00221F94	name	?CatchIt@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PAXPBU_s_FuncInfo@@PBU_s_HandlerType@@PBU_s_CatchableType@@PBU_s_TryBlockMapEntry@@H1E@Z	Visual Studio 2003 Release
+0x00221F94	comment	Library Function - Single Match\n ?CatchIt@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PAXPBU_s_FuncInfo@@PBU_s_HandlerType@@PBU_s_CatchableType@@PBU_s_TryBlockMapEntry@@H1E@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00221FFB	name	?FindHandlerForForeignException@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PAXPBU_s_FuncInfo@@HH1@Z	Visual Studio 2003 Release
+0x00221FFB	comment	Library Function - Single Match\n ?FindHandlerForForeignException@@YAXPAUEHExceptionRecord@@PAUEHRegistrationNode@@PAU_CONTEXT@@PAXPBU_s_FuncInfo@@HH1@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00222298	name	___InternalCxxFrameHandler	Visual Studio 2003 Release
+0x00222298	comment	Library Function - Single Match\n ___InternalCxxFrameHandler\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002225D7	name	?_inconsistency@@YAXXZ	Visual Studio 2003 Release
+0x002225D7	comment	Library Function - Single Match\n ?_inconsistency@@YAXXZ\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00222610	name	__CallSettingFrame@12	Visual Studio 2003 Release
+0x00222610	comment	Library Function - Single Match\n __CallSettingFrame@12\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022265C	name	__flsbuf	Visual Studio 2003 Release
+0x0022265C	comment	Library Function - Single Match\n __flsbuf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00222775	name	_write_char	Visual Studio 2003 Release
+0x00222775	comment	Library Function - Single Match\n _write_char\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002227A8	name	_write_multi_char	Visual Studio 2003 Release, Visual Studio 2005 Release, Visual Studio 2008 Release, Visual Studio 2010 Release
+0x002227A8	comment	Library Function - Single Match\n _write_multi_char\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release, Visual Studio 2008 Release, Visual Studio 2010 Release	Visual Studio 2003 Release, Visual Studio 2005 Release, Visual Studio 2008 Release, Visual Studio 2010 Release
+0x002227CC	name	_write_string	Visual Studio 2003 Release
+0x002227CC	comment	Library Function - Single Match\n _write_string\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002230FD	noreturn	-	Non-Returning Functions - Discovered
+0x00223394	name	__trandisp1	Visual Studio
+0x00223394	comment	Library Function - Single Match\n __trandisp1\n\nLibrary: Visual Studio	Visual Studio
+0x002233FB	name	__trandisp2	Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008
+0x002233FB	comment	Library Function - Single Match\n __trandisp2\n\nLibraries: Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008	Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008
+0x00223577	name	__startOneArgErrorHandling	Visual Studio
+0x00223577	comment	Library Function - Single Match\n __startOneArgErrorHandling\n\nLibrary: Visual Studio	Visual Studio
+0x002235F9	name	__fload_withFB	Visual Studio
+0x002235F9	comment	Library Function - Single Match\n __fload_withFB\n\nLibrary: Visual Studio	Visual Studio
+0x0022365F	name	__math_exit	Visual Studio
+0x0022365F	comment	Library Function - Single Match\n __math_exit\n\nLibrary: Visual Studio	Visual Studio
+0x00223780	name	__hextodec	Visual Studio 2003 Release
+0x00223780	comment	Library Function - Single Match\n __hextodec\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002237B2	name	__inc	Visual Studio 2003 Release
+0x002237B2	comment	Library Function - Single Match\n __inc\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002243F0	name	__close	Visual Studio 2003 Release
+0x002243F0	comment	Library Function - Single Match\n __close\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022448B	name	__freebuf	Visual Studio 2003 Release
+0x0022448B	comment	Library Function - Single Match\n __freebuf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002244B6	name	__flush	Visual Studio 2003 Release
+0x002244B6	comment	Library Function - Single Match\n __flush\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224513	name	__fflush_lk	Visual Studio 2003 Release
+0x00224513	comment	Library Function - Single Match\n __fflush_lk\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224541	name	_flsall	Visual Studio 2003 Release
+0x00224541	comment	Library Function - Single Match\n _flsall\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224666	name	__flushall	Visual Studio 2003 Release
+0x00224666	comment	Library Function - Single Match\n __flushall\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224732	name	__lock_file	Visual Studio 2003 Release
+0x00224732	comment	Library Function - Single Match\n __lock_file\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224761	name	__lock_file2	Visual Studio 2003 Release
+0x00224761	comment	Library Function - Single Match\n __lock_file2\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224784	name	__unlock_file	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x00224784	comment	Library Function - Single Match\n __unlock_file\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002247B3	name	__unlock_file2	Visual Studio 2003 Release
+0x002247B3	comment	Library Function - Single Match\n __unlock_file2\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002247D6	name	__filbuf	Visual Studio 2003 Release
+0x002247D6	comment	Library Function - Single Match\n __filbuf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002248B7	name	__openfile	Visual Studio 2003 Release
+0x002248B7	comment	Library Function - Single Match\n __openfile\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224A31	name	__dosmaperr	Visual Studio 2003 Release
+0x00224A31	comment	Library Function - Single Match\n __dosmaperr\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224AA4	name	__getstream	Visual Studio 2003 Release
+0x00224AA4	comment	Library Function - Single Match\n __getstream\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224C15	name	__callnewh	Visual Studio 2003 Release
+0x00224C15	comment	Library Function - Single Match\n __callnewh\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00224CB5	name	__mtinitlocks	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x00224CB5	comment	Library Function - Single Match\n __mtinitlocks\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x00224D4D	name	__mtinitlocknum	Visual Studio 2003 Release
+0x00224D4D	comment	Library Function - Single Match\n __mtinitlocknum\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002252AC	name	FID_conflict:__set_errno_from_matherr	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002252AC	name	__set_errno	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002252AC	name	__set_errno_from_matherr	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002252AC	comment	Library Function - Multiple Matches With Different Base Names\n __set_errno\n __set_errno_from_matherr\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002252F4	name	__errcode	Visual Studio 2003 Release
+0x002252F4	comment	Library Function - Single Match\n __errcode\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00225321	name	__umatherr	Visual Studio 2003 Release
+0x00225321	comment	Library Function - Single Match\n __umatherr\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002253BF	name	__handle_qnan1	Visual Studio 2003 Release
+0x002253BF	comment	Library Function - Single Match\n __handle_qnan1\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00225412	name	__handle_qnan2	Visual Studio 2003 Release
+0x00225412	comment	Library Function - Single Match\n __handle_qnan2\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002255C2	name	__frnd	Visual Studio 2003 Release
+0x002255C2	comment	Library Function - Single Match\n __frnd\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002255D3	name	__set_exp	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002255D3	comment	Library Function - Single Match\n __set_exp\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x0022563C	name	__set_bexp	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x0022563C	comment	Library Function - Single Match\n __set_bexp\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x00225661	name	__sptype	Visual Studio 2003 Release
+0x00225661	comment	Library Function - Single Match\n __sptype\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00225787	name	__ctrlfp	Visual Studio 2003 Release
+0x00225787	comment	Library Function - Single Match\n __ctrlfp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00225801	name	__stbuf	Visual Studio 2003 Release
+0x00225801	comment	Library Function - Single Match\n __stbuf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00225889	name	__ftbuf	Visual Studio 2003 Release
+0x00225889	comment	Library Function - Single Match\n __ftbuf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002258B3	name	_write_char	Visual Studio 2003 Release
+0x002258B3	comment	Library Function - Single Match\n _write_char\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002258D8	name	_write_multi_char	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002258D8	comment	Library Function - Single Match\n _write_multi_char\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002258FD	name	_write_string	Visual Studio 2003 Release
+0x002258FD	comment	Library Function - Single Match\n _write_string\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00226120	name	___ascii_stricmp	Visual Studio 2003 Release
+0x00226120	comment	Library Function - Single Match\n ___ascii_stricmp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00226170	name	___ascii_strnicmp	Visual Studio 2003 Release
+0x00226170	comment	Library Function - Single Match\n ___ascii_strnicmp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00226218	name	__cintrindisp2	Visual Studio
+0x00226218	comment	Library Function - Single Match\n __cintrindisp2\n\nLibrary: Visual Studio	Visual Studio
+0x00226256	name	__cintrindisp1	Visual Studio
+0x00226256	comment	Library Function - Single Match\n __cintrindisp1\n\nLibrary: Visual Studio	Visual Studio
+0x00226293	name	__ctrandisp2	Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008
+0x00226293	comment	Library Function - Single Match\n __ctrandisp2\n\nLibraries: Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008	Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008
+0x00226429	name	__ctrandisp1	Visual Studio
+0x00226429	comment	Library Function - Single Match\n __ctrandisp1\n\nLibrary: Visual Studio	Visual Studio
+0x0022645C	name	__fload	Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008
+0x0022645C	comment	Library Function - Single Match\n __fload\n\nLibraries: Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008	Visual Studio 1998, Visual Studio 2003, Visual Studio 2005, Visual Studio 2008
+0x00226498	name	_gmtime	Visual Studio 2003 Release
+0x00226498	signature	tm * __cdecl (time_t * __timer)	generic_clib.gdt
+0x00226498	comment	Library Function - Single Match\n _gmtime\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022659F	name	_localtime	Visual Studio 2003 Release
+0x0022659F	signature	tm * __cdecl (time_t * __timer)	generic_clib.gdt
+0x0022659F	comment	Library Function - Single Match\n _localtime\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002267F7	name	_cvtdate	Visual Studio 2003 Release
+0x002267F7	comment	Library Function - Single Match\n _cvtdate\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002269AF	name	__isindst_lk	Visual Studio 2003 Release
+0x002269AF	comment	Library Function - Single Match\n __isindst_lk\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00226B36	name	___tzset	Visual Studio 2003 Release
+0x00226B36	comment	Library Function - Single Match\n ___tzset\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00226BB7	name	__isindst	Visual Studio 2003 Release
+0x00226BB7	comment	Library Function - Single Match\n __isindst\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022717D	name	__read	Visual Studio 2003 Release
+0x0022717D	comment	Library Function - Single Match\n __read\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022729A	name	__lseek	Visual Studio 2003 Release
+0x0022729A	comment	Library Function - Single Match\n __lseek\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002274D0	name	__write	Visual Studio 2003 Release
+0x002274D0	comment	Library Function - Single Match\n __write\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022767A	name	___updatetmbcinfo	Visual Studio 2003 Release
+0x0022767A	comment	Library Function - Single Match\n ___updatetmbcinfo\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227951	name	__mbsnbcpy	Visual Studio 2003 Release
+0x00227951	comment	Library Function - Single Match\n __mbsnbcpy\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002279E4	name	__ZeroTail	Visual Studio 2003 Release
+0x002279E4	comment	Library Function - Single Match\n __ZeroTail\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227A16	name	__IncMan	Visual Studio 2003 Release
+0x00227A16	comment	Library Function - Single Match\n __IncMan\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227A63	name	__RoundMan	Visual Studio 2003 Release
+0x00227A63	comment	Library Function - Single Match\n __RoundMan\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227AD5	name	__CopyMan	Visual Studio 2003 Release
+0x00227AD5	comment	Library Function - Single Match\n __CopyMan\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227AFC	name	__IsZeroMan	Visual Studio 2003 Release
+0x00227AFC	comment	Library Function - Single Match\n __IsZeroMan\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227B15	name	__ShrMan	Visual Studio 2003 Release
+0x00227B15	comment	Library Function - Single Match\n __ShrMan\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227B90	name	__ld12cvt	Visual Studio 2003 Release
+0x00227B90	comment	Library Function - Single Match\n __ld12cvt\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227CE8	name	FID_conflict:__ld12tod	Visual Studio 2003 Release
+0x00227CE8	name	__ld12tod	Visual Studio 2003 Release
+0x00227CE8	name	__ld12tof	Visual Studio 2003 Release
+0x00227CE8	comment	Library Function - Multiple Matches With Different Base Names\n __ld12tod\n __ld12tof\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227CFE	name	FID_conflict:__ld12tod	Visual Studio 2003 Release
+0x00227CFE	name	__ld12tod	Visual Studio 2003 Release
+0x00227CFE	name	__ld12tof	Visual Studio 2003 Release
+0x00227CFE	comment	Library Function - Multiple Matches With Different Base Names\n __ld12tod\n __ld12tof\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227D14	name	__ld12told	Visual Studio 2003 Release
+0x00227D14	comment	Library Function - Single Match\n __ld12told\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227E97	name	___dtold	Visual Studio 2003 Release
+0x00227E97	comment	Library Function - Single Match\n ___dtold\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00227FEA	name	__abstract_cw	Visual Studio 2003 Release
+0x00227FEA	comment	Library Function - Single Match\n __abstract_cw\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022807C	name	__hw_cw	Visual Studio 2003 Release
+0x0022807C	comment	Library Function - Single Match\n __hw_cw\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00228164	name	__control87	Visual Studio 2003 Release
+0x00228164	comment	Library Function - Single Match\n __control87\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00228196	name	__controlfp	Visual Studio 2003 Release
+0x00228196	comment	Library Function - Single Match\n __controlfp\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002284FF	name	__getbuf	Visual Studio 2003 Release
+0x002284FF	comment	Library Function - Single Match\n __getbuf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00228543	name	__isatty	Visual Studio 2003 Release
+0x00228543	comment	Library Function - Single Match\n __isatty\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002285A0	name	__aulldvrm	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002285A0	comment	Library Function - Single Match\n __aulldvrm\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x00228712	name	FID_conflict:_ungetc	Visual Studio 2003 Release
+0x00228712	name	__ungetc_lk	Visual Studio 2003 Release
+0x00228712	name	_ungetc	Visual Studio 2003 Release
+0x00228712	signature	int __cdecl (int __c, FILE * __stream)	generic_clib.gdt
+0x00228712	comment	Library Function - Multiple Matches With Different Base Names\n __ungetc_lk\n _ungetc\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00228889	name	__get_osfhandle	Visual Studio 2003 Release
+0x00228889	comment	Library Function - Single Match\n __get_osfhandle\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002288CA	name	__lock_fhandle	Visual Studio 2003 Release
+0x002288CA	comment	Library Function - Single Match\n __lock_fhandle\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022896A	name	__unlock_fhandle	Visual Studio 2003 Release
+0x0022896A	comment	Library Function - Single Match\n __unlock_fhandle\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022898C	name	__alloc_osfhnd	Visual Studio 2003 Release
+0x0022898C	comment	Library Function - Single Match\n __alloc_osfhnd\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00228FC9	name	__sopen	Visual Studio 2003 Release
+0x00228FC9	comment	Library Function - Single Match\n __sopen\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00229704	name	__copysign	Visual Studio 2003 Release, Visual Studio 2019 Release
+0x00229704	signature	double __cdecl (double __x, double __y)	generic_clib.gdt
+0x00229704	comment	Library Function - Single Match\n __copysign\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2019 Release	Visual Studio 2003 Release, Visual Studio 2019 Release
+0x00229725	name	__chgsign	Visual Studio 2003 Release, Visual Studio 2019 Release
+0x00229725	comment	Library Function - Single Match\n __chgsign\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2019 Release	Visual Studio 2003 Release, Visual Studio 2019 Release
+0x00229B1A	name	__fpclass	Visual Studio 2003 Release
+0x00229B1A	comment	Library Function - Single Match\n __fpclass\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00229CF5	name	___addl	Visual Studio 2003 Release
+0x00229CF5	comment	Library Function - Single Match\n ___addl\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00229D16	name	___add_12	Visual Studio 2003 Release
+0x00229D16	comment	Library Function - Single Match\n ___add_12\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00229D74	name	___shl_12	Visual Studio 2003 Release
+0x00229D74	comment	Library Function - Single Match\n ___shl_12\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00229DA2	name	___shr_12	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x00229DA2	comment	Library Function - Single Match\n ___shr_12\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x0022A87D	name	__flswbuf	Visual Studio 2003 Release
+0x0022A87D	comment	Library Function - Single Match\n __flswbuf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0022AB4F	name	__setmode_lk	Visual Studio 2003 Release
+0x0022AB4F	comment	Library Function - Single Match\n __setmode_lk\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002322B0	name	__aullshr	Visual Studio
+0x002322B0	comment	Library Function - Single Match\n __aullshr\n\nLibrary: Visual Studio	Visual Studio
+0x002322D0	name	__aullrem	Visual Studio
+0x002322D0	comment	Library Function - Single Match\n __aullrem\n\nLibrary: Visual Studio	Visual Studio
+0x00232345	name	_vswprintf	Visual Studio 2003 Release
+0x00232345	signature	int __cdecl (wchar_t * __s, size_t __n, wchar_t * __format, __gnuc_va_list __arg)	generic_clib.gdt
+0x00232345	comment	Library Function - Single Match\n _vswprintf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002323E3	name	__vsnprintf	Visual Studio 2003 Release
+0x002323E3	comment	Library Function - Single Match\n __vsnprintf\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x00232440	name	__allshr	Visual Studio
+0x00232440	comment	Library Function - Single Match\n __allshr\n\nLibrary: Visual Studio	Visual Studio
+0x00232483	name	??1type_info@@UAE@XZ	Visual Studio 2003 Release
+0x00232483	comment	Library Function - Single Match\n ??1type_info@@UAE@XZ\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002324C9	name	??_Gtype_info@@UAEPAXI@Z	Visual Studio 2003 Release
+0x002324C9	comment	Library Function - Single Match\n ??_Gtype_info@@UAEPAXI@Z\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002325B6	name	_xtoa	Visual Studio 2003 Release
+0x002325B6	comment	Library Function - Single Match\n _xtoa\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x002325F4	name	__itoa	Visual Studio 2003 Release
+0x002325F4	comment	Library Function - Single Match\n __itoa\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0023261E	name	__ltoa	Visual Studio 2003 Release
+0x0023261E	comment	Library Function - Single Match\n __ltoa\n\nLibrary: Visual Studio 2003 Release	Visual Studio 2003 Release
+0x0023265F	name	FID_conflict:@x64toa@20	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x0023265F	name	@x64toa@20	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x0023265F	name	_x64toa@20	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x0023265F	comment	Library Function - Multiple Matches With Different Base Names\n @x64toa@20\n _x64toa@20\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002326CC	name	__i64toa	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002326CC	comment	Library Function - Single Match\n __i64toa\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002326FD	name	__ui64toa	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x002326FD	comment	Library Function - Single Match\n __ui64toa\n\nLibraries: Visual Studio 2003 Release, Visual Studio 2005 Release	Visual Studio 2003 Release, Visual Studio 2005 Release
+0x00255D56	call	int (char *, char *, ..., char *, char *)	Variadic Function Signature Override
+0x00255E60	noreturn	-	Non-Returning Functions - Discovered
+0x00267226	call	int (char *, char *, ..., char *, uint)	Variadic Function Signature Override
+0x00267999	noreturn	-	Non-Returning Functions - Discovered
+0x0026DB55	name	?assign@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAEAAV12@PBD@Z	Visual Studio 2005 Debug, Visual Studio 2005 Release, Visual Studio 2008 Release
+0x0026DB55	comment	Library Function - Single Match\n ?assign@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAEAAV12@PBD@Z\n\nLibraries: Visual Studio 2005 Debug, Visual Studio 2005 Release, Visual Studio 2008 Release	Visual Studio 2005 Debug, Visual Studio 2005 Release, Visual Studio 2008 Release
+0x00271802	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x0027E118	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x00280106	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x002834BF	call	int (char *, char *, ..., char *, int, char *)	Variadic Function Signature Override
+0x00285910	call	int (char *, char *, ..., int)	Variadic Function Signature Override
+0x002DB518	call	int (char *, char *, ..., uint)	Variadic Function Signature Override

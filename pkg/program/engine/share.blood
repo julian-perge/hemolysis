@@ -1,0 +1,43 @@
+namespace program.engine
+
+// The same question about many functions. Several threads share the work, each with an engine of its own. A trap in the engine ends the process, so ask through
+// `answers` (worker.blood) when the others must go on.
+
+/// The tables of these functions, or why the engine could not read one.
+pub fn tables_of(env: ir.Env, image: Vec<Section>, p: program.Program, functions: Vec<u64>) -> Vec<(u64, Result<Vec<JumpTable>, str>)> needs { std.tasks.Tasks } fails { Failed } {
+    let found: Map<u64, Result<Vec<JumpTable>, str>> = Map.new()
+    for part in std.tasks.par_map(shares(p, functions), { mine => some_tables(env, image, p, mine) }) { match part { .Ok(all) => for x in all { found.insert(x.0, x.1.clone()) }, .Err(why) => fail Failed { why: why.clone() } } }
+    [(at, found.lookup(at) ?? .Ok([])) for at in functions]
+}
+priv fn some_tables(env: ir.Env, image: Vec<Section>, p: program.Program, functions: Vec<u64>) -> Result<Vec<(u64, Result<Vec<JumpTable>, str>)>, str> {
+    let e = Engine.with_all(env.clone(), image, p.clone()) catch { Failed { why } => return .Err(why.clone()) }
+    .Ok([(at, match try e.jump_tables(at) { .Ok(all) => .Ok(all.clone()), .Err(x) => .Err(x.why.clone()) }) for at in functions])
+}
+
+/// The C of these functions.
+pub fn c_of(env: ir.Env, image: Vec<Section>, p: program.Program, functions: Vec<u64>) -> Vec<(u64, Answer)> needs { std.tasks.Tasks } fails { Failed } {
+    let found: Map<u64, Answer> = Map.new()
+    for part in std.tasks.par_map(shares(p, functions), { mine => some_c(env, image, p, mine) }) { match part { .Ok(all) => for x in all { found.insert(x.0, x.1.clone()) }, .Err(why) => fail Failed { why: why.clone() } } }
+    [(at, found.lookup(at) ?? .Failed("nobody asked")) for at in functions]
+}
+priv fn some_c(env: ir.Env, image: Vec<Section>, p: program.Program, functions: Vec<u64>) -> Result<Vec<(u64, Answer)>, str> {
+    let e = Engine.with_all(env.clone(), image, p.clone()) catch { Failed { why } => return .Err(why.clone()) }
+    .Ok([(at, match try e.c(at) { .Ok(text) => .C(text.clone()), .Err(x) => .Failed(x.why.clone()) }) for at in functions])
+}
+
+/// The functions for each engine. They are dealt out from the largest on, so that each engine gets as much work as the others.
+priv fn shares(p: program.Program, functions: Vec<u64>) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let order = [(size(p, at), at) for at in functions]
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let n = std.num.min(std.num.min(std.tasks.Tasks.width(), MOST), (functions.len() + FEWEST - 1) / FEWEST)
+    [[order[i].1 for i in 0..order.len() if i % n == k] for k in 0..n]
+}
+/// So many engines at most. More are no faster, because the threads wait for memory.
+priv const MOST: u64 = 16
+/// An engine takes as long to make as the tables of so many functions.
+priv const FEWEST: u64 = 8
+priv fn size(p: program.Program, at: u64) -> u64 {
+    let n: u64 = 0
+    if p.function_at(at) is .Some(i) { for s in p.functions[i].body { n += s.last - s.first + 1 } }
+    n
+}

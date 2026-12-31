@@ -1,0 +1,190 @@
+namespace check
+
+/// One difference: a row or C text that only one side has, or one column that is not equal.
+pub struct Found {
+    pub key: str
+    pub what: str
+    /// Both values as docs/differences.tsv holds them, and below where they stand in full.
+    /// Several answers for one function stand in no one place, so there `b` is empty.
+    pub reference: str
+    pub ours: str
+    pub a: Span
+    pub b: Span
+}
+
+@derive(Copy)
+pub struct Counts { pub rows: u64 = 0, pub equal: u64 = 0, pub lost: u64 = 0, pub extra: u64 = 0, pub changed: u64 = 0 }
+
+pub struct Comparison { pub counts: Counts, pub found: Vec<Found> }
+
+@derive(Copy, Eq)
+pub enum Rows { All, Inside, Outside }
+
+pub struct Condition { pub column: u64, pub value: Vec<u8> }
+
+/// The part of a table that a run compares.
+pub struct Scope {
+    pub rows: Rows
+    /// First and last address of each range of the function bodies, sorted.
+    pub bodies: Vec<(u64, u64)>
+    pub conditions: Vec<Condition>
+    /// The compared columns behind the key.
+    pub columns: Vec<u64>
+}
+
+priv fn address(d: [u8]) -> Option<u64> {
+    if d.len() != 8 { return .None }
+    let v: u64 = 0
+    for b in d {
+        let digit: u8 = match b {
+            c if c >= '0' && c <= '9' => c - '0',
+            c if c >= 'a' && c <= 'f' => c - 'a' + 10,
+            c if c >= 'A' && c <= 'F' => c - 'A' + 10,
+            _ => return .None,
+        }
+        v = v * 16 + digit.to_u64()
+    }
+    .Some(v)
+}
+
+pub fn bodies_of(functions: Table) -> Vec<(u64, u64)> fails { Stop } {
+    let column = layout_of("functions")?.column("body")?
+    let ranges: Vec<(u64, u64)> = []
+    for r in functions.rows {
+        for part in std.text.from_utf8_lossy(functions.cell(r, column)).split(",") {
+            if part.is_empty() { continue }
+            let ends = part.split("-")
+            if ends.len() == 2 && address(ends[0]) is .Some(a) {
+                if address(ends[1]) is .Some(b) {
+                    ranges.push((a, b))
+                    continue
+                }
+            }
+            fail broken(functions.path, r.line, "'$part' is no range of addresses")
+        }
+    }
+    ranges.sort_by { x, y => x.0.cmp(y.0) }
+    ranges
+}
+
+priv fn Scope.holds_address(s: Scope, at: u64) -> bool {
+    let (low, high) = (0u64, s.bodies.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if s.bodies[middle].0 <= at { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && at <= s.bodies[low - 1].1
+}
+
+/// Whether the row with this cell of its address column is in the compared part. An empty cell stands for a row without an address.
+priv fn Scope.takes(s: Scope, cell: [u8]) -> Option<bool> {
+    if s.rows == Rows.All { return .Some(true) }
+    let inside = false
+    if !cell.is_empty() && !cell.starts_with("EXTERNAL:") {
+        let .Some(at) = address(cell) else { return .None }
+        inside = s.holds_address(at)
+    }
+    .Some(inside == (s.rows == Rows.Inside))
+}
+
+priv fn Scope.has_place(s: Scope, l: Layout, t: Table, r: Row) -> bool fails { Stop } {
+    let column = l.address ?? 0
+    let cell: [u8] = if r.addressed { t.cell(r, column) } else { "" }
+    s.takes(cell) ?? fail broken(t.path, r.line, "'${excerpt(cell, 0)}' is no address of 8 hex digits")
+}
+
+priv fn Scope.meets_conditions(s: Scope, t: Table, r: Row) -> bool {
+    for c in s.conditions { if !std.bytes.eq(t.cell(r, c.column), c.value) { return false } }
+    true
+}
+
+/// Whether a listed difference belongs to the part that this run compares. Its row may be on neither side now.
+pub fn Scope.has_listed(s: Scope, l: Layout, reference: Table, d: Listed) -> bool fails { Stop } {
+    if l.columns.find_index({ c => c == d.what }) is .Some(c) { if !s.columns.contains(c) { return false } }
+    let cells = split_cells(d.key)
+    if d.what != "extra" {
+        let .Some(row) = reference.find(std.bytes.of_str(std.text.join(cells, "\t"))) else { return true }
+        return s.meets_conditions(reference, row) && s.has_place(l, reference, row)?
+    }
+    for c in split_cells(d.ours) { cells.push(c.clone()) }
+    for c in s.conditions {
+        let cell = if c.column < cells.len() { cells[c.column].clone() } else { "" }
+        if cell != short(c.value) && cell != key_cell(c.value) { return false }
+    }
+    let column = l.address ?? 0
+    let addressed = if l.shape(cells[0]) is .Some(shape) { shape.addressed && column < cells.len() } else { false }
+    let cell: str = if addressed { cells[column].clone() } else { "" }
+    s.takes(cell) ?? fail broken("docs/differences.tsv", d.line, "'$cell' is no address of 8 hex digits")
+}
+
+/// Whether a difference is still the one that is listed. Of a row that only one side has, only the compared columns count.
+pub fn Scope.is_same(s: Scope, l: Layout, now: Found, listed: Listed) -> bool {
+    if now.reference == listed.reference && now.ours == listed.ours { return true }
+    if now.what != "lost" && now.what != "extra" { return false }
+    let lost = now.what == "lost"
+    let a = split_cells(if lost { now.reference.clone() } else { now.ours.clone() })
+    let b = split_cells(if lost { listed.reference.clone() } else { listed.ours.clone() })
+    if a.len() != b.len() || s.columns.len() == l.columns.len() - l.key { return false }
+    for c in s.columns {
+        let i = c - l.key
+        if i < a.len() && a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn compare_tables(l: Layout, reference: Table, ours: Table, s: Scope) -> Comparison fails { Stop } {
+    let n = Counts {}
+    let found: Vec<Found> = []
+    let (i, j) = (0u64, 0u64)
+    while i < reference.rows.len() || j < ours.rows.len() {
+        let order: Ordering = if i == reference.rows.len() { .Greater } else {
+            if j == ours.rows.len() { .Less } else { std.bytes.cmp(reference.key(reference.rows[i]), ours.key(ours.rows[j])) }
+        }
+        match order {
+            .Less => {
+                let r = reference.rows[i]
+                i += 1
+                if !s.meets_conditions(reference, r) || !s.has_place(l, reference, r)? { continue }
+                n.rows += 1
+                n.lost += 1
+                found.push(Found {
+                    key: reference.key_text(r), what: "lost", reference: reference.rest_text(r), ours: "",
+                    a: Span { start: r.start, end: r.end }, b: Span { start: 0, end: 0 },
+                })
+            }
+            .Greater => {
+                let r = ours.rows[j]
+                j += 1
+                if !s.meets_conditions(ours, r) || !s.has_place(l, ours, r)? { continue }
+                n.extra += 1
+                found.push(Found {
+                    key: ours.key_text(r), what: "extra", reference: "", ours: ours.rest_text(r),
+                    a: Span { start: 0, end: 0 }, b: Span { start: r.start, end: r.end },
+                })
+            }
+            .Equal => {
+                let (x, y) = (reference.rows[i], ours.rows[j])
+                i += 1
+                j += 1
+                if !s.meets_conditions(reference, x) && !s.meets_conditions(ours, y) { continue }
+                if !s.has_place(l, reference, x)? { continue }
+                n.rows += 1
+                if reference.bytes(x) == ours.bytes(y) {
+                    n.equal += 1
+                    continue
+                }
+                let before = found.len()
+                for c in s.columns {
+                    let (p, q) = (reference.cell(x, c), ours.cell(y, c))
+                    if p == q { continue }
+                    found.push(Found {
+                        key: reference.key_text(x), what: l.columns[c].clone(), reference: short(p), ours: short(q),
+                        a: reference.span(x, c), b: ours.span(y, c),
+                    })
+                }
+                if found.len() > before { n.changed += 1 } else { n.equal += 1 }
+            }
+        }
+    }
+    Comparison { counts: n, found }
+}

@@ -1,0 +1,56 @@
+namespace dev
+
+/// What the steps use of the computer.
+priv bundle Machine = { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, kit.run.Terminal.Live, memory.Machine, std.sys.Net.Live }
+
+/// Where a step runs.
+priv struct Place {
+    set: settings.Settings
+    /// A folder of its own, which goes when the step has ended.
+    scratch: str
+    blood: str
+}
+
+/// A program that `dev build` makes.
+priv fn tool(at: Place, name: str) -> str { "${at.set.root}/tools/bin/$name${ending()}" }
+
+/// The compiler.
+priv fn blood_path() -> str needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let .Some(blood) = kit.compiler.path(kit.path.home(), std.os.target() is .Windows) else { fail kit.problem("no blood on PATH, nor where its installer puts it") }
+    blood
+}
+
+/// Runs a program in the checkout, and its output is that of the step.
+priv fn run_here(at: Place, program: str, more: Vec<str>) -> u8 needs { kit.run.Terminal } fails { kit.Problem } {
+    let words: Vec<str> = [program.clone()]
+    for word in more { words.push(word.clone()) }
+    kit.run.attached_in(words, at.set.root)?
+}
+
+/// A release build of one of our programs, in the scratch folder.
+priv fn built(at: Place, name: str) -> str needs { std.sys.Process } fails { kit.Problem } {
+    let out = "${at.scratch}/$name${ending()}"
+    let done = kit.run.output_in([at.blood.clone(), "build", "$name.main", "--release", "-o", out.clone()], at.set.root)?
+    if !(done.status is .Code(0)) { fail kit.problem("$name does not build:\n${done.stdout}${done.stderr}") }
+    out
+}
+
+priv fn broken(e: std.sys.IoError) -> kit.Problem { kit.problem("${e.path}: ${e.kind.message()}") }
+
+/// A program, what it reads on stdin, and the file for what it writes.
+priv struct Filter { words: Vec<str>, stdin: str = "", out: str, env: Vec<(str, str)> = [], folder: str = "" }
+
+/// Runs it to its end. Its output goes through no text, so every byte stays. Its errors are those of the step.
+priv fn run_filter(f: Filter) -> std.sys.Exit needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let command = kit.run.command(f.words, f.folder)
+    command.env = .Some(kit.run.environment(f.env))
+    let streams = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: f.out.clone(), append: false }, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, streams) catch { std.sys.IoError { kind, .. } => fail kit.problem("cannot start ${f.words[0]}: ${kind.message()}") }
+    // A program that ends before it has read all is judged by its exit code.
+    if (try child.write_all(std.bytes.of_str(f.stdin))) is .Err(e) && !(e.kind is .BrokenPipe) {
+        std.sys.IoChild.abort(move child)
+        fail broken(e)
+    }
+    child.close_stdin()
+    std.sys.IoChild.wait(move child) catch { e => fail broken(e) }
+}

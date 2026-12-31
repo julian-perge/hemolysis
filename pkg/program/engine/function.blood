@@ -1,0 +1,175 @@
+namespace program.engine
+
+// What a function says about itself: its variables and its prototype, and for the function at work also calls, flows, comments and names of places.
+
+/// The passes of the decompiler with the facts about the function, whose position is the answer.
+priv fn analyze(mut e: Engine, at: u64) -> u64 fails { Failed } {
+    let .Some(i) = e.facts.function_at(at) else { fail Failed { why: "no function begins at ${hex(at)}" } }
+    try {
+        e.d.begin(e.env, at)?
+        tell(mut e.d.fd.now, e.env, e.facts, e.facts.functions[i])?
+        e.d.analyze(e.env)?
+    } catch { Failed { why } | ir.Lowlevel { why } => fail Failed { why } }
+    i
+}
+
+/// `Decompiler.run` with the facts about the function.
+priv fn run(mut e: Engine, at: u64) fails { Failed } {
+    let i = analyze(mut e, at)?
+    print(mut e, i)?
+}
+
+/// Print the C of the function at position `i`, which the passes have just gone over.
+priv fn print(mut e: Engine, i: u64) fails { Failed } {
+    e.d.printer.out.out.clear()
+    try {
+        // The original asks for comments when it prints the C, and for names of places too.
+        for c in e.facts.functions[i].comments {
+            let kind: u32 = match c.place { .EndOfLine => 1, .Before => 2, .After => 4, .Header => 8 }
+            let _ = e.d.fd.now.add_comment(kind, ir.Addr { space: e.env.arch.machine.code, offset: c.at }, c.text)
+        }
+        name_places(mut e.d.fd.now, e.env, e.facts.places)?
+        e.d.printer.function(e.d.fd.now, e.env)?
+    } catch { ir.Lowlevel { why } | symbols.Bad { why } => fail Failed { why } }
+}
+
+priv fn tell(mut fd: ir.Fd, env: ir.Env, p: program.Program, x: program.Function) fails { Failed } {
+    let work = std.mem.replace(mut fd.storage, proto.Work.new(env.arch))
+    let joins = std.mem.replace(mut work.joins, proto.Joins.new())
+    let f = std.mem.replace(mut fd.types, types.Factory.new(types.Arch {}))
+    let m = Maker { f: move f, c: conventions(env.arch, move work), j: move joins }
+    let bad: Option<str> = .None
+    tell_parts(mut fd, env.arch, mut m, x) catch { symbols.Bad { why } | types.Bad { why } | proto.Bad { why } => { bad = .Some(why.clone()) } }
+    fd.types = move m.f
+    fd.storage = move m.c.work
+    fd.storage.joins = move m.j
+    if bad is .Some(why) { fail Failed { why: why.clone() } }
+    fd.reset_local_window(env)
+    fd.set_effects(env)
+    // All flows of the program: that of a thunk goes on in the body of another function.
+    for w in p.flows {
+        let kind: ir.FlowKind = match w.1 { .Branch => .Branch, .Call => .Call, .CallReturn => .CallReturn, .Return => .Return }
+        fd.overrides.flow.push(ir.FlowOverride { at: ir.Addr { space: fd.addr.space, offset: w.0 }, kind })
+    }
+}
+priv fn tell_parts(mut fd: ir.Fd, a: proto.Arch, mut m: Maker, x: program.Function) fails { symbols.Bad, types.Bad, proto.Bad } {
+    let s = fd.syms.local_scope()
+    variables(mut fd.syms, fd.base, a, mut m, s, x, true)?
+    fd.syms.collect_names(fd.base, m.f)
+    fd.syms.pull_params(fd.base, m.f, s, mut fd.proto)
+    prototype(a, mut m, x, mut fd.proto)?
+    for i in 0..fd.proto.ins.len() {
+        if !fd.proto.ins[i].has(proto.IS_THIS) { continue }
+        let y = fd.syms.category_symbol(fd.base, s, symbols.cat.PARAMETER, i.to_i32())
+        if y != ir.NONE { fd.syms.set_this(fd.base, y, true) }
+    }
+    for c in x.calls {
+        let p = proto.Func.new(a, mut m.f, a.default_model)
+        call(a, mut m, c.1, mut p)?
+        fd.overrides.put_proto(ir.Addr { space: a.machine.code, offset: c.0 }, p, ir.Store { kind: .Internal })
+    }
+}
+
+/// ScopeInternal::decode: the parameters as symbols of a function's scope, and for the function itself its other variables.
+priv fn variables(mut t: symbols.Table, base: symbols.Table, a: proto.Arch, mut m: Maker, s: u32, x: program.Function, own: bool) fails { symbols.Bad, types.Bad, proto.Bad } {
+    t.set_ranges(base, s, symbols.Ranges {})
+    for i in 0..x.params.len() {
+        let p = x.params[i]
+        let named = if own || p.name != "param_${i + 1}" { symbols.flag.NAMELOCK } else { 0 }
+        let new = symbols.Symbol { kind: .Plain, scope: s, ty: type_of(mut m, p.ty)?, flags: symbols.flag.TYPELOCK | named, show: symbols.show.ISOLATE, category: symbols.cat.PARAMETER, cat_index: i.to_u32() }
+        let at = place(a, mut m.j, p.at)?
+        let _ = symbol(mut t, base, a, m, new, p.name, at)?
+    }
+    if own { for v in x.locals {
+        let new = symbols.Symbol { kind: .Plain, scope: s, ty: type_of(mut m, v.ty)?, flags: symbols.flag.NAMELOCK }
+        let at = place(a, mut m.j, v.at)?
+        let _ = symbol(mut t, base, a, m, new, v.name, at)?
+    } }
+    t.mend_categories(base, s)
+}
+
+priv fn place(a: proto.Arch, mut j: proto.Joins, s: program.Storage) -> proto.Addr fails { proto.Bad } {
+    match s {
+        .Nowhere => proto.Addr {},
+        .Stack { offset, .. } => proto.Addr { space: a.machine.stack, offset: offset.to_u32().to_u64() },
+        .Register { offset, .. } => proto.Addr { space: registers(a), offset: offset.to_u64() },
+        .Part { offset, held, size } => j.add(a.machine, [proto.Loc { space: registers(a), offset: offset.to_u64(), size: held }], size)?.addr(),
+    }
+}
+priv fn registers(a: proto.Arch) -> u32 {
+    for i in 0..a.machine.spaces.len() { if a.machine.spaces[i].name == "register" { return i.to_u32() } }
+    ir.NONE
+}
+
+/// FuncProto::decode for a function whose parameters `p` has already.
+priv fn prototype(a: proto.Arch, mut m: Maker, x: program.Function, mut p: proto.Func) fails { types.Bad, proto.Bad } {
+    let ins = std.mem.take(mut p.ins)
+    p.flags = (if x.convention is .Some(_) { proto.MODEL_LOCK } else { 0 }) | (if x.varargs { proto.DOTDOTDOT } else { 0 })
+        | (if x.takes_nothing { proto.VOID_INPUT_LOCK } else { 0 }) | (if x.no_return { proto.NO_RETURN } else { 0 })
+    settle_model(a, mut p, model_name(x.convention), x.purge)
+    if x.returns is .Some(r) {
+        let at = place(a, mut m.j, r.at)?
+        p.set_output(m.f, proto.Place { at, ty: type_of(mut m, r.ty)? })
+        p.out.lock_type(true)
+        p.flags |= proto.MODEL_LOCK
+    } else { p.clear_output(mut m.f); p.out.lock_type(false) }
+    if x.takes_nothing { p.flags |= proto.MODEL_LOCK }
+    p.ins = move ins
+    if x.fixup is .Some(name) { p.set_inject(a.inject_named(.CallFixup, name)); p.flags |= proto.IS_INLINE }
+    finish(a, mut p)
+}
+/// The same for one call, whose parameters get the places that the convention gives them.
+priv fn call(a: proto.Arch, mut m: Maker, s: program.Signature, mut p: proto.Func) fails { types.Bad, proto.Bad } {
+    p.flags = proto.MODEL_LOCK
+    settle_model(a, mut p, "unknown", .None)
+    let w = proto.Pieces { model: p.model, out: type_of(mut m, s.returns)?, ins: [], names: [], varargs: if s.fixed is .Some(n) { n.to_i32() } else { -1 } }
+    for x in s.params { w.ins.push(type_of(mut m, x.1)?); w.names.push(x.0.clone()) }
+    let res: Vec<proto.Place> = []
+    a.models[p.model].assign(a.machine, mut m.f, mut m.c.work, w, true, mut res) catch { proto.Unassigned { why, .. } => fail proto.Bad { why }, _ => ? }
+    let k: u64 = 0
+    for i in 0..res.len() {
+        if i == 0 { p.set_output(m.f, proto.Place { at: res[0].at, ty: res[0].ty }); p.out.lock_type(res[0].at.space != ir.NONE); continue }
+        if res[i].flags & proto.HIDDEN_RETURN != 0 { p.set_input(m.f, i - 1, "rethidden", res[i]); p.ins[i - 1].lock_type(true); continue }
+        p.set_input(m.f, i - 1, w.names[k], proto.Place { at: res[i].at, ty: res[i].ty, flags: if w.names[k].is_empty() { 0 } else { proto.NAME_LOCK } })
+        p.ins[i - 1].lock_type(true)
+        k += 1
+    }
+    finish(a, mut p)
+}
+priv fn settle_model(a: proto.Arch, mut p: proto.Func, convention: str, purge: Option<i32>) {
+    p.inject = -1
+    p.set_model(a, a.model(convention))
+    p.extrapop = if purge is .Some(n) { n + program.RETURN_ADDRESS } else { proto.EXTRAPOP_UNKNOWN }
+}
+priv fn finish(a: proto.Arch, mut p: proto.Func) {
+    if p.input_locked() { p.flags |= proto.MODEL_LOCK }
+    if p.extrapop == proto.EXTRAPOP_UNKNOWN { p.resolve_extrapop(a) }
+    if !a.models[p.model].has_this { return }
+    let i: u64 = if p.ins.len() > 0 && p.ins[0].has(proto.HIDDEN_RETURN) { 1 } else { 0 }
+    if i < p.ins.len() { p.ins[i].flags |= proto.IS_THIS }
+}
+
+/// The names of the places that `print` asks for.
+priv fn places_of<R: Records>(e: Engine, records: R) -> Vec<(u64, str)> fails { Failed } {
+    let fd: view ir.Fd = e.d.fd.now
+    let out: Vec<(u64, str)> = []
+    for part in fd.blocks[fd.flow].parts {
+        let at = fd.get_entry_addr(part)
+        if at.space == fd.addr.space && records.place(at.offset)? is .Some(name) { out.push((at.offset, name.clone())) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Names of places that a goto can lead to: where blocks begin, also outside the function's own body.
+priv fn name_places(mut fd: ir.Fd, env: ir.Env, places: Vec<(u64, str)>) fails { symbols.Bad } {
+    let joins = proto.Joins.new()
+    let top = fd.base.global_scope()
+    for i in 0..fd.blocks[fd.flow].parts.len() {
+        let at = fd.get_entry_addr(fd.blocks[fd.flow].parts[i])
+        if at.space != fd.addr.space { continue }
+        let k = program.position(places.len(), at.offset) { n => places[n].0 }
+        if k == places.len() || places[k].0 != at.offset || fd.syms.find_label(fd.base, top, at.to_proto()) != ir.NONE { continue }
+        let _ = fd.syms.add_label(fd.base, env.arch, joins, mut fd.types, top, at.to_proto(), places[k].1)?
+    }
+}

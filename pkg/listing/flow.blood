@@ -1,0 +1,112 @@
+namespace listing
+
+// Where the program can go on after an instruction. Ported from SleighInstructionPrototype.walkTemplates, convertFlowFlags and gatherFlows.
+
+/// The flow types of Ghidra that an instruction can have.
+@derive(Copy, Eq, bind.Pack)
+pub enum FlowKind {
+    FallThrough, Jump, ConditionalJump, ComputedJump, ConditionalComputedJump, Call, ConditionalCall, ComputedCall, ConditionalComputedCall
+    /// A return, or an instruction that never goes on.
+    Terminator
+    ConditionalTerminator, JumpTerminator, CallTerminator, ComputedCallTerminator
+    /// A mix that Ghidra has no type for.
+    Invalid
+}
+
+/// The name in Ghidra's RefType.
+pub fn FlowKind.name(k: FlowKind) -> str {
+    match k {
+        .FallThrough => "FALL_THROUGH", .Jump => "UNCONDITIONAL_JUMP", .ConditionalJump => "CONDITIONAL_JUMP", .ComputedJump => "COMPUTED_JUMP",
+        .ConditionalComputedJump => "CONDITIONAL_COMPUTED_JUMP", .Call => "UNCONDITIONAL_CALL", .ConditionalCall => "CONDITIONAL_CALL",
+        .ComputedCall => "COMPUTED_CALL", .ConditionalComputedCall => "CONDITIONAL_COMPUTED_CALL", .Terminator => "TERMINATOR",
+        .ConditionalTerminator => "CONDITIONAL_TERMINATOR", .JumpTerminator => "JUMP_TERMINATOR", .CallTerminator => "CALL_TERMINATOR",
+        .ComputedCallTerminator => "COMPUTED_CALL_TERMINATOR", .Invalid => "INVALID",
+    }
+}
+
+/// Whether the instruction behind this one can come next.
+pub fn FlowKind.falls(k: FlowKind) -> bool { !(k is .Jump | .ComputedJump | .Terminator | .JumpTerminator | .CallTerminator | .ComputedCallTerminator) }
+
+pub fn FlowKind.is_call(k: FlowKind) -> bool {
+    k is .Call | .ConditionalCall | .ComputedCall | .ConditionalComputedCall | .CallTerminator | .ComputedCallTerminator
+}
+pub fn FlowKind.is_jump(k: FlowKind) -> bool { k is .Jump | .ConditionalJump | .ComputedJump | .ConditionalComputedJump | .JumpTerminator }
+
+priv const RETURN: u32 = 1
+priv const CALL_IND: u32 = 2
+priv const JUMP_IND: u32 = 4
+priv const CALL: u32 = 8
+priv const JUMP: u32 = 16
+priv const STOP: u32 = 32
+/// A branch to the end of the instruction.
+priv const TO_END: u32 = 64
+priv const LABEL: u32 = 128
+
+priv const KINDS: [(u32, FlowKind); 27] = [
+    (0, .FallThrough),
+    (TO_END, .FallThrough),
+    (JUMP, .ConditionalJump),
+    (JUMP | STOP, .Jump),
+    (CALL, .Call),
+    (RETURN | STOP, .Terminator),
+    (JUMP_IND | STOP, .ComputedJump),
+    (CALL_IND, .ComputedCall),
+    (STOP, .Terminator),
+    (STOP | TO_END, .FallThrough),
+    (JUMP | TO_END, .ConditionalJump),
+    (JUMP | STOP | TO_END, .ConditionalJump),
+    (JUMP | STOP | RETURN, .JumpTerminator),
+    (JUMP | STOP | JUMP_IND, .ComputedJump),
+    (JUMP | STOP | CALL, .ComputedJump),
+    (JUMP | STOP | JUMP_IND | TO_END, .ConditionalComputedJump),
+    (JUMP_IND | TO_END, .ConditionalComputedJump),
+    (JUMP_IND | STOP | TO_END, .ConditionalComputedJump),
+    (JUMP_IND | STOP | RETURN, .JumpTerminator),
+    (CALL | TO_END, .ConditionalCall),
+    (CALL | STOP | RETURN, .CallTerminator),
+    (CALL | STOP | RETURN | TO_END, .Call),
+    (CALL_IND | TO_END, .ConditionalComputedCall),
+    (CALL_IND | STOP | TO_END, .ConditionalComputedCall),
+    (CALL_IND | STOP | RETURN, .ComputedCallTerminator),
+    (RETURN | TO_END, .ConditionalTerminator),
+    (RETURN | STOP | TO_END, .ConditionalTerminator),
+]
+priv fn kind_of(flags: u32) -> FlowKind {
+    let sum = if flags & LABEL != 0 { (flags & ~LABEL) | TO_END } else { flags }
+    for k in KINDS { if k.0 == sum { return k.1 } }
+    .Invalid
+}
+
+/// Add up the flow of the p-code templates below `node` in their order. A static target goes to `targets`.
+priv fn walk(l: sleigh.Lifter, s: sleigh.Sla, node: u32, mut flags: u32, mut targets: Vec<u64>) fails { sleigh.Fault } {
+    let c = s.ctors[l.states[node].ctor]
+    if c.tpl == sleigh.NONE { return }
+    let t = s.tpls[c.tpl]
+    for i in t.ops..t.ops + t.op_count {
+        let op = s.ops[i]
+        if op.in_count == 0 { continue }
+        let to = s.at_var(op.ins).offset
+        // The numbers of operations. 60 inserts the p-code of an operand, 65 is a label.
+        let one = match op.code {
+            60 => {
+                let k = to.val.to_u32()
+                if s.oper(c.opers + k).kind is .Subtable { walk(l, s, l.kid(node, k), mut flags, mut targets)? }
+                continue
+            }
+            4 => match to.kind { .Next => TO_END, .Start | .Relative => STOP, _ => JUMP | STOP },
+            5 => match to.kind { .Next => TO_END, .Start | .Relative => 0, _ => JUMP },
+            6 => JUMP_IND | STOP,
+            7 => CALL,
+            8 => CALL_IND,
+            10 => RETURN | STOP,
+            65 => LABEL,
+            _ => continue,
+        }
+        flags = (flags & ~(STOP | LABEL)) | one
+        if one & (JUMP | CALL) == 0 { continue }
+        if to.kind is .Next2 { targets.push(l.second_end(s)?); continue }
+        if !(to.kind is .Handle) { continue }
+        let h = l.hands[l.kid(node, to.handle)]
+        if h.fresh && h.ptr_space == sleigh.NONE && h.space == s.code { targets.push(h.offset & s.spaces[s.code].highest) }
+    }
+}

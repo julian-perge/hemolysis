@@ -1,0 +1,27 @@
+namespace analysis.constant
+
+// Plain numbers that are an address. Ported from Ghidra's ScalarOperandAnalyzer, which looks at an instruction alone, after the analysis of constants. In the
+// reference it saw only a part of the code: see `constants check`.
+//
+// Left out: a number in front of a table of addresses, for which Ghidra makes a reference with an offset (0021df4d, 0021e0e1), and an address outside the memory
+// that has a name (0024545a, 002454a7). Ghidra makes these 4 only when it is asked again: ref/c4/later.tsv. The reference has none.
+
+/// Numbers that stand for something else more often.
+priv const MASKS: [u64; 9] = [0xffff, 0xff00, 0xff_ffff, 0xff_0000, 0xff_00ff, 0xffff_ffff, 0xffff_ff00, 0xffff_0000, 0xff00_0000]
+priv fn is_mask(n: u64) -> bool { for m in MASKS { if m == n { return true } }; false }
+priv const LOWEST_NUMBER: u64 = 4096
+
+/// Add a reference for each operand that has none and shows such a number.
+priv fn add_numbers(s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow) {
+    for k in 0..b.steps.len() {
+        let x = b.steps[k]
+        for n in 0..x.i.operands.len().to_u32() { for h in x.i.operands[n].shown {
+            if h.space != 0 || h.ptr_space != sleigh.NONE { continue }
+            let v = scalar(s, h)
+            if v < LOWEST_NUMBER || is_mask(v) || s.memory.count(v, 1) == 0 || s.is_amid_code(v) { continue }
+            if f.refs[k].any({ r => r.operand == .Some(n) }) { continue }
+            let kind = analysis.operand.kind_of_number(s.sla(), x.i, x.kind, v)
+            analysis.insert(mut f.refs[k], analysis.Reference { from: x.i.addr, to: .Memory(v), operand: .Some(n), kind, source: .Number, primary: true })
+        } }
+    }
+}

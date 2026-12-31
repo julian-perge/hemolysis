@@ -1,0 +1,17 @@
+namespace dev
+
+/// Ghidra's own tests of its decompiler. The 2 checks of skipnext2.xml need this language of the Toy processor, which the installed Ghidra does not have.
+priv const DATATESTS: str = "ERROR skipnext2.xml: no such language: Toy:BE:32:builder.align2:default\ntests 733, passed 731\n"
+
+priv fn datatests(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let program = built(at, "datatests")?
+    let folder = "${at.set.reference.value}/ghidra-src/Ghidra/Features/Decompiler/src/decompile/datatests"
+    let files = ["$folder/$name" for name in kit.files.names(folder)? if name.ends_with(".xml")]
+    let out = "${at.scratch}/out"
+    // It ends with 1, because 2 checks do not pass.
+    let _ = run_filter(Filter { words: [program, "${at.set.ghidra.value}/Ghidra/Processors"], stdin: "${std.text.join(files, "\n")}\n", out: out.clone() })?
+    let said = kit.files.read_text(out)?.replace("ERROR $folder/", "ERROR ")
+    if !same("the report", std.bytes.of_str(DATATESTS), std.bytes.of_str(said))? { return 1 }
+    kit.say("731 of 733 pass, the other 2 are in skipnext2.xml and need the Toy processor")?
+    0
+}

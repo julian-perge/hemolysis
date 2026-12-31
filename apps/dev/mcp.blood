@@ -1,0 +1,28 @@
+namespace dev
+
+priv const MCP_ANSWERS: Option<regex.Matcher> = kit.re.compiled(r"^mcp: .* (\d+) answers equal those of the shell, \d+ of them cut, (\d+) different\.")
+
+priv fn mcp_answers(said: str) -> Option<(u64, u64)> {
+    for line in said.lines() { if kit.re.groups(MCP_ANSWERS, line) is .Some(found) { return .Some((std.num.parse_u64(found[1]) ?? 0, std.num.parse_u64(found[2]) ?? 0)) } }
+    .None
+}
+
+priv fn mcp(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    let hemo = Hemo { program: tool(at, "hemo"), how: Manner { env: hemo_environment(at) }, folder: at.set.root.clone() }.with("HEMO_FACTS", "${at.set.reference.value}/m0")
+    let _every_input_is_readable = hemo.lines(["export", "${at.scratch}/first", "--only", "symbols.tsv"])?
+    let h = Hemo { program: built(at, "replay")?, how: hemo.how.clone(), folder: hemo.folder.clone() }
+    let words: Vec<str> = ["mcp", tool(at, "hemo")]
+    let with_plant = words.clone()
+    with_plant.append_move(["--plant", "refs"])
+    let done = std.sys.run_batch([h.start(words), h.start(with_plant)], 2) catch { e => fail broken(e) }
+    kit.say("${done[0].stdout}${done[0].stderr}".trim())?
+    let clean = mcp_answers(done[0].stdout) ?? (0, 0)
+    let planted = mcp_answers(done[1].stdout) ?? (0, 0)
+    let is_right = done[0].status is .Code(0) && clean.0 > 0 && clean.1 == 0
+    let is_found = done[1].status is .Code(1) && planted.1 == 1 && planted.0 + 1 == clean.0
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: a wrong byte in an answer of refs over MCP")?
+    if !(is_right && is_found) { return 1 }
+    kit.say("all ${clean.0} answers over MCP are those of the shell, and the planted error is found")?
+    0
+}

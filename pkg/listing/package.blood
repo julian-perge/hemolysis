@@ -1,0 +1,6 @@
+Package {
+    name: "listing"
+    src: "."
+    test_deps: [Dep { name: "settings", caps: [.Env, .Fs] }, Dep { name: "langs", caps: [.Fs] }]
+    deps: [Dep { name: "ir" }, Dep { name: "proto" }, Dep { name: "sleigh" }]
+}

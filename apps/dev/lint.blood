@@ -1,0 +1,23 @@
+namespace dev
+
+priv const NAME: Option<regex.Matcher> = kit.re.compiled(r#"(?m)^ *(Package \{ *)?name: "([^"]*)""#)
+
+/// Our own packages. vendor/ stays as its authors wrote it.
+priv fn own_packages(root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    let names: Vec<str> = []
+    for folder in ["apps", "pkg", "tools/slot"] {
+        for path in kit.files.below("$root/$folder", "package.blood")? {
+            let .Some(found) = kit.re.groups(NAME, kit.files.read_text(path)?) else { fail kit.problem("$path has no name") }
+            names.push(found[2].clone())
+        }
+    }
+    names
+}
+
+priv fn linted(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let words: Vec<str> = ["lint"]
+    words.append_move(own_packages(at.set.root)?)
+    let code = run_here(at, at.blood, words)?
+    if code == 0 { kit.say("no warnings in tools/slot, apps and pkg")? }
+    code
+}

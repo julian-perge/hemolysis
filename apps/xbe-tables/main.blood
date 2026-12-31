@@ -1,0 +1,169 @@
+namespace xbe_tables
+
+// xbe_tables FILE.xbe OUT
+//   What pkg/xbe reads, as the tables that Ghidra has after ghidra-xbe loaded the file. The form is that of tools/reference, and `dev reference xbe` makes
+//   the same tables with Ghidra. Into the folder OUT go:
+//     loader/{blocks,data,externals,references,symbols,types}.tsv
+//     xtlid/symbols.tsv         with the names of .XTLID
+//     kernel.tsv, xtlid.tsv     the two tables of names in pkg/xbe
+
+struct Tables {
+    blocks: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    externals: std.bytes.Bytes = std.bytes.Bytes.new()
+    references: std.bytes.Bytes = std.bytes.Bytes.new()
+    types: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Addresses that a pointer names, in the order in which the pointers were placed.
+    targets: std.OrderedMap<u32, ()> = std.OrderedMap.new()
+    /// Address, name, namespace, kind, and whether the program begins there.
+    named: Vec<Symbol> = []
+}
+
+struct Symbol { at: u32, name: str, within: str, kind: str, source: str, entry: bool = false }
+
+priv fn hex8(x: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(x.to_u64(), 8, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn unit_name(u: xbe.Unit) -> str {
+    match u { .Char => "char", .Byte => "byte", .Word => "word", .Dword => "dword", .Pointer => "pointer", .Utf16 => "unicode" }
+}
+
+/// The type of a field as Ghidra writes it. A UTF-16 text has one type for all lengths.
+priv fn type_name(f: xbe.Field) -> str {
+    let out = unit_name(f.unit)
+    if f.unit != xbe.Unit.Utf16 { for n in f.counts { out.push("[$n]") } }
+    out
+}
+
+/// A pointer makes a reference and a label, unless it is 0 or all ones.
+priv fn Tables.point(mut t: Tables, from: u32, to: u32) {
+    if to == 0 || to == std.u32.MAX { return }
+    t.references.push_str("${hex8(from)}\t${hex8(to)}\t0\tDATA\tDEFAULT\tprimary\t-\n")
+    t.targets.insert(to, ())
+}
+
+priv fn Tables.add_structures(mut t: Tables, x: xbe.Image) {
+    let written: Vec<xbe.Kind> = []
+    for p in x.structures {
+        let l = x.layout(p.kind)
+        t.data.push_str("${hex8(p.address)}\t${l.size}\t/XBE/${l.name}\n")
+        for f in l.fields {
+            if f.unit == xbe.Unit.Pointer { t.point(p.address + f.offset, x.value(p, f.name) ?? 0) }
+        }
+        if written.contains(p.kind) { continue }
+        written.push(p.kind)
+        t.types.push_str("/XBE/${l.name}\tStructureDB\t${l.size}\tdefault.xbe\t/XBE/${l.name}\\npack(disabled)\\nStructure ${l.name} {\\n")
+        for f in l.fields { t.types.push_str("   ${f.offset}   ${type_name(f)}   ${f.size}   ${f.name}   \"\"\\n") }
+        t.types.push_str("}\\nLength: ${l.size} Alignment: 1\\n\n")
+    }
+}
+
+priv fn Tables.add_imports(mut t: Tables, x: xbe.Image) {
+    for i in 0..x.imports.len() {
+        let m = x.imports[i]
+        if m.name.is_empty() { continue }
+        let place = "EXTERNAL:${hex8(i.to_u32() + 1)}"
+        t.data.push_str("${hex8(m.address)}\t4\t/pointer\n")
+        t.externals.push_str("xboxkrnl.exe\t${m.name}\t${hex8(m.ordinal | 0x8000_0000)}\t$place\tfalse\tIMPORTED\n")
+        t.references.push_str("${hex8(m.address)}\t$place\t0\tDATA\tIMPORTED\tprimary\t-\n")
+        t.named.push(Symbol { at: m.address, name: m.name.clone(), within: "Global", kind: "Label", source: "IMPORTED" })
+    }
+}
+
+/// The loader makes two values out of every 8 bytes of .XTLID, whatever they hold.
+priv fn Tables.add_xtlid(mut t: Tables, x: xbe.Image) {
+    for b in x.blocks {
+        if b.name != ".XTLID" { continue }
+        for i in 0..b.size / 8 {
+            let at = b.start + i * 8
+            t.data.push_str("${hex8(at)}\t4\t/dword\n${hex8(at + 4)}\t4\t/pointer\n")
+            t.point(at + 4, x.dword(at + 4) ?? 0)
+        }
+        break
+    }
+}
+
+priv fn Tables.add_blocks(mut t: Tables, x: xbe.Image) {
+    for b in x.blocks {
+        t.blocks.push_str("${b.name}\t${hex8(b.start)}\t${hex8(b.start + (b.size - 1))}\t${b.size}\tr${if b.write { "w" } else { "-" }}${if b.execute { "x" } else { "-" }}\ttrue\n")
+    }
+}
+
+/// The symbols of a program. Where something is named, the first name counts, and a place without a name gets one when a pointer names it.
+priv fn symbol_rows(t: Tables, x: xbe.Image) -> Vec<str> {
+    let rows: Vec<str> = []
+    let first: Map<u32, ()> = Map.new()
+    for i in 0..t.named.len() {
+        let s = t.named[i]
+        let is_first = !first.contains(s.at)
+        first.insert(s.at, ())
+        rows.push("${hex8(s.at)}\t${s.name}\t${s.within}\t${s.kind}\t${s.source}\t${if is_first { "primary" } else { "-" }}\t${if s.entry { "entry" } else { "-" }}\n")
+    }
+    let structures: Map<u32, str> = Map.new()
+    for p in x.structures { structures.insert(p.address, x.layout(p.kind).name.clone()) }
+    for i in 0..t.targets.len() {
+        let at = t.targets.key_at(i) ?? 0
+        if first.contains(at) { continue }
+        rows.push("${hex8(at)}\t${structures.lookup(at) ?? "DAT"}_${hex8(at)}\tGlobal\tLabel\tDEFAULT\tprimary\t-\n")
+    }
+    let imports: u32 = 0
+    for m in x.imports {
+        imports += 1
+        if !m.name.is_empty() { rows.push("EXTERNAL:${hex8(imports)}\t${m.name}\txboxkrnl.exe\tLabel\tIMPORTED\tprimary\t-\n") }
+    }
+    rows
+}
+
+priv fn write_rows(path: str, rows: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = rows.clone()
+    all.sort()
+    std.sys.write_text(path, std.text.join(all, ""))?
+}
+
+priv fn write_tables(x: xbe.Image, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = Tables {}
+    t.add_blocks(x)
+    t.add_structures(x)
+    t.add_imports(x)
+    t.add_xtlid(x)
+    t.named.push(Symbol { at: x.entry, name: "entry", within: "Global", kind: "Function", source: "IMPORTED", entry: true })
+    std.sys.Fs.make_dir_all("$out/loader")?
+    std.sys.Fs.make_dir_all("$out/xtlid")?
+    std.sys.Fs.write("$out/loader/blocks.tsv", t.blocks.view_of().to_vec())?
+    std.sys.Fs.write("$out/loader/data.tsv", t.data.view_of().to_vec())?
+    std.sys.Fs.write("$out/loader/externals.tsv", t.externals.view_of().to_vec())?
+    std.sys.Fs.write("$out/loader/references.tsv", t.references.view_of().to_vec())?
+    std.sys.Fs.write("$out/loader/types.tsv", t.types.view_of().to_vec())?
+    write_rows("$out/loader/symbols.tsv", symbol_rows(t, x))?
+    for n in x.library_names {
+        if n.name is .Some(known) { t.named.push(Symbol { at: n.target, name: known.1.clone(), within: known.0.clone(), kind: "Label", source: "ANALYSIS" }) }
+    }
+    write_rows("$out/xtlid/symbols.tsv", symbol_rows(t, x))?
+    let kernel = std.bytes.Bytes.new()
+    for i in 0..xbe.KERNEL.len() { kernel.push_str("$i\t${xbe.KERNEL[i]}\n") }
+    std.sys.Fs.write("$out/kernel.tsv", kernel.into_vec())?
+    let xtlid = std.bytes.Bytes.new()
+    for i in 0..xbe.XTLID.len() {
+        xtlid.push_hex(xbe.XTLID[i].0.to_u64(), 1, .Lower)
+        xtlid.push_str("\t${xbe.XTLID[i].1}\t${xbe.XTLID[i].2}\n")
+    }
+    std.sys.Fs.write("$out/xtlid.tsv", xtlid.into_vec())?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() != 2 {
+        std.sys.Stdio.eprintln("usage: xbe_tables FILE.xbe OUT")
+        return 2
+    }
+    try {
+        write_tables(xbe.Image.parse(std.sys.Fs.read(a[0])?)?, a[1])?
+        0
+    } catch {
+        xbe.Error { field, why } => { std.sys.Stdio.eprintln("${a[0]}: $field: $why"); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+    }
+}

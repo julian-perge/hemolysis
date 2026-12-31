@@ -1,0 +1,2 @@
+// docs/differences.tsv and the tables that it speaks of, for `check` and for every other program that compares with Ghidra. The namespace is that of `check`.
+Package { name: "differences", caps: [.Fs] }

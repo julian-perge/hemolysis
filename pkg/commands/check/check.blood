@@ -1,0 +1,74 @@
+namespace commands.check
+
+pub fn all() -> Vec<commands.Command> {
+    [commands.Command {
+        name: "check"
+        help: "what is wrong with symbols.txt, compared with the game"
+        when: "Use it after a change in symbols.txt, before the units are made."
+        params: [commands.limit()]
+        inputs: [.Mistakes, .Facts, .Processor]
+        more: """
+            The first line has the counts. Then each line has the file and line of a row, its address and name, and what is wrong. The exit code is 1.
+
+              hemo check
+              21741 functions and 210 data rows, 1 finding
+              config/symbols.txt:2132: 0x0006F148 FUN_0006f148: the code of FUN_0006f140 goes on into it, and nothing calls it or points at it
+
+            A function has to begin in a section with code, at an instruction, not inside another instruction or data, and not where the code before
+            it goes on. Its code has to decode, and its size has to be that of its body. A data row stands in the game, not in code and not inside
+            other data. Names and addresses come once. Each function that is called and each kernel import has a row.
+            A start that is wrong also changes the size of the functions around it. Correct it first, then ask again.
+            """
+        answer: check
+    }]
+}
+
+/// `line` is none when a row is missing. `kind` is a word for programs, and `why` a sentence.
+@derive(std.Json)
+priv struct Finding { line: Option<u64>, address: Option<str>, name: Option<str>, kind: str, why: str }
+@derive(std.Json)
+priv struct Counts { functions: u64, data: u64, findings: u64, not_checked: Vec<str> }
+
+priv fn check(g: commands.Game, a: commands.Args) -> commands.Answer {
+    let out = commands.Answer.of(a)
+    let .Some(rows) = g.rows else { return commands.Answer.refused("symbols.txt was not read") }
+    let found = [mistake(rows, w) for w in rows.wrong]
+    let left_out: Vec<str> = []
+    if !rows.file.entries.is_empty() {
+        for m in rows.missing { found.push(missing(m.0, "", "function-without-row", "library.tsv says in line ${m.1} that a function begins here, and there is no row for one")) }
+        match g.facts {
+            .Ok(p) => match g.processor {
+                .Ok(env) => { found.append_move(compared(g, rows, p, env)); if p.code.data.len() == 0 { left_out.push("where data begins, because the facts about the code have no data") } }
+                .Err(why) => out.failed("the processor", why),
+            },
+            .Err(why) => out.failed("the facts about the code", why),
+        }
+    }
+    found.sort_by { x, y => (x.line ?? std.u64.MAX).cmp(y.line ?? std.u64.MAX) }
+    let functions: u64 = 0
+    for e in rows.file.entries { if e.kind == .Function { functions += 1 } }
+    let c = Counts { functions, data: rows.file.entries.len() - functions, findings: found.len(), not_checked: left_out }
+    // Not a line of the list, so that the limit does not count it.
+    if a.json { out.text("${std.json.encode(c)}\n") } else {
+        out.text("${c.functions} functions and ${c.data} data rows, ${c.findings} finding${if c.findings == 1 { "" } else { "s" }}\n")
+        for l in c.not_checked { out.text("not checked: $l\n") }
+    }
+    if !found.is_empty() { out.code = std.num.max(out.code, commands.NOT_FOUND) }
+    for f in found { out.line(if a.json { std.json.encode(f) } else { shown(g.files.symbols.path, f) }) }
+    out
+}
+
+priv fn shown(path: str, f: Finding) -> str {
+    let place = if f.line is .Some(n) { "$path:$n" } else { path.clone() }
+    let row = "${f.address ?? ""} ${f.name ?? ""}".trim()
+    "$place: ${if row.is_empty() { "" } else { "$row: " }}${f.why}"
+}
+
+/// What the row in this line is about, as far as it can be read.
+priv fn mistake(rows: commands.Rows, w: names.Bad) -> Finding {
+    let cells = (rows.text.split("\n").get_cloned(w.line - 1) ?? "").split("\t")
+    let is_row = w.line > 1 && cells.len() > 1
+    Finding { line: .Some(w.line), address: if is_row { cells.get_cloned(0) } else { .None }, name: if is_row { cells.get_cloned(3) } else { .None }, kind: "row", why: w.why.clone() }
+}
+
+priv fn missing(at: u32, name: str, kind: str, why: str) -> Finding { Finding { line: .None, address: .Some(commands.address(at)), name: if name.is_empty() { .None } else { .Some(name.clone()) }, kind: kind.clone(), why: why.clone() } }

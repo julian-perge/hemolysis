@@ -1,0 +1,39 @@
+/// How busy the processors of this computer are, for a program that measures a time. std has no call for it.
+namespace memory
+
+/// What all processors together have done since the start of the computer, in units of the system: the part with work in it, and all of it.
+@derive(Copy, Eq, Show)
+pub struct Work { pub busy: u64 = 0, pub all: u64 = 0 }
+
+priv const MAC_CPU_LOAD: i32 = 3
+
+/// All zeros when the system does not say.
+pub fn work() -> Work needs { Machine } {
+    if std.os.target() is .Windows {
+        // The time in the kernel has the idle time in it.
+        let (idle, kernel, user): (u64, u64, u64) = (0, 0, 0)
+        return if Machine.windows_times(mut idle, mut kernel, mut user) != 0 { Work { busy: kernel + user - idle, all: kernel + user } } else { Work {} }
+    }
+    if std.os.target() is .MacOs {
+        // User, system, idle, nice.
+        let ticks: [u32; 4] = [0; 4]
+        let count: u32 = 4
+        if Machine.mac_statistics(Machine.mac_host(), MAC_CPU_LOAD, mut ticks, mut count) != 0 { return Work {} }
+        let busy = ticks[0].to_u64() + ticks[1].to_u64() + ticks[3].to_u64()
+        return Work { busy, all: busy + ticks[2].to_u64() }
+    }
+    Work {}
+}
+
+/// The part of all processors that had work between two calls of `work`, in percent, or `.None` when that is not known.
+pub fn Work.percent_since(now: Work, before: Work) -> Option<u64> {
+    if now.all <= before.all || now.busy < before.busy { return .None }
+    .Some((now.busy - before.busy) * 100 / (now.all - before.all))
+}
+
+test "the part of the processors that had work" {
+    let before = Work { busy: 100, all: 1000 }
+    assert Work { busy: 150, all: 1200 }.percent_since(before) == .Some(25)
+    assert Work { busy: 100, all: 1200 }.percent_since(before) == .Some(0)
+    assert before.percent_since(before).is_none() && Work {}.percent_since(before).is_none()
+}

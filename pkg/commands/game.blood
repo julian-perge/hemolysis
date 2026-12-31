@@ -1,0 +1,105 @@
+namespace commands
+
+/// Everything that a command may look at. It is read again for each request, so an edit of symbols.txt shows in the next answer.
+pub struct Game {
+    pub files: Files
+    pub sources: project.Sources
+    /// For commands with `Input.Language`. Else, and when it cannot be read, the reason.
+    pub language: Result<Language, str>
+    /// For commands with `Input.Facts` or `Input.KeptFacts`. Else, and when there are none, `NO_FACTS` or what went wrong.
+    pub facts: Result<project.Project, str>
+    /// For commands with `Input.Processor`.
+    pub processor: Result<ir.Env, str> = .Err("not asked for")
+    /// For commands with `Input.Listing`: the text of each row of `Facts.instructions`.
+    pub listing: Vec<str> = []
+    /// For the same commands.
+    pub cache: Option<CacheState>
+    /// For commands with `Input.Mistakes`.
+    pub rows: Option<Rows> = .None
+}
+
+/// symbols.txt as it is. `Game.sources` then has it without the mistakes.
+pub struct Rows {
+    pub text: str
+    pub file: names.SymbolsFile
+    pub wrong: Vec<names.Bad>
+    /// Where library.tsv says that a function begins, and symbols.txt does not. With the line in library.tsv.
+    pub missing: Vec<(u32, u64)>
+}
+
+/// The cache of the facts, and when it was looked at.
+pub struct CacheState { pub cache: project.Cache, pub files: u64, pub bytes: u64, pub at: std.time.Timestamp }
+
+pub struct Language { pub id: str, pub version: str, pub path: str, pub sla: Vec<u8> }
+
+/// The name at an address, or "". The library tables also name offsets in structures, such as _tls_array at 4, and a small number does not point there.
+pub fn Game.name_at(g: Game, at: u32) -> str {
+    if g.sources.image.block_at(at).is_none() { return "" }
+    if g.sources.tables.symbols.at(at) is .Some(e) { return e.name.clone() }
+    if g.sources.names.primary_at(at.to_u64()) is .Some(s) { return s.name.clone() }
+    ""
+}
+
+/// A function that names another one, and whether it goes there with a call or a jump.
+@derive(Copy)
+pub struct Caller { pub function: u32, pub calls: bool }
+
+pub fn is_shown(r: analysis.Reference) -> bool { !(r.source is .Number) }
+
+/// The functions with a reference to an address, in order. None when the facts have no references.
+pub fn Game.callers(g: Game, at: u64) -> Option<Vec<Caller>> {
+    let .Ok(p) = g.facts else { return .None }
+    if p.code.references.len() == 0 { return .None }
+    let out: Vec<Caller> = []
+    for r in p.code.references_to(at) {
+        let .Some(owner) = p.code.owner(r.from) else { continue }
+        let calls = r.kind is .Flow(_)
+        if out.find_index({ c => c.function.to_u64() == owner }) is .Some(i) { out[i].calls = out[i].calls || calls } else { out.push(Caller { function: owner.to_u32(), calls }) }
+    }
+    out.sort_by { a, b => a.function.cmp(b.function) }
+    .Some(out)
+}
+
+/// The engine with these facts, for commands with `Input.Processor`.
+pub fn Game.engine(g: Game, p: project.Project) -> program.engine.OnDemand fails { program.engine.Failed } {
+    let .Ok(env) = g.processor else { fail program.engine.Failed { why: if g.processor is .Err(why) { why.clone() } else { "" } } }
+    let x: view xbe.Image = g.sources.image
+    program.engine.OnDemand.new(env.clone(), [program.engine.Section { at: b.start.to_u64(), size: b.size.to_u64(), bytes: x.stored(b).to_vec() } for b in x.blocks], p)?
+}
+
+/// Why no function answers for an address.
+pub fn no_function(p: project.Project, at: u32) -> str {
+    let all = p.code.functions
+    let i = all.position(at.to_u64())
+    let near: Vec<str> = []
+    for k in std.num.max(i, 1) - 1..std.num.min(i + 1, all.len()) { near.push(address(all.address(k).to_u32())) }
+    "no function has this address in it. The nearest begin at ${std.text.join(near, " and ")}"
+}
+
+/// The address that an `at` means, or why it has none.
+pub fn Game.find(g: Game, at: str) -> Result<u32, str> {
+    if parse_address(at) is .Some(v) { return .Ok(v) }
+    for e in g.sources.tables.symbols.entries { if e.name == at { return .Ok(e.at) } }
+    let found: Vec<u32> = []
+    for s in g.sources.names.symbols { if s.name == at && !found.contains(s.at) { found.push(s.at) } }
+    if found.len() == 1 { return .Ok(found[0]) }
+    if found.len() > 1 { return .Err("${found.len()} addresses have this name. Use one of ${std.text.join([address(v) for v in found], " ")}") }
+    let hex = "0x$at"
+    if parse_address(hex) is .Some(v) { return .Err("this is not a name. An address begins with 0x: ${address(v)}") }
+    let near = g.near(at)
+    .Err(if near.is_empty() { "this is not a name in ${g.files.symbols.path} or the library tables" } else { "this is not a name. The nearest are ${std.text.join(near, ", ")}" })
+}
+
+/// Up to 3 names that hold the text, else those with the fewest changes.
+priv fn Game.near(g: Game, text: str) -> Vec<str> {
+    let holds = [s.name.clone() for s in g.sources.names.symbols if s.primary && holds_text(s.name, text)]
+    holds.sort_by { a, b => a.len().cmp(b.len()) }
+    if !holds.is_empty() { return holds.slice(0, std.num.min(3, holds.len())) }
+    let close: Vec<(u64, str)> = []
+    for s in g.sources.names.symbols { if s.primary && std.text.damerau_levenshtein(s.name, text, 3) is .Some(d) { close.push((d, s.name.clone())) } }
+    close.sort_by { a, b => a.0.cmp(b.0) }
+    [close[i].1.clone() for i in 0..std.num.min(3, close.len())]
+}
+
+/// Whether a name holds a text. Capital letters do not matter.
+pub fn holds_text(name: str, text: str) -> bool { std.text.ascii_lower_str(name).contains(std.text.ascii_lower_str(text)) }

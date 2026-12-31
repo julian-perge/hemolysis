@@ -1,0 +1,32 @@
+namespace dev
+
+priv const FUNCTIONS: str = "000e1100\tf\tGlobal\tDEFAULT\t000e1100-000e110f,\nEXTERNAL:00000001\tg\tk\tDEFAULT\t\n"
+
+test "a reference counts when it was made for the last time, with what was there then" {
+    let first = """
+        task	A
+        ref	000e1100	000e1104	0	DATA	ANALYSIS
+        code	000e1104	000e1107	-
+        ref	000e1100	000e1106	0	DATA	ANALYSIS
+        ref	000e1100	000e1108	0	DATA	DEFAULT
+        ref	000e1100	Stack[0x4]	1	READ	ANALYSIS
+        """
+    let second = """
+        ref	00200000	000e1104	0	DATA	ANALYSIS
+        unref	00200000	000e1104	0
+        function	000e1100	000e1100-000e110f,
+        clear	000e1104	000e1105
+        code	000e1108	000e1109	-
+        task	B
+        ref	000e1100	000e1104	0	DATA	ANALYSIS
+        """
+    let order = order_of(FUNCTIONS, [first, second])
+    assert order.when == (["000e1100\t000e1106\t0\tDATA\tA\tcode\t-", "000e1100\tStack[0x4]\t1\tREAD\tA\t-\t-", "000e1100\t000e1104\t0\tDATA\tB\t-\tfunction"])
+    assert order.made_by_second.len() == 2 && order.made_by_second.contains(0xe1108)
+}
+
+test "the answers of replay mcp are read from its report" {
+    let said = "mcp: 1 client with 9 questions each, 5 of them recorded: 8 answers equal those of the shell, 2 of them cut, 1 different. 3 ms for one"
+    assert mcp_answers("x\n$said\n") == .Some((8, 1))
+    assert mcp_answers("").is_none() && mcp_answers("mcp: nothing").is_none()
+}

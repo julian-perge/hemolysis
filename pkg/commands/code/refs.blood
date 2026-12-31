@@ -1,0 +1,105 @@
+namespace commands.code
+
+priv fn refs_command() -> commands.Command {
+    commands.Command {
+        name: "refs"
+        help: "who refers to an address, or with --from what an address refers to"
+        when: "Use it to find who calls a function or uses a global, a vtable or a text."
+        params: [commands.at(), commands.Param { name: "from", kind: .Flag, help: "the references that the instruction or the data at AT makes" }, commands.limit()]
+        inputs: [.Facts]
+        more: """
+            The first line has the name of the address and the number of references. Each line below has the place, the kind and the function that
+            holds the place, or "-" when it is in data.
+
+              hemo refs 0x000974E0 0x0003B2E0
+              0x000974E0 SetLoadBarProgress 3
+                000E639A  call  FUN_000e6330
+                000E72A0  call  FUN_000e7210
+                000E7C34  call  FUN_000e7c00
+              0x0003B2E0 FUN_0003b2e0 1
+                002E3934  data  -
+
+            The names are those of the C, such as DAT_002e2114 for data that nobody named. "-" says that there is none.
+            With --from, each line has the address that is referred to, the kind and the name there. "Stack" counts from the stack pointer at the start
+            of the function, and "EXTERNAL" is a function of the kernel.
+
+            "; number" stands behind an instruction that only has the address as a number. Mostly it means the address, such as MOV ECX,0x310b98 before
+            a call, but it can also be a size or a flag. Ghidra's own table lacks most of these lines.
+
+            An address with no references is no error. Nothing found is no proof that nothing uses it: an address can be calculated.
+            """
+        answer: refs
+    }
+}
+
+@derive(std.Json)
+priv struct To { from: str, r#type: str, function: Option<str>, operand: Option<u32>, source: str, primary: bool, @std.Json(omit_empty) offset: Option<i64>, @std.Json(omit_empty) number: Option<bool> }
+@derive(std.Json)
+priv struct From { to: str, r#type: str, name: Option<str>, operand: Option<u32>, source: str, primary: bool, @std.Json(omit_empty) offset: Option<i64>, @std.Json(omit_empty) number: Option<bool> }
+@derive(std.Json)
+priv struct Referring<T> { at: str, address: str, name: Option<str>, refs: Vec<T> }
+
+/// The kind in one word: "call", "conditional-jump", "read".
+priv fn word(k: analysis.Reference.Kind) -> str { std.text.ascii_lower_str(k.name().replace("UNCONDITIONAL_", "").replace("_", "-")) }
+
+priv fn to_text(t: analysis.Reference.Target) -> str {
+    match t {
+        .Memory(at) => address(at),
+        .Stack(n) => if n < 0 { "Stack[-0x${std.text.fmt_hex_u64(n.unsigned_abs(), 1)}]" } else { "Stack[0x${std.text.fmt_hex_u64(n.unsigned_abs(), 1)}]" },
+        .External(n) => "EXTERNAL:${hex8(n)}",
+    }
+}
+
+priv fn some(name: str) -> Option<str> { if name.is_empty() { .None } else { .Some(name.clone()) } }
+
+/// The name of an address: that of the function there, the one that somebody gave, or the one in the C.
+priv fn place_name(g: commands.Game, p: project.Project, at: u64) -> Option<str> {
+    let f = p.function_name(at)
+    let name = if f.is_empty() { g.name_at(at.to_u32()) } else { f }
+    if name.is_empty() { p.place_name(at) } else { .Some(name) }
+}
+priv fn target_name(g: commands.Game, p: project.Project, t: analysis.Reference.Target) -> Option<str> {
+    match t { .Memory(at) => place_name(g, p, at), .Stack(_) => .None, .External(n) => import_name(p, n) }
+}
+/// The imports are numbered from 1 on.
+priv fn import_name(p: project.Project, n: u64) -> Option<str> { if n > 0 && n <= p.code.imports.len() { some(p.code.imports.row(n - 1).name) } else { .None } }
+
+priv fn is_number(r: analysis.Reference) -> Option<bool> { if r.source is .Number { .Some(true) } else { .None } }
+
+priv fn to_rows(p: project.Project, all: Vec<analysis.Reference>) -> Vec<To> {
+    [To { from: address(r.from), r#type: r.kind.name(), function: holder_name(p, r.from), operand: r.operand, source: r.source.name(), primary: r.primary, offset: r.offset, number: is_number(r) } for r in all]
+}
+priv fn from_rows(g: commands.Game, p: project.Project, all: Vec<analysis.Reference>) -> Vec<From> {
+    [From { to: to_text(r.to), r#type: r.kind.name(), name: target_name(g, p, r.to), operand: r.operand, source: r.source.name(), primary: r.primary, offset: r.offset, number: is_number(r) } for r in all]
+}
+
+priv fn refs(g: commands.Game, a: commands.Args) -> commands.Answer {
+    let out = commands.Answer.of(a)
+    let p: view project.Project = match g.facts { .Ok(p) => p, .Err(why) => { out.failed(NO_CODE, why); return out } }
+    if p.code.references.len() == 0 { out.failed(NO_CODE, "they have no references"); return out }
+    for at in a.texts("at") {
+        let v: u64 = match g.find(at) { .Ok(v) => v.to_u64(), .Err(why) => { out.nothing(at, why); continue } }
+        let from = a.has("from")
+        let all = if from { p.code.references.between(v, v) } else { p.code.references_to(v) }
+        let name = place_name(g, p, v)
+        if a.json {
+            if from {
+                let rows = from_rows(g, p, all)
+                out.line(std.json.encode(Referring<From> { at: at.clone(), address: address(v), name, refs: rows }))
+            } else {
+                let rows = to_rows(p, all)
+                out.line(std.json.encode(Referring<To> { at: at.clone(), address: address(v), name, refs: rows }))
+            }
+            continue
+        }
+        out.line("${address(v)} ${name ?? "-"} ${all.len()}")
+        for r in all {
+            let mark = if r.source is .Number { "  ; number" } else { "" }
+            if from {
+                let to = to_text(r.to)
+                out.line("  ${if r.to is .Memory(_) { to[2..].clone() } else { to }}  ${word(r.kind)}  ${target_name(g, p, r.to) ?? "-"}$mark")
+            } else { out.line("  ${hex8(r.from)}  ${word(r.kind)}  ${holder_name(p, r.from) ?? "-"}$mark") }
+        }
+    }
+    out
+}

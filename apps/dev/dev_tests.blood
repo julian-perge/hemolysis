@@ -1,0 +1,109 @@
+namespace dev
+
+priv fn at(seconds: i64) -> std.sys.FileTime { .At(std.time.Timestamp { ns: seconds * 1_000_000_000 }) }
+
+test "a program is old when it is missing, or when a source, the workspace or the compiler is newer" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home")])?) } {
+        let program = Program { name: "slot", sources: ["tools/slot", "pkg/settings"] }
+        let all = ["/blood", "/r/workspace.blood", "/r/package.lock", "/r/tools/slot/a.blood", "/r/pkg/settings/deep/b.blood", "/r/pkg/settings/notes.txt"]
+        for path in all {
+            std.sys.Fs.make_dir_all(kit.path.parent(path))?
+            std.sys.write_text(path, "")?
+            std.sys.Fs.set_times(path, .Omit, at(100))?
+        }
+        assert is_old("/r/bin/slot", "/blood", "/r", program)?
+        std.sys.Fs.make_dir_all("/r/bin")?
+        std.sys.write_text("/r/bin/slot", "")?
+        std.sys.Fs.set_times("/r/bin/slot", .Omit, at(200))?
+        assert !is_old("/r/bin/slot", "/blood", "/r", program)?
+        for path in all {
+            std.sys.Fs.set_times(path, .Omit, at(300))?
+            assert is_old("/r/bin/slot", "/blood", "/r", program)? != path.ends_with("notes.txt")
+            std.sys.Fs.set_times(path, .Omit, at(100))?
+        }
+    }
+}
+
+priv fn replaced_while_it_runs(command: std.sys.Command, new: str, out: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let running = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    defer running.abort()
+    replace(new, out)?
+    running.wait_within(0)?.is_none()
+}
+
+test "a program is replaced while it runs, and its old copy goes with the next build" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let is_windows = std.os.target() is .Windows
+        let sleep = if is_windows { "${std.sys.Env.var("SystemRoot") ?? "C:/Windows"}/System32/PING.EXE" } else { "/bin/sleep" }
+        let out = folder.join("prog${ending()}")?
+        let new = folder.join("new")?
+        kit.files.write_program(out, std.sys.Fs.read(sleep)?)?
+        std.sys.write_text(new, "new")?
+        let command = kit.run.command(if is_windows { [out.clone(), "-n", "30", "127.0.0.1"] } else { [out.clone(), "30"] }, "")
+        assert replaced_while_it_runs(command, new, out)?
+        assert std.sys.Fs.read_text(out)? == "new"
+        drop_old(folder.path())?
+        assert kit.files.names(folder.path())? == (["prog${ending()}"])
+    }
+}
+
+priv fn repo(folder: str) -> settings.Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem, std.sys.IoError } {
+    let root = std.path.join(folder, "repo")
+    std.sys.Fs.make_dir_all(root)?
+    let _ = kit.run.text(["git", "init", "-q", root.clone()])?
+    let _ = kit.run.text(["git", "-C", root.clone(), "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "one"])?
+    let set = settings.Settings.near(root)
+    set.root = root
+    set.backup.value = std.path.join(folder, "share/hemolysis")
+    set
+}
+
+test "a backup is a good bundle, and the last five stay" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let set = repo(folder.path())?
+        let share = set.backup.value.clone()
+        std.sys.Fs.make_dir_all(share)?
+        for day in 1..=6 { std.sys.write_text("$share/hemolysis-2026010$day-120000.bundle", "")? }
+        let others = ["._hemolysis-20260101-120000.bundle", "hemolysis-20260101.bundle", "hemolysis-20260101-120000.bundle.txt", "notes"]
+        for other in others { std.sys.write_text("$share/$other", "")? }
+        assert backup(set)? == 0
+        let names = kit.files.names(share)?
+        for other in others { assert names.contains(other) }
+        let ours = [name.clone() for name in names if kit.re.matches(OURS, name)]
+        assert ours.len() == 5 && names.len() == 9
+        assert ours[..4] == ["hemolysis-20260103-120000.bundle", "hemolysis-20260104-120000.bundle", "hemolysis-20260105-120000.bundle", "hemolysis-20260106-120000.bundle"]
+        let heads = kit.run.text(["git", "bundle", "list-heads", "$share/${ours[4]}"])?
+        assert heads.contains("refs/heads/")
+    }
+}
+
+test "a bundle that does not verify is refused, and the old ones stay" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let set = repo(folder.path())?
+        let share = set.backup.value.clone()
+        std.sys.Fs.make_dir_all(share)?
+        for day in 1..=6 { std.sys.write_text("$share/hemolysis-2026010$day-120000.bundle", "")? }
+        let _ = kit.run.output_in(["git", "bundle", "create", "$share/hemolysis-20260107-120000.bundle.partial", "--all"], set.root)?
+        let whole = std.sys.Fs.read("$share/hemolysis-20260107-120000.bundle.partial")?
+        std.sys.Fs.write("$share/hemolysis-20260107-120000.bundle.partial", whole.slice(8, whole.len()))?
+        let kept: Option<Vec<str>> = try accept(set.root, share, "hemolysis-20260107-120000.bundle")
+        assert kept.is_none()
+        assert kit.files.names(share)?.len() == 6
+    }
+}
+
+test "without the server there is no backup and no failure" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let set = repo(folder.path())?
+        assert backup(set)? == 0
+        assert !kit.path.is_there(kit.path.parent(set.backup.value))
+    }
+}

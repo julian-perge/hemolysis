@@ -1,0 +1,66 @@
+namespace image
+
+test "a checksum changes with every bit, with the length and with the order" {
+    let d: Vec<u8> = [(i * 7 + 3).to_u8() for i in 0..211u32]
+    let sum = checksum(d)
+    for i in 0..d.len() { for b in 0..8u8 { d[i] = d[i] ^ (1u8 << b); assert checksum(d) != sum; d[i] = d[i] ^ (1u8 << b) } }
+    assert checksum(d) == sum
+    for n in 0..d.len() { assert checksum(d.view_of()[..n]) != sum }
+    // Zeros of different lengths, and two blocks that change places.
+    let zeros: Vec<u8> = Vec.filled(256, 0)
+    for n in 0..256u64 { for m in 0..n { assert checksum(zeros.view_of()[..n]) != checksum(zeros.view_of()[..m]) } }
+    let one = d.view_of()[0..64].to_vec()
+    let two = d.view_of()[64..128].to_vec()
+    let ab = std.bytes.Bytes.new(); ab.push_bytes(one); ab.push_bytes(two)
+    let ba = std.bytes.Bytes.new(); ba.push_bytes(two); ba.push_bytes(one)
+    assert checksum(ab.view_of()) != checksum(ba.view_of())
+}
+/// An Env with something of most kinds in it.
+priv fn some_env() -> ir.Env {
+    let e = ir.Env.blank()
+    e.arch.id = "one:two"
+    e.arch.sizes = e.types.sizes.clone()
+    e.arch.machine.spaces.push(proto.Space { name: "ram", kind: .Processor, base: proto.Loc {}, base_full: proto.Loc {} })
+    e.arch.machine.symbols.insert("RAX", proto.Loc { space: 0, offset: 8, size: 8 })
+    e.arch.machine.symbols.insert("ö", proto.Loc { space: 0, offset: 16, size: 4 })
+    for i in 0..500u32 { e.arch.pointer_spaces.push(i % 3) }
+    for i in 0..500u32 { e.arch.splits.push(proto.Loc { space: i % 2, offset: 1, size: 9 }) }
+    e.arch.lanes.push((16, 0x116))
+    move e
+}
+test "what is written is read again" {
+    let e = some_env()
+    let d = write("key", 77, [Stamp { path: "/a", size: 5, modified: -3, changed: 9, inode: 4, hash: 6 }], e)
+    let (stamps, at) = open(d, "key", 77)?
+    assert stamps.len() == 1 && stamps[0].path == "/a" && stamps[0].modified == -3 && stamps[0].hash == 6 && !stamps[0].folder
+    let got = unpack(d, at)?
+    assert same(e, got)
+    // Lists with few different records are stored as such, and are the same again.
+    assert d.len() < 500 * 16
+    got.arch.splits[499].size = 8
+    assert !same(e, got)
+}
+test "an image is refused for another key, program or format, and after any change" {
+    let e = some_env()
+    let d = write("key", 77, [], e).into_vec()
+    assert (try open(d, "kez", 77)).is_err() && (try open(d, "key", 78)).is_err() && (try open(d, "ke", 77)).is_err()
+    for i in 0..d.len() { d[i] = d[i] ^ 0x10; assert (try open(d, "key", 77)).is_err(); d[i] = d[i] ^ 0x10 }
+    for n in 0..d.len() { assert (try open(d.view_of()[..n], "key", 77)).is_err() }
+    assert (try open(d, "key", 77)).is_ok()
+}
+test "tables cut off anywhere are refused, not read past the end" {
+    let e = some_env()
+    let d = pack(e.arch, e.code)
+    assert (try tables(d, 0)).is_ok()
+    for n in 0..d.len() { assert (try tables(d.view_of()[..n], 0)).is_err() }
+}
+test "every length and byte set to an extreme is survived" {
+    let e = some_env()
+    let d = pack(e.arch, e.code).into_vec()
+    let read: u64 = 0
+    for i in 0..d.len() {
+        for v in [0u8, 1, 0x7f, 0xff] { let old = d[i]; d[i] = v; if (try tables(d, 0)).is_ok() { read += 1 }; d[i] = old }
+    }
+    assert read > 0
+}
+

@@ -1,0 +1,72 @@
+namespace program.engine
+
+// The C of many functions from a process of its own. A trap in the engine ends that process and not the caller.
+//
+// The worker reads one address in hex per line and prints one answer for each at once: `=== ADDRESS LENGTH`, or `=== ADDRESS failed WHY`, and after the
+// first the C with that many bytes and the end of a line. `answers` puts a new worker in the place of one that died.
+
+pub enum Answer {
+    C(str)
+    /// The engine says why there is none.
+    Failed(str)
+    /// The worker died of this function. The text is what it said last. The next function gets a new worker.
+    Trapped(str)
+}
+
+/// The line of an answer, with the C behind it.
+pub fn put_answer(mut o: std.bytes.Bytes, address: str, a: Answer) {
+    match a {
+        .C(c) => o.push_str("=== $address ${c.len()}\n$c\n"),
+        .Failed(why) => o.push_str("=== $address failed ${one_line(why)}\n"),
+        .Trapped(why) => o.push_str("=== $address failed trap, ${one_line(why)}\n"),
+    }
+}
+priv fn one_line(s: str) -> str { s.trim().replace("\n", " ") }
+
+/// Ask the program `command`, which must be a worker, for the C at each address, and tell `got`, which says whether to go on. Fails when no worker can start.
+pub fn answers(command: std.sys.Command, addresses: Vec<str>, got: (str, Answer) -> bool) needs { std.sys.Process } fails { Failed } {
+    let i: u64 = 0
+    while i < addresses.len() {
+        let w = std.sys.spawn_stdin(command) catch { std.sys.IoError { kind, .. } => fail Failed { why: "${command.program}: ${kind.message()}" } }
+        let seen = std.bytes.Bytes.new()
+        let lost = false
+        while i < addresses.len() && !lost {
+            if ask_worker(mut w, addresses[i], mut seen) is .Some(a) {
+                if !got(addresses[i], a) { w.abort(); return }
+                i += 1
+            } else { lost = true }
+        }
+        let end = w.close() catch { std.sys.IoError { kind, .. } => fail Failed { why: "${command.program}: ${kind.message()}" } }
+        if !lost { return }
+        // One that says how it is used, or that it cannot load, would do so again.
+        if end.status is .Code(2) { fail Failed { why: end.stderr.trim() } }
+        let how = match end.status { .Code(n) => "exit status $n", .Signal(n) => "signal $n", .Unknown => "an unknown end" }
+        if !got(addresses[i], .Trapped("$how: ${end.stderr}")) { return }
+        i += 1
+    }
+}
+/// The answer for one address, or none if the worker is gone.
+priv fn ask_worker(mut w: std.sys.PipeChild, address: str, mut seen: std.bytes.Bytes) -> Option<Answer> needs { std.sys.Process } {
+    if (try w.write_all("$address\n")) is .Err(_) { return .None }
+    loop {
+        if parse(mut seen) is .Some(a) { return .Some(a.clone()) }
+        if (w.read_some(mut seen) ?? 0) == 0 { return .None }
+    }
+}
+
+/// Take one whole answer from the front of `seen`.
+priv fn parse(mut seen: std.bytes.Bytes) -> Option<Answer> {
+    let d = seen.view_of()
+    let n = std.bytes.find_byte(d, 0, d.len(), '\n')
+    if n == d.len() { return .None }
+    let line = std.text.from_utf8_lossy(d[0..n])
+    // "===", the address, and the rest.
+    let from = line.find_from(" ", 4) ?? line.len()
+    let rest = line[std.num.min(from + 1, line.len())..].clone()
+    if rest.starts_with("failed ") { seen.consume(n + 1); return .Some(.Failed(rest[7..].clone())) }
+    let len = std.num.parse_u64(rest) catch { std.Malformed { .. } | std.Overflow { .. } => { seen.consume(n + 1); return .Some(.Failed("the worker said: $line")) } }
+    if d.len() < n + 1 + len + 1 { return .None }
+    let c = std.text.from_utf8_lossy(d[n + 1..n + 1 + len])
+    seen.consume(n + 1 + len + 1)
+    .Some(.C(c))
+}

@@ -1,0 +1,30 @@
+https://github.com/flarialmc/bludra
+commit 5036038f8e997d8b976f856c22caf6e4d8caac85
+
+Made by `dev vendor bludra`. Do not edit: change apps/dev/bludra.blood, or the files in tools/vendor-bludra.
+
+Test files left out, because they switch improvements over Ghidra on:
+  pkg/calls/frame_tests.blood           both tests turn on known_calls or frame_checks
+  pkg/decomp/decomp_tests.blood         its one test turns on whole
+  pkg/ir/better_tests.blood             tests turn_on and accepted, which are cut out
+  pkg/print/spell_bits_tests.blood      a helper turns on float_bits, corrections, or all that are accepted
+  pkg/print/spell_division_tests.blood  a helper turns on c_signs
+  pkg/print/spell_rules_tests.blood     both tests turn on float_bits or declared_types
+  pkg/print/spell_signs_tests.blood     helpers turn on c_signs, fewer_casts or declared_types
+
+Single tests left out for the same reason:
+  pkg/flow/tables_tests.blood  test "a function that Ghidra gives up is read strictly: only its own code, and nothing new after five bad places"
+  pkg/print/remark_tests.blood  test "whatever a comment says, there is no C in it"
+  pkg/print/spell_read_tests.blood  test "whatever stands inside of what, C reads it as it was meant"
+  pkg/print/spell_read_tests.blood  test "two parts of a condition: Ghidra leaves brackets out that C needs, and only the exact text keeps that"
+  pkg/rules/rules_tests.blood  test "two parts of what a call may change are taken from where the lower one begins, whichever is looked at first"
+  pkg/rules/rules_tests.blood  test "a shift by all bits and more is 0 and not what was there"
+  pkg/rules/rules_tests.blood  test "a positive divisor must fit the signed division before the final cut"
+  pkg/rules/rules_tests.blood  test "a sign bit of a wide product cannot become division by a negative constant"
+  pkg/rules/rules_tests.blood  test "a defined high part on either path keeps the full return without widening the call argument"
+  pkg/rules/rules_tests.blood  test "a declared call result can supply the upper bytes of a return"
+  pkg/structure/structure_tests.blood  test "a search for a goto that never ends is an error, and an answer with any improvement on"
+  pkg/wide/wide_tests.blood  test "a write of 16 bytes that only a called function reads is split where it is put together, like one with a reader"
+  pkg/wide/wide_tests.blood  test "a double is calculated as a float only where that gives the same number"
+
+pkg/image/program.blood and its test are left out, because they need C's mmap.

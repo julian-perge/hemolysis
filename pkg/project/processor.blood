@@ -1,0 +1,15 @@
+namespace project
+
+/// The processor and the compiler for the engine, as `builtin.env(files)` makes them. It takes 40 ms to make them and 4 to read what the cache has.
+pub fn processor(files: Vec<(str, Vec<u8>)>, c: Cache) -> ir.Env needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    if !c.folder.is_empty() {
+        let all: Vec<u8> = []
+        "processor".pack(mut all.items)
+        c.build.pack(mut all.items)
+        files.pack(mut all.items)
+        let k = c.get<Failed>(std.text.to_hex(std.crypto.sha256(all).to_vec()), { => let e = made(files)?; image.pack(e.arch, e.code).into_vec() })?
+        if (try image.unpack(k.bytes, 0)) is .Ok(e) { return e }
+    }
+    made(files)?
+}
+priv fn made(files: Vec<(str, Vec<u8>)>) -> ir.Env fails { Failed } { builtin.env(files) catch { ir.BadEnv { why } => fail Failed { why } } }

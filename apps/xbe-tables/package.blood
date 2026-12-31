@@ -1,0 +1,6 @@
+Package {
+    name: "xbe_tables"
+    entry: "xbe_tables.main"
+    caps: [.Fs, .Stdio, .Env, .Process, .Clock, .Random, .Net, .Tty, .Scheduler, .Db]
+    deps: [Dep { name: "xbe", caps: [] }]
+}

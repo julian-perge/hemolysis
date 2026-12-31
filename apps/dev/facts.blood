@@ -1,0 +1,25 @@
+namespace dev
+
+priv fn checked(at: Place, program: str, more: Vec<str>) -> u8 needs { Machine } fails { kit.Problem } {
+    let words: Vec<str> = [built(at, program)?]
+    for word in more { words.push(word.clone()) }
+    let done = kit.run.Start { words, folder: at.set.root.clone(), env: [("HEMO_CACHE", "${at.scratch}/cache")] }.output()?
+    kit.say("${done.stderr}${done.stdout}".trim())?
+    if done.status is .Code(0) { 0 } else { 1 }
+}
+
+priv fn facts(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    checked(at, "fact_tables", ["check", "${at.scratch}/out"])?
+}
+
+priv fn cache(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    checked(at, "fact_tables", ["cache", "${at.scratch}/out"])?
+}
+
+priv fn constant(at: Place) -> u8 needs { Machine } fails { kit.Problem } { checked(at, "constants", ["check", "${at.scratch}/out", built(at, "fact_tables")?])? }
+
+priv fn stack(at: Place) -> u8 needs { Machine } fails { kit.Problem } { checked(at, "stack_tables", ["check", "${at.scratch}/out", built(at, "fact_tables")?])? }
+
+priv fn data(at: Place) -> u8 needs { Machine } fails { kit.Problem } { checked(at, "data_tables", ["check", built(at, "fact_tables")?, "${at.scratch}/out"])? }

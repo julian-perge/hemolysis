@@ -1,0 +1,6 @@
+Package {
+    name: "hemo"
+    entry: "hemo.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Process, .Scheduler]
+    deps: [Dep { name: "commands", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "commands.code", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "commands.dec", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "commands.check", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "commands.export", caps: [.Fs, .Env, .Clock, .Process] }, Dep { name: "commands.mcp", caps: [.Fs, .Env, .Clock, .Process, .Stdio] }, Dep { name: "project", caps: [.Fs, .Env, .Clock, .Process] }]
+}

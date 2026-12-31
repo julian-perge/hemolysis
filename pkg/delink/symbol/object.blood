@@ -1,0 +1,22 @@
+namespace delink.symbol
+
+// What bodecomp.unitsplit reads of the delinker's big object file text.obj is the second section, a comment. It copies that into each unit.
+
+priv const COMMENT: str = "ghidra-delinker-extension v0.9.3\0"
+
+/// An object file for i386 with an empty .text, the comment that the delinker writes, and no symbols.
+pub fn comment_object() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let start: u32 = 20 + 2 * 40
+    out.push_u16_le(0x14c)
+    out.push_u16_le(2)
+    // The time, the place and count of the symbols, the size of a header for programs, and flags.
+    for x in [0u32, 0, 0, 0] { out.push_u32_le(x) }
+    for (name, size, from, flags) in [(".text\0\0\0", 0u32, 0u32, 0x6000_0020u32), (".comment", COMMENT.len().to_u32(), start, 0xa00)] {
+        out.push_str(name)
+        // The first two and the last four are places and counts that an object file or an empty list does not have.
+        for x in [0u32, 0, size, from, 0, 0, 0, flags] { out.push_u32_le(x) }
+    }
+    out.push_str(COMMENT)
+    out.into_vec()
+}

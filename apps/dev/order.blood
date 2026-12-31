@@ -1,0 +1,146 @@
+namespace dev
+
+priv fn address_of(cell: str) -> Option<u64> {
+    if cell.len() != 8 { return .None }
+    .Some(std.num.parse_u64_radix(cell, 16) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+priv struct Bodies { spans: Vec<(u64, u64, u64)> = [] }
+
+priv fn bodies(functions: str) -> Bodies {
+    let b = Bodies {}
+    for line in functions.lines() {
+        let cells = line.split("\t")
+        let Option.Some(entry) = address_of(cells[0]) else { continue }
+        for range in cells[4].split(",") {
+            let ends = range.split("-")
+            if ends.len() == 2 && address_of(ends[0]) is .Some(first) && address_of(ends[1]) is .Some(last) { b.spans.push((first, last, entry)) }
+        }
+    }
+    b.spans.sort_by { x, y => x.0.cmp(y.0) }
+    b
+}
+
+pub fn Bodies.owner(b: Bodies, at: u64) -> Option<u64> {
+    let (low, high) = (0u64, b.spans.len())
+    while low < high { let middle = (low + high) / 2; if b.spans[middle].0 <= at { low = middle + 1 } else { high = middle } }
+    if low > 0 && at <= b.spans[low - 1].1 { .Some(b.spans[low - 1].2) } else { .None }
+}
+
+priv struct Order { when: Vec<str>, made_by_second: Set<u64> }
+
+/// The formats of the logs are those of HemoOrder.java, and those of the result stand in the usage text of dev.
+priv fn order_of(functions: str, logs: Vec<str>) -> Order {
+    let owners = bodies(functions)
+    let (code, made, known): (Set<u64>, Set<u64>, Set<u64>) = (Set.new(), Set.new(), Set.new())
+    let (last, rows): (Map<str, u64>, Vec<str>) = (Map.new(), [])
+    let task = ""
+    for n in 0..logs.len() {
+        let is_second = n == 1
+        for line in logs[n].lines() {
+            let c = line.split("\t")
+            let first = address_of(c.get_cloned(1) ?? "")
+            match c[0] {
+                "task" => task = c[1].clone(),
+                "code" | "clear" => {
+                    let (Option.Some(from), Option.Some(to)) = (first, address_of(c[2])) else { continue }
+                    for at in from..=to {
+                        if c[0] == "code" { let _ = code.insert(at); if is_second { let _ = made.insert(at) } } else { let _ = code.remove(at); let _ = made.remove(at) }
+                    }
+                }
+                "function" => if first is .Some(at) { let _ = known.insert(at) },
+                "unfunction" => if first is .Some(at) { let _ = known.remove(at) },
+                "ref" if c[5] == "ANALYSIS" => {
+                    let key = std.text.join(c.slice(1, 4), "\t")
+                    let is_code = address_of(c[2]) is .Some(to) && code.contains(to)
+                    let is_known = first is .Some(from) && owners.owner(from) is .Some(entry) && known.contains(entry)
+                    last.insert(key.clone(), rows.len())
+                    rows.push("$key\t${c[4]}\t$task\t${if is_code { "code" } else { "-" }}\t${if is_known { "function" } else { "-" }}")
+                }
+                "unref" => { let _ = last.remove(std.text.join(c.slice(1, 4), "\t")) }
+                _ => {}
+            }
+        }
+    }
+    let kept = last.values()
+    kept.sort()
+    Order { when: [rows[i].clone() for i in kept], made_by_second: move made }
+}
+
+priv fn new_folder(path: str) needs { std.sys.Fs } fails { kit.Problem } {
+    if kit.path.is_there(path) { fail kit.problem("$path is there already, and nothing here writes over it") }
+    std.sys.Fs.make_dir_all(path) catch { e => fail broken(e) }
+}
+
+priv fn lines_text(lines: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for line in lines { out.push_str(line); out.push_byte('\n') }
+    out
+}
+
+priv fn first_columns(lines: Vec<str>) -> std.bytes.Bytes {
+    let all = [std.text.join(line.split("\t").slice(0, 4), "\t") for line in lines]
+    all.sort()
+    lines_text(all)
+}
+
+priv fn say_sizes(folder: str) needs { Machine } fails { kit.Problem } {
+    for name in files_in(folder)? { kit.say("$folder/$name: ${line_count(kit.files.read("$folder/$name")?)} lines")? }
+}
+
+priv fn make_order(set: settings.Settings, out: str) -> u8 needs { Machine } fails { kit.Problem } {
+    let (reference, work) = (set.reference.value.clone(), "$out/order-work")
+    let (m0, inputs) = ("$reference/m0", "$reference/m0-work")
+    for name in ["c4", "c6"] { new_folder("$out/$name")? }
+    let g = new_ghidra(set, work)?
+    std.sys.Fs.make_dir_all("$work/tables") catch { e => fail broken(e) }
+    let folders = "${set.root}/apps/constants/ghidra_scripts;${set.root}/tools/reference/ghidra_scripts;$inputs/decomp/tools/ghidra_scripts"
+
+    step_line("import and analysis")?
+    g.headless("import", ["-import", "$reference/default.xbe", "-scriptPath", folders.clone(), "-preScript", "HemoOrder.java", "$work/import.tsv"])?
+    step_line("functions from symbols.txt")?
+    g.headless("functions", ["-process", "default.xbe", "-noanalysis", "-scriptPath", folders.clone(), "-preScript", "HemoOrder.java", "$work/functions.tsv",
+        "-postScript", "CreateFunctions.java", "$inputs/starts.txt", "$work/rejected.txt", "starts", "-postScript", "HemoTables.java", "$work/tables"])?
+    let references = kit.files.read("$m0/references.tsv")?
+    if !same("references of this run and of ref/m0", references, kit.files.read("$work/tables/references.tsv")?)? { fail kit.problem("this run of Ghidra is not the one of $m0") }
+    let final_data: Set<str> = Set.new()
+    for line in kit.files.read_text("$m0/data.tsv")?.lines() { let _ = final_data.insert(line.clone()) }
+    let data = kit.files.read("$work/tables/data.tsv")?
+    for line in std.text.from_utf8_lossy(data).lines() { if !final_data.contains(line) { fail kit.problem("$m0/data.tsv does not have '$line'. The names add data and take none away") } }
+    step_line("plain numbers in all code")?
+    g.headless("numbers", ["-process", "default.xbe", "-noanalysis", "-scriptPath", folders, "-postScript", "HemoNumbers.java", "$work/later.tsv"])?
+
+    let order = order_of(kit.files.read_text("$m0/functions.tsv")?, [kit.files.read_text("$work/import.tsv")?, kit.files.read_text("$work/functions.tsv")?])
+    let analysed = [line.clone() for line in std.text.from_utf8_lossy(references).lines() if line.split("\t")[4] == "ANALYSIS"]
+    if !same("references of the analysis in ref/m0 and in the log", first_columns(analysed), first_columns(order.when))? { fail kit.problem("the log is not whole") }
+    let numbers: Vec<str> = []
+    for line in kit.files.read_text("$m0/instructions.tsv")?.lines() { let at = line.split("\t")[0].clone(); if address_of(at) is .Some(x) && order.made_by_second.contains(x) { numbers.push(at) } }
+    kit.files.write("$out/c4/jumps.tsv", lines_text([row.clone() for row in order.when if row.split("\t")[4] == "Decompiler Switch Analysis"]))?
+    kit.files.write("$out/c4/when.tsv", lines_text(order.when))?
+    kit.files.write("$out/c4/numbers.txt", lines_text(numbers))?
+    for (from, to) in [("later.tsv", "c4/later.tsv"), ("import.tsv", "c6/import.tsv"), ("functions.tsv", "c6/functions.tsv"), ("tables/data.tsv", "c6/data.tsv")] {
+        std.sys.Fs.rename("$work/$from", "$out/$to") catch { e => fail broken(e) }
+    }
+    std.sys.Fs.remove_tree(work) ?? ()
+    for name in ["c4", "c6"] { say_sizes("$out/$name")? }
+    0
+}
+
+priv const PROJECT_OWNER: Option<regex.Matcher> = kit.re.compiled(r#"<STATE NAME="OWNER"[^>]*/>"#)
+
+priv fn make_again(set: settings.Settings, out: str) -> u8 needs { Machine } fails { kit.Problem } {
+    let work = "$out/again-work"
+    for name in ["c3", "c5"] { new_folder("$out/$name")? }
+    let g = new_ghidra(set, work)?
+    copy_folder("${set.reference.value}/m0-work/project", "$work/project")?
+    // Ghidra refuses a project that another user made, and falls back to whoever opens it when this is missing.
+    let owned = "$work/project/P.rep/project.prp"
+    kit.files.write(owned, std.bytes.of_str(kit.re.replaced(PROJECT_OWNER, std.text.from_utf8_lossy(kit.files.read(owned)?), "")))?
+    for (name, app, script, to) in [("functions", "fact-tables", "HemoAgain.java", "$out/c3/again.tsv"), ("stack", "stack-tables", "HemoStackAgain.java", "$out/c5")] {
+        step_line("$name again")?
+        g.headless(name, ["-process", "default.xbe", "-readOnly", "-noanalysis", "-scriptPath", "${set.root}/apps/$app/ghidra_scripts", "-postScript", script.clone(), to.clone()])?
+    }
+    std.sys.Fs.remove_tree(work) ?? ()
+    for name in ["c3", "c5"] { say_sizes("$out/$name")? }
+    0
+}

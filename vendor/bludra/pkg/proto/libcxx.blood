@@ -1,0 +1,179 @@
+namespace proto
+
+// std::sort of LLVM's libc++ (__algorithm/sort.h, sift_down.h, pop_heap.h): Ghidra for macOS is built with it. The one in cpp.blood is that of
+// libstdc++. Both are free to leave equal elements in any order, and Ghidra's C shows it. For records, not for plain numbers.
+
+priv fn exchange<T: std.Copy>(mut v: Vec<T>, a: u64, b: u64) { let x = v[a].clone(); v[a] = v[b].clone(); v[b] = x }
+
+priv fn sort3<T: std.Copy>(mut v: Vec<T>, x: u64, y: u64, z: u64, less: (T, T) -> bool) {
+    if !less(v[y], v[x]) {
+        if !less(v[z], v[y]) { return }
+        exchange(mut v, y, z)
+        if less(v[y], v[x]) { exchange(mut v, x, y) }
+        return
+    }
+    if less(v[z], v[y]) { exchange(mut v, x, z); return }
+    exchange(mut v, x, y)
+    if less(v[z], v[y]) { exchange(mut v, y, z) }
+}
+
+/// Put `v[i]` among the elements before it, down to `lo`.
+priv fn sink<T: std.Copy>(mut v: Vec<T>, lo: u64, i: u64, less: (T, T) -> bool) -> bool {
+    if !less(v[i], v[i - 1]) { return false }
+    let x = v[i].clone()
+    let j = i
+    loop {
+        v[j] = v[j - 1].clone()
+        j -= 1
+        if j == lo || !less(x, v[j - 1]) { break }
+    }
+    v[j] = x
+    true
+}
+
+/// Two to five elements: `__sort3`, and one more after another.
+priv fn sort_few<T: std.Copy>(mut v: Vec<T>, lo: u64, hi: u64, less: (T, T) -> bool) {
+    if hi - lo < 2 { return }
+    if hi - lo == 2 { if less(v[hi - 1], v[lo]) { exchange(mut v, lo, hi - 1) }; return }
+    sort3(mut v, lo, lo + 1, lo + 2, less)
+    for i in lo + 3..hi { let _ = sink(mut v, lo, i, less) }
+}
+
+/// `__insertion_sort_incomplete`: false if it gave up.
+priv fn sort_nearly_done<T: std.Copy>(mut v: Vec<T>, lo: u64, hi: u64, less: (T, T) -> bool) -> bool {
+    if hi - lo <= 5 { sort_few(mut v, lo, hi, less); return true }
+    sort3(mut v, lo, lo + 1, lo + 2, less)
+    let count: u64 = 0
+    for i in lo + 3..hi {
+        if sink(mut v, lo, i, less) { count += 1; if count == 8 { return i + 1 == hi } }
+    }
+    true
+}
+
+/// `__partition_with_equals_on_right`: where the pivot is now, and whether nothing had to move.
+priv fn split_right<T: std.Copy>(mut v: Vec<T>, lo: u64, hi: u64, less: (T, T) -> bool) -> (u64, bool) {
+    let pivot = v[lo].clone()
+    let a = lo + 1
+    let b = hi
+    while less(v[a], pivot) { a += 1 }
+    if a == lo + 1 { while a < b { b -= 1; if less(v[b], pivot) { break } } } else { b -= 1; while !less(v[b], pivot) { b -= 1 } }
+    let done = a >= b
+    while a < b {
+        exchange(mut v, a, b)
+        a += 1
+        while less(v[a], pivot) { a += 1 }
+        b -= 1
+        while !less(v[b], pivot) { b -= 1 }
+    }
+    v[lo] = v[a - 1].clone()
+    v[a - 1] = pivot
+    (a - 1, done)
+}
+
+/// `__partition_with_equals_on_left`: the first element after those equal to the pivot.
+priv fn split_left<T: std.Copy>(mut v: Vec<T>, lo: u64, hi: u64, less: (T, T) -> bool) -> u64 {
+    let pivot = v[lo].clone()
+    let a = lo + 1
+    let b = hi
+    if less(pivot, v[hi - 1]) { while !less(pivot, v[a]) { a += 1 } } else { while a < b && !less(pivot, v[a]) { a += 1 } }
+    if a < b { b -= 1; while less(pivot, v[b]) { b -= 1 } }
+    while a < b {
+        exchange(mut v, a, b)
+        a += 1
+        while !less(pivot, v[a]) { a += 1 }
+        b -= 1
+        while less(pivot, v[b]) { b -= 1 }
+    }
+    v[lo] = v[a - 1].clone()
+    v[a - 1] = pivot
+    a
+}
+
+/// `__partial_sort` of everything: a heap, when the pivots were bad too often.
+priv fn heap_sort<T: std.Copy>(mut v: Vec<T>, lo: u64, hi: u64, less: (T, T) -> bool) {
+    let n = hi - lo
+    let k = (n - 2) / 2 + 1
+    while k > 0 { k -= 1; heap_down(mut v, lo, n, k, less) }
+    while n > 1 {
+        let top = v[lo].clone()
+        // `__floyd_sift_down`: the hole goes to the bottom.
+        let hole: u64 = 0
+        loop {
+            let kid = 2 * hole + 1
+            if kid + 1 < n && less(v[lo + kid], v[lo + kid + 1]) { kid += 1 }
+            v[lo + hole] = v[lo + kid].clone()
+            hole = kid
+            if hole > (n - 2) / 2 { break }
+        }
+        if hole == n - 1 { v[lo + hole] = top } else {
+            let x = v[lo + n - 1].clone()
+            v[lo + n - 1] = top
+            // `__sift_up`.
+            while hole > 0 && less(v[lo + (hole - 1) / 2], x) { v[lo + hole] = v[lo + (hole - 1) / 2].clone(); hole = (hole - 1) / 2 }
+            v[lo + hole] = x
+        }
+        n -= 1
+    }
+}
+priv fn heap_down<T: std.Copy>(mut v: Vec<T>, lo: u64, n: u64, start: u64, less: (T, T) -> bool) {
+    let at = start
+    if n < 2 || (n - 2) / 2 < at { return }
+    let kid = 2 * at + 1
+    if kid + 1 < n && less(v[lo + kid], v[lo + kid + 1]) { kid += 1 }
+    if less(v[lo + kid], v[lo + at]) { return }
+    let top = v[lo + at].clone()
+    loop {
+        v[lo + at] = v[lo + kid].clone()
+        at = kid
+        if (n - 2) / 2 < kid { break }
+        kid = 2 * kid + 1
+        if kid + 1 < n && less(v[lo + kid], v[lo + kid + 1]) { kid += 1 }
+        if less(v[lo + kid], top) { break }
+    }
+    v[lo + at] = top
+}
+
+/// `__introsort` over `v[from..end]`. `leftmost`: nothing stands before it.
+priv fn introsort<T: std.Copy>(mut v: Vec<T>, from: u64, end: u64, room: u64, first: bool, less: (T, T) -> bool) {
+    let lo = from
+    let hi = end
+    let depth = room
+    let leftmost = first
+    loop {
+        let n = hi - lo
+        if n <= 5 { sort_few(mut v, lo, hi, less); return }
+        // Without `leftmost`, C++ relies on the element before `lo` to stop, and stops at the same place.
+        if n < 24 { for i in lo + 1..hi { let _ = sink(mut v, lo, i, less) }; return }
+        if depth == 0 { heap_sort(mut v, lo, hi, less); return }
+        depth -= 1
+        let half = n / 2
+        if n > 128 {
+            sort3(mut v, lo, lo + half, hi - 1, less)
+            sort3(mut v, lo + 1, lo + half - 1, hi - 2, less)
+            sort3(mut v, lo + 2, lo + half + 1, hi - 3, less)
+            sort3(mut v, lo + half - 1, lo + half, lo + half + 1, less)
+            exchange(mut v, lo, lo + half)
+        } else { sort3(mut v, lo + half, lo, hi - 1, less) }
+        if !leftmost && !less(v[lo - 1], v[lo]) { lo = split_left(mut v, lo, hi, less); continue }
+        let (cut, done) = split_right(mut v, lo, hi, less)
+        if done {
+            let left = sort_nearly_done(mut v, lo, cut, less)
+            if sort_nearly_done(mut v, cut + 1, hi, less) {
+                if left { return }
+                hi = cut
+                continue
+            }
+            if left { lo = cut + 1; continue }
+        }
+        introsort(mut v, lo, cut, depth, leftmost, less)
+        leftmost = false
+        lo = cut + 1
+    }
+}
+
+/// Sort as `std::sort` does, which decides the order of elements that compare equal.
+pub fn sort_exact<T: std.Copy>(mut v: Vec<T>, less: (T, T) -> bool) {
+    let n = v.len()
+    if n < 2 { return }
+    introsort(mut v, 0, n, 2 * (63 - n.leading_zeros()), true, less)
+}

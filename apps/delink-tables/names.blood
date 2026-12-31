@@ -1,0 +1,99 @@
+namespace delink_tables.names
+
+// names TABLES XBE (blood build delink_tables.names.main)
+//   Do pkg/labels and Ghidra give the same names? TABLES is ref/m0. This makes the default name of each function that has one, and the names in the
+//   records `name`, `data` and `label` of program.txt from the other tables, and compares both ways. It prints a line for each name that is not
+//   equal, and the counts. The exit status is 1 if there is a difference.
+
+priv struct Judge { out: std.bytes.Bytes = std.bytes.Bytes.new(), bad: u64 = 0 }
+
+/// Compare two lists of names, each in order of address.
+priv fn Judge.compare(mut j: Judge, what: str, ghidra: Vec<(u64, str)>, ours: Vec<(u64, str)>) {
+    let equal: u64 = 0
+    let bad: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < ghidra.len() || k < ours.len() {
+        let a = if i < ghidra.len() { ghidra[i].0 } else { std.u64.MAX }
+        let b = if k < ours.len() { ours[k].0 } else { std.u64.MAX }
+        if a == b && ghidra[i].1 == ours[k].1 { equal += 1; i += 1; k += 1; continue }
+        bad += 1
+        j.out.push_str("$what ")
+        j.out.push_hex(std.num.min(a, b), 8, .Lower)
+        j.out.push_str(": Ghidra ${if a <= b { ghidra[i].1.clone() } else { "nothing" }}, ours ${if b <= a { ours[k].1.clone() } else { "nothing" }}\n")
+        if a <= b { i += 1 }
+        if b <= a { k += 1 }
+    }
+    j.out.push_str("$what: $equal equal, $bad not equal\n")
+    j.bad += bad
+}
+
+/// The rows of functions.tsv whose name nobody gave, with the default name that they have and the one that the rules make.
+priv fn functions(table: Vec<u8>, mut ghidra: Vec<(u64, str)>, mut ours: Vec<(u64, str)>) fails { std.Malformed, std.Overflow } {
+    let rows: Map<str, Vec<str>> = Map.new()
+    let order: Vec<str> = []
+    for line in std.text.from_utf8_lossy(table).lines() {
+        let c = line.split("\t")
+        if c.len() < 6 { fail std.Malformed { at: rows.len() } }
+        order.push(c[0].clone())
+        rows.insert(c[0].clone(), c)
+    }
+    for key in order {
+        let c = rows.get(key) catch { _ => fail std.Malformed { at: 0 } }
+        if c[3] != "DEFAULT" || key.starts_with("EXTERNAL:") { continue }
+        let at = std.num.parse_u64_radix(key, 16)?
+        ghidra.push((at, c[1].clone()))
+        let made = if c[5] == "-" { labels.function_name(at) } else {
+            let t = rows.get(c[5]) catch { _ => fail std.Malformed { at: 0 } }
+            labels.thunk_name(t[1], t[3] == "DEFAULT" && t[5] == "-")
+        }
+        ours.push((at, move made))
+    }
+}
+
+priv fn leads_out(p: delink.Input, at: u64) -> bool {
+    let (first, end) = p.references_from(at)
+    for k in first..end { if p.references[k].primary && p.references[k].to is .External(_) { return true } }
+    false
+}
+
+priv fn compare(a: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow, delink.tables.Bad, program.Bad, xbe.Error } {
+    let j = Judge {}
+    let ghidra: Vec<(u64, str)> = []
+    let ours: Vec<(u64, str)> = []
+    functions(std.sys.Fs.read("${a[0]}/functions.tsv")?, mut ghidra, mut ours)?
+    j.compare("function", ghidra, ours)
+
+    let p = delink.tables.read(a[0], xbe.listing.image(xbe.Image.parse(std.sys.Fs.read(a[1])?)?))?
+    let facts = program.read(std.sys.Fs.read("${a[0]}/program.txt")?)?
+    let tables = labels.Tables.of(p)
+    // DecompileCallback gives data by its start, a byte where nothing stands as data when it has a symbol, and a pointer to a library as something else.
+    let q = program.Program {}
+    let places = p.symbols()
+    for d in p.data { places.push(d.at) }
+    places.sort()
+    for i in 0..places.len() {
+        let at = places[i]
+        if i > 0 && places[i - 1] == at || labels.Facts.holder(tables, at) is .Some(_) { continue }
+        let is_data = if p.data_at(at) is .Some(k) { p.data[k].at == at && !leads_out(p, at) } else { p.unit_at(at) is .None && labels.Facts.is_memory(tables, at) }
+        if is_data { q.data.push(program.Data { at, size: 1, name: "", ty: program.undefined() }) }
+    }
+    labels.records.put_names(tables, p.symbols(), mut q)
+    j.compare("name", [(x.0, x.1.clone()) for x in facts.places], [(x.0, x.1.clone()) for x in q.places])
+    j.compare("data", [(d.at, labels.path(d.within, d.name)) for d in facts.data], [(d.at, labels.path(d.within, d.name)) for d in q.data])
+    j.compare("label", [(l.at, labels.path(l.within, l.name)) for l in facts.labels], [(l.at, labels.path(l.within, l.name)) for l in q.labels])
+    std.sys.Stdio.write_out(j.out)?
+    if j.bad == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() != 2 { std.sys.Stdio.eprintln("usage: names TABLES XBE"); return 2 }
+    try { compare(a)? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+        delink.tables.Bad { file, line } => { std.sys.Stdio.eprintln("${a[0]}/$file:$line: malformed"); 2 }
+        program.Bad { line, why } => { std.sys.Stdio.eprintln("${a[0]}/program.txt:$line: $why"); 2 }
+        xbe.Error { field, why } => { std.sys.Stdio.eprintln("${a[1]}: $field: $why"); 2 }
+        _ => { std.sys.Stdio.eprintln("${a[0]}/functions.tsv is malformed"); 2 }
+    }
+}

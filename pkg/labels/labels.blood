@@ -1,0 +1,229 @@
+namespace labels
+
+// The names of places: the one that somebody gave, or the default one, which Ghidra makes from the address and what is there. Ported from
+// SymbolUtilities, FunctionSymbol, DataDB, DataComponent, PointerDataType, StringDataInstance and DecompileCallback of Ghidra 12.2.
+//
+// One place has one name, but Ghidra writes it in three forms:
+//   apart     name and namespace in two columns: symbols.tsv and functions.tsv of ref/m0, and the records `data`, `label` and `own` of program.txt.
+//             This is `name`. Only `data` records also have places that nothing refers to, such as BYTE_000c1428.
+//   path      "namespace::name": the delinker. This is `path`.
+//   in code   "namespace_name", without the function that holds the place: the `name` records of program.txt, for a goto. This is `in_code`.
+//
+// Not covered, because default.xbe has none: enumerations, typedefs, gaps between the fields of a structure, and texts with letters of another script,
+// where Ghidra writes the script too, such as "u_HAN#".
+
+/// What the names of places follow from. Each question is about one address.
+pub trait Facts {
+    /// What somebody named the place. A function always has a name, also when it is a default one.
+    fn given(f: Self, at: u64) -> Option<Given>;
+    /// The strongest reference to the place.
+    fn used(f: Self, at: u64) -> Use;
+    /// The start of the instruction or the data that holds an address.
+    fn unit(f: Self, at: u64) -> Option<u64>;
+    /// The data that holds an address.
+    fn data(f: Self, at: u64) -> Option<delink.Data>;
+    /// Where the pointer at an address leads, if a reference says so.
+    fn pointee(f: Self, at: u64) -> Option<u64>;
+    /// Eight bytes of memory as a number.
+    fn word(f: Self, at: u64) -> u64;
+    /// The function that has an address in its body.
+    fn holder(f: Self, at: u64) -> Option<Holder>;
+    fn is_memory(f: Self, at: u64) -> bool;
+    /// Whether it is memory that cannot be written and that nothing writes.
+    fn is_constant(f: Self, at: u64) -> bool;
+}
+pub struct Holder { pub entry: u64, pub path: str }
+/// `within` is the path of the namespace, or "" for the global one.
+@derive(Eq)
+pub struct Given { pub name: str, pub within: str = "" }
+@derive(Copy, Eq, Ord)
+pub enum Use { None, Data, Jump, Call }
+pub fn use_of(k: analysis.Reference.Kind) -> Use { match k { .Flow(f) => if f.is_call() { .Call } else { .Jump }, _ => .Data } }
+
+/// The facts of a program whose tables are all in memory.
+pub struct Tables { p: view delink.Input, by: Map<u64, Use>, written: Set<u64>, bodies: Vec<(program.Span, u64)> }
+pub fn Tables.of(p: delink.Input) -> Tables {
+    let (by, written, bodies): (Map<u64, Use>, Set<u64>, Vec<(program.Span, u64)>) = (Map.new(), Set.new(), [])
+    for r in p.references {
+        let .Memory(to) = r.to else { continue }
+        let use = use_of(r.kind)
+        if use > (by.lookup(to) ?? .None) { by.insert(to, use) }
+        if r.kind is .Write | .ReadWrite { let _ = written.insert(to) }
+    }
+    for i in 0..p.functions.len() { for s in p.functions[i].body { bodies.push((s, i)) } }
+    bodies.sort_by { a, b => a.0.first.cmp(b.0.first) }
+    Tables { p, by: move by, written: move written, bodies: move bodies }
+}
+impl Facts for Tables {
+    fn given(f: Self, at: u64) -> Option<Given> {
+        if f.p.function_at(at) is .Some(i) { return .Some(Given { name: f.p.functions[i].name.clone(), within: f.p.functions[i].within.clone() }) }
+        let (first, end) = f.p.labels_at(at)
+        for k in first..end { if f.p.labels[k].primary { return .Some(Given { name: f.p.labels[k].name.clone(), within: f.p.labels[k].within.clone() }) } }
+        .None
+    }
+    fn used(f: Self, at: u64) -> Use { f.by.lookup(at) ?? .None }
+    fn unit(f: Self, at: u64) -> Option<u64> { f.p.unit_at(at) }
+    fn data(f: Self, at: u64) -> Option<delink.Data> { if f.p.data_at(at) is .Some(k) { .Some(f.p.data[k].clone()) } else { .None } }
+    fn pointee(f: Self, at: u64) -> Option<u64> {
+        let (first, end) = f.p.references_from(at)
+        pointee_of(f.p.references.view_of()[first..end])
+    }
+    fn word(f: Self, at: u64) -> u64 { f.p.memory.word(at) }
+    fn holder(f: Self, at: u64) -> Option<Holder> {
+        let i = program.position(f.bodies.len(), at + 1) { k => f.bodies[k].0.first }
+        if i == 0 || at > f.bodies[i - 1].0.last { return .None }
+        let x: view delink.Function = f.p.functions[f.bodies[i - 1].1]
+        .Some(Holder { entry: x.entry, path: path(x.within, x.name) })
+    }
+    fn is_memory(f: Self, at: u64) -> bool { f.p.memory.sections.any { s => at >= s.start && at - s.start < s.size } }
+    fn is_constant(f: Self, at: u64) -> bool { f.p.memory.sections.any({ s => at >= s.start && at - s.start < s.size && !s.write }) && !f.written.contains(at) }
+}
+/// Where a pointer with these references leads.
+pub fn pointee_of(references: [analysis.Reference]) -> Option<u64> {
+    for r in references { if r.primary && r.operand == Option<u32>.Some(0) && r.to is .Memory(to) { return .Some(to) } }
+    .None
+}
+
+/// The name of a place, without its namespace. A default name has none.
+pub fn name<F: Facts>(f: F, at: u64) -> str { if f.given(at) is .Some(g) { g.name.clone() } else { default_name(f, at) } }
+
+pub fn path(within: str, name: str) -> str { if within.is_empty() { name.clone() } else { "$within::$name" } }
+
+/// `function` is the path of the function that holds the place, or "".
+pub fn in_code(within: str, name: str, function: str) -> str {
+    if within.is_empty() || within == function { return name.clone() }
+    let inner = path(function, "")
+    let from = if !function.is_empty() && within.starts_with(inner) { inner.len() } else { 0 }
+    "${within[from..].clone().replace("::", "_")}_$name"
+}
+
+/// The default name of a function.
+pub fn function_name(entry: u64) -> str { with_address("FUN", entry) }
+/// The default name of a function that only jumps to another one. `made` says that the other one has a default name and is no thunk itself.
+/// Its namespace is that of the other function.
+pub fn thunk_name(target: str, made: bool) -> str { if made { "thunk_$target" } else { target.clone() } }
+
+/// The name of a place that nobody named and where no function begins.
+pub fn default_name<F: Facts>(f: F, at: u64) -> str {
+    let used = f.used(at)
+    let plain = match used { .None => "UNK", .Data => "DAT", .Jump => "LAB", .Call => "SUB" }
+    let .Some(start) = f.unit(at) else { return with_address(plain, at) }
+    let skip = at - start
+    let .Some(d) = f.data(start) else {
+        if skip == 0 { return with_address(if used == .Call { "SUB" } else { "LAB" }, at) }
+        return behind(if f.given(start) is .Some(g) { g.name.clone() } else { with_address("LAB", start) }, skip)
+    }
+    if skip > 0 && has_parts(d.ty) {
+        let (first, rest) = part(d.ty, d.size.to_u64(), skip)
+        return behind("${name(f, start)}$rest", skip - first)
+    }
+    if skip > 0 && f.given(start) is .Some(g) { return behind(g.name, skip) }
+    behind(with_address(prefix(f, d, skip) ?? plain, start), skip)
+}
+
+/// Such as LAB_00012f43+1.
+priv fn behind(name: str, skip: u64) -> str {
+    if skip == 0 { name.clone() } else if skip < 10 { "$name+$skip" } else { "$name+0x${hex(skip, 1)}" }
+}
+priv fn with_address(prefix: str, at: u64) -> str { "${prefix}_${hex(at, 8)}" }
+priv fn hex(n: u64, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n, width, .Lower)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether Ghidra names the inside of the data after its parts. It names a text as a whole, also an array of `char`.
+priv fn has_parts(ty: delink.Type) -> bool { match ty { .Struct { .. } => true, .Array { of, .. } => !is_char(of.view()), _ => false } }
+priv fn is_char(ty: delink.Type) -> bool { if ty is .Plain(name) { name == "char" } else { false } }
+
+/// The innermost part of a type that holds the byte at `skip`: where it begins, and its name behind that of the whole, such as ".Signature[201]".
+priv fn part(ty: delink.Type, size: u64, skip: u64) -> (u64, str) {
+    match ty {
+        .Array { count, of } => {
+            let each = if count == 0 { 0 } else { size / count.to_u64() }
+            if each == 0 { return (0, "") }
+            let i = skip / each
+            let (first, rest) = part(of.view(), each, skip % each)
+            return (i * each + first, "[$i]$rest")
+        }
+        .Struct { fields, .. } => for f in fields {
+            let from = f.offset.to_u64()
+            if skip < from || skip - from >= f.size.to_u64() { continue }
+            let (first, rest) = part(f.ty, f.size.to_u64(), skip - from)
+            return (from + first, ".${f.name}$rest")
+        }
+        _ => {}
+    }
+    (0, "")
+}
+
+/// What stands in front of the address in the default name of data, if its type has something to say. `skip` is how far into a text the name begins.
+priv fn prefix<F: Facts>(f: F, d: delink.Data, skip: u64) -> Option<str> {
+    let at = d.at + skip
+    let size = d.size.to_u64() - skip
+    match d.ty {
+        .Pointer => .Some(of_pointer(f, d.at)),
+        .Array { of, .. } => if is_char(of.view()) { .Some(of_text(f, "s", at, size, 1, true)) } else { of_type(d.ty) },
+        .Plain(name) => match name {
+            "string" | "TerminatedCString" => .Some(of_text(f, "s", at, size, 1, false)),
+            "unicode" | "TerminatedUnicode" => .Some(of_text(f, "u", at, size, 2, false)),
+            "char" => .Some(of_char((f.word(d.at) & 0xff).to_u8())),
+            _ => of_type(d.ty),
+        },
+        _ => of_type(d.ty),
+    }
+}
+
+/// The same from the type alone.
+priv fn of_type(ty: delink.Type) -> Option<str> {
+    match ty {
+        .Pointer => .Some("PTR"),
+        .Struct { name, .. } => .Some(name.clone()),
+        .Array { of, .. } => if of.view() is .Plain("undefined") { .Some("ARRAY") } else {
+            // Ghidra writes "null" when the elements have nothing to say.
+            .Some("${of_type(of.view()) ?? "null"}_ARRAY")
+        }
+        .Plain(name) => if name.starts_with("undefined") { .None } else { .Some(std.text.ascii_upper_str(name)) },
+    }
+}
+
+/// The first 32 characters of a text, with "_" for each gap of others. `ends` says that the first zero ends it.
+priv fn of_text<F: Facts>(f: F, letter: str, at: u64, size: u64, width: u64, ends: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${letter}_")
+    let empty = out.len()
+    let gap = false
+    for i in 0..size / width {
+        if out.len() - empty >= 32 { break }
+        let c = f.word(at + i * width) & ((1 << (width * 8)) - 1)
+        if ends && c == 0 { break }
+        if c <= 0x20 || c >= 0x7f { gap = true; continue }
+        if gap && out.len() > empty { out.push_byte('_') }
+        gap = false
+        out.push_byte(c.to_u8())
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Such as CHAR_A or CHAR_01h.
+priv fn of_char(c: u8) -> str {
+    if c < 0x20 || c >= 0x80 { return "CHAR_${hex(c.to_u64(), 2)}h" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("CHAR_")
+    out.push_byte(c)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn of_pointer<F: Facts>(f: F, at: u64) -> str {
+    let .Some(to) = f.pointee(at) else { return "PTR" }
+    if f.given(to) is .Some(g) { return if g.name == function_name(to) { "PTR_FUN" } else { "PTR_${g.name}" } }
+    if to == at { return "PTR_LOOP" }
+    if f.data(to) is .Some(d) {
+        let (first, _) = part(d.ty, d.size.to_u64(), to - d.at)
+        if f.pointee(d.at + first) is .Some(next) { return if next == at || next == to { "PTR_LOOP" } else { "PTR_PTR" } }
+    }
+    let n = default_name(f, to)
+    let own = "_${hex(to, 8)}"
+    let end = if n.ends_with(own) { n.len() - own.len() } else { n.len() }
+    "PTR_${n[..end].clone().replace("::", "_")}"
+}

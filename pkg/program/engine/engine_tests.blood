@@ -1,0 +1,161 @@
+namespace program.engine
+
+// A program of 39 bytes with two functions:
+//
+//   1000  mov eax,[0x2000]; push eax; call 0x1020; add esp,4; ret
+//   1020  mov eax,[esp+4]; add eax,eax; ret
+
+priv fn image() -> Vec<Section> {
+    let code: Vec<u8> = b"\xa1\x00\x20\x00\x00\x50\xe8\x15\x00\x00\x00\x83\xc4\x04\xc3"
+    while code.len() < 0x20 { code.push(0) }
+    code.append_copy(b"\x8b\x44\x24\x04\x01\xc0\xc3")
+    [Section { at: 0x1000, size: 0x1000, bytes: move code }, Section { at: 0x2000, size: 0x1000, bytes: b"\x07\x00\x00\x00" }]
+}
+priv fn base(name: str, id: u64, size: u32, kind: program.Kind) -> program.Type { .Base { name: name.clone(), id: 0xc000_0000_0000_0000 | id, size, kind, letters: .No } }
+priv fn named(name: str, id: u64) -> program.Type { .Named { name: name.clone(), id: 0xc000_0000_0000_0000 | id, size: .None } }
+priv fn made_up() -> program.Program {
+    let p = program.Program {}
+    p.core = [
+        base("undefined", 0, 1, .Unknown), base("undefined1", 0xbd, 1, .Unknown), base("undefined2", 0xbe, 2, .Unknown), base("undefined4", 0xc0, 4, .Unknown), base("undefined8", 0xc4, 8, .Unknown),
+        base("int", 0x99, 4, .Int), base("short", 0xad, 2, .Int), base("longlong", 0x9e, 8, .Int), base("sbyte", 0xae, 1, .Int),
+        base("uint", 0xcd, 4, .Uint), base("ushort", 0xd2, 2, .Uint), base("ulonglong", 0xd0, 8, .Uint), base("byte", 0x7a, 1, .Uint),
+        base("bool", 0x79, 1, .Bool), base("float", 0x8a, 4, .Float), base("double", 0x82, 8, .Float), base("void", 0xd3, 0, .Void), base("code", 0x2000_0000_0000_0001, 1, .Code),
+        .Base { name: "char", id: 0xc000_0000_0000_007b, size: 1, kind: .Int, letters: .Char },
+    ]
+    p.blocks = [program.Block { name: ".text", span: program.Span { first: 0x1000, last: 0x1fff }, execute: true }, program.Block { name: ".data", span: program.Span { first: 0x2000, last: 0x2fff }, write: true }]
+    p.data = [program.Data { at: 0x2000, size: 4, name: "counter", named_by: .Symbol, ty: named("int", 0x99) }]
+    p.functions = [
+        program.Function { entry: 0x1000, name: "tick", body: [program.Span { first: 0x1000, last: 0x100e }], purge: .Some(0), comments: [program.Comment { at: 0x1000, place: .Header, text: "Made up" }] },
+        program.Function {
+            entry: 0x1020, name: "twice", body: [program.Span { first: 0x1020, last: 0x1026 }], purge: .Some(0), convention: .Some("__cdecl"),
+            returns: .Some(program.Returned { ty: named("int", 0x99), at: .Register { offset: 0, size: 4 } }),
+            params: [program.Param { name: "n", ty: named("int", 0x99), at: .Stack { offset: 4, size: 4 } }],
+        },
+    ]
+    move p
+}
+
+priv fn language() -> ir.Env needs { std.sys.Env, std.sys.Fs } fails { ir.BadEnv, NotFound } {
+    let s = langs.Shelf.open("${settings.processors()}/x86/data/languages")
+    let _ = s.fetch("x86:LE:32:default:windows")?
+    s.envs.pop()?
+}
+priv fn whole(move p: program.Program) -> Engine needs { std.sys.Env, std.sys.Fs } fails { Failed, ir.BadEnv, NotFound } { Engine.with_all(language()?, image(), move p)? }
+/// An engine that reads the records of a text on demand.
+priv struct Asking { e: OnDemand, index: program.Index }
+priv fn Asking.c(mut a: Asking, at: u64) -> str fails { Failed } { a.e.c(a.index, at)? }
+priv fn asking(text: str) -> Asking needs { std.sys.Env, std.sys.Fs } fails { Failed, program.Bad, ir.BadEnv, NotFound } {
+    let index = program.Index.open(std.bytes.of_str(text))?
+    Asking { e: OnDemand.new(language()?, image(), index)?, index: move index }
+}
+priv fn text(p: program.Program) -> str { std.text.from_utf8_lossy(program.write(p)) }
+priv fn why(mut e: Asking, at: u64) -> str { match try e.c(at) { .Ok(_) => "", .Err(x) => x.why.clone() } }
+
+priv const TICK: str = """
+
+    /* Made up */
+
+    void tick(void)
+
+    {
+      twice(counter);
+      return;
+    }
+
+
+    """
+priv const TWICE: str = """
+
+    int __cdecl twice(int n)
+
+    {
+      return n * 2;
+    }
+
+
+    """
+
+test "the C has the names, types and comments of the facts" {
+    provide { std.sys.Host } {
+        let e = whole(made_up())?
+        assert e.c(0x1000)? == TICK
+        assert e.c(0x1020)? == TWICE
+    }
+}
+
+test "a function that asks for its records gets the same C" {
+    provide { std.sys.Host } {
+        let e = asking(text(made_up()))?
+        assert e.c(0x1020)? == TWICE
+        assert e.c(0x1000)? == TICK
+        assert e.c(0x1020)? == TWICE
+    }
+}
+
+test "another name of a function shows where it is called" {
+    provide { std.sys.Host } {
+        let p = made_up()
+        p.functions[1].name = "double"
+        let e = whole(move p)?
+        assert e.c(0x1000)? == TICK.replace("twice", "double")
+    }
+}
+
+test "a function that fails says why, and the next one has its C" {
+    provide { std.sys.Host } {
+        // The record of the data, which only `tick` asks for, is broken.
+        let t = text(made_up())
+        let e = asking(t.replace("name=\"counter\"", "nome=\"counter\""))?
+        assert why(mut e, 0x1000).starts_with("line 5: ")
+        assert e.c(0x1020)? == TWICE
+        assert why(mut e, 0x1001) == "no function begins at 00001001"
+        assert e.c(0x1020)? == TWICE
+    }
+}
+
+test "facts that the engine cannot use are refused before the first function" {
+    provide { std.sys.Host } {
+        let p = made_up()
+        p.data[0].ty = named("missing", 1)
+        let e = language()?
+        assert (try Engine.with_all(move e, image(), move p)) is .Err(_)
+    }
+}
+
+// mov eax,[esp+4]; cmp eax,1; ja 1018; jmp [eax*4 + 2000]; ret; inc eax; ret; and at 1018 xor eax,eax; ret
+priv const SWITCH: [u8; 27] = b"\x8b\x44\x24\x04\x83\xf8\x01\x77\x0f\xff\x24\x85\x00\x20\x00\x00\xc3\x40\xc3\xcc\xcc\xcc\xcc\xcc\x31\xc0\xc3"
+// mov eax,[esp+4]; xor ecx,ecx; test ecx,ecx; jnz 100b; ret; and at 100b, which is never reached:
+// cmp eax,1; ja 1019; jmp [eax*4 + 2000]; ret; ret; xor eax,eax; ret
+priv const NEVER_REACHED: [u8; 28] = b"\x8b\x44\x24\x04\x31\xc9\x85\xc9\x75\x01\xc3\x83\xf8\x01\x77\x09\xff\x24\x85\x00\x20\x00\x00\xc3\xc3\x31\xc0\xc3"
+
+/// A program with one function at 1000 and the numbers of its switch at 2000.
+priv fn choosing(code: Vec<u8>, last: u64, table: Vec<u8>) -> Engine needs { std.sys.Env, std.sys.Fs } fails { Failed, ir.BadEnv, NotFound } {
+    let p = made_up()
+    p.data = []
+    p.blocks[1].write = false
+    p.functions = [program.Function { entry: 0x1000, name: "choose", body: [program.Span { first: 0x1000, last }] }]
+    let memory: Vec<Section> = [Section { at: 0x1000, size: 0x1000, bytes: code.clone() }, Section { at: 0x2000, size: 0x1000, bytes: table.clone() }]
+    Engine.with_all(language()?, memory, move p)?
+}
+
+test "a switch has its targets, their values and the numbers that it reads" {
+    provide { std.sys.Host } {
+        let e = choosing(SWITCH.to_vec(), 0x100f, b"\x10\x10\x00\x00\x11\x10\x00\x00")?
+        let t = e.jump_tables(0x1000)?
+        assert t.len() == 1 && t[0].at == 0x1009
+        // The last one is for all other values.
+        assert t[0].to == [0x1010, 0x1011, 0x1018] && t[0].values == [0, 1]
+        assert t[0].reads == [TableRead { at: 0x2000, size: 4, count: 2 }]
+        assert (try e.jump_tables(0x1001)) is .Err(_)
+    }
+}
+
+test "a switch in code that is never reached is found, and the C still leaves that code out" {
+    provide { std.sys.Host } {
+        let e = choosing(NEVER_REACHED.to_vec(), 0x101b, b"\x17\x10\x00\x00\x18\x10\x00\x00")?
+        let t = e.jump_tables(0x1000)?
+        assert t.len() == 1 && t[0].at == 0x1010
+        assert t[0].to == [0x1017, 0x1018, 0x1019] && t[0].values == [0, 1]
+        assert !e.c(0x1000)?.contains("switch")
+    }
+}

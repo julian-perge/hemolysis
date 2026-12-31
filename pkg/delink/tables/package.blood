@@ -1,0 +1,6 @@
+Package {
+    name: "delink.tables"
+    caps: [.Fs]
+    deps: [Dep { name: "delink" }, Dep { name: "program" }, Dep { name: "analysis" }, Dep { name: "listing" }]
+    test_caps: [.Fs, .Env]
+}

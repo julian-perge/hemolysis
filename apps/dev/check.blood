@@ -1,0 +1,161 @@
+namespace dev
+
+priv const RUNS_KEPT: u64 = 10
+
+priv const RUN: Option<regex.Matcher> = kit.re.compiled(r"^\d{8}-\d{6}-\d+$")
+
+priv const WAITED: Option<regex.Matcher> = kit.re.compiled(r"^slot: waited (\d+) s$")
+
+priv struct Request { names: Vec<str> = [], is_fast: bool = false, is_list: bool = false }
+
+priv fn request(words: Vec<str>, all: Vec<Step>) -> Request fails { kit.Problem } {
+    let r = Request {}
+    for word in words {
+        if word == "--fast" { r.is_fast = true; continue }
+        if word == "--list" { r.is_list = true; continue }
+        if !all.any({ step => step.name == word }) { fail kit.problem("no step $word, see dev check --list") }
+        r.names.push(word.clone())
+    }
+    r
+}
+
+priv fn line_of(step: Step) -> str {
+    let line = ""
+    std.text.push_pad_end(mut line, step.name, 10, std.text.Char(' '))
+    if step.is_alone { return "$line alone, after all others" }
+    let after = if step.after.is_empty() { "" } else { ", after ${std.text.join(step.after, ", ")}" }
+    "$line ${if step.is_heavy { "heavy" } else { "light" }}$after"
+}
+
+/// What the log of a step says: the seconds that slot waited for a place, and the lines of the step itself.
+priv struct Said { waited: u64 = 0, lines: Vec<str> = [] }
+
+priv fn said(log: str) -> Said {
+    let all = Said {}
+    for line in log.lines() {
+        if kit.re.groups(WAITED, line.trim()) is .Some(found) { all.waited += std.num.parse_u64(found[1]) ?? 0 }
+        if line.trim() != "" && !line.starts_with("slot: ") { all.lines.push(line.clone()) }
+    }
+    all
+}
+
+/// The report about a step that ended, and whether it is right. A step that says nothing is not: its program may be another one, or none.
+priv fn report(name: str, exit: std.sys.Exit, seconds: u64, log: str, path: str) -> (str, bool) {
+    let found = said(log)
+    let good = exit is .Code(0) && !found.lines.is_empty()
+    let line = if good { "ok    " } else { "FAIL  " }
+    std.text.push_pad_end(mut line, name, 10, std.text.Char(' '))
+    std.text.push_pad_start(mut line, "${seconds - std.num.min(seconds, found.waited)}", 5, std.text.Char(' '))
+    line.push(" s  ")
+    let count = found.lines.len()
+    if good { line.push(found.lines[count - 1]) }
+    else {
+        line.push(if exit is .Code(0) { "it said nothing" } else { "${kit.run.code(exit)} is its exit code" })
+        line.push(", $path")
+        for last in found.lines.view_of()[count - std.num.min(count, 20)..] { line.push("\n      $last") }
+    }
+    if found.waited > 0 { line.push(" (after ${found.waited} s of waiting for a place)") }
+    (line, good)
+}
+
+priv struct Running { step: Step, start: u64, log: str, scratch: str }
+
+/// Starts the step as a program of its own, so that nothing it does can end the others.
+priv fn start(step: Step, at: Place, run: str, places: u64, mut running: Vec<Running>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let log = "$run/${step.name}.log"
+    let scratch = "$run/${step.name}"
+    std.sys.Fs.make_dir_all(scratch)?
+    let words: Vec<str> = if step.is_heavy { [tool(at, "slot"), "heavy"] } else { [] }
+    if step.is_alone { words.append_move(["--places", "$places"]) }
+    words.append_move([tool(at, "dev"), "step", step.name.clone(), scratch.clone()])
+    let streams = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(kit.run.command(words, at.set.root), streams)?
+    running.push(Running { step: step.clone(), start: std.sys.Clock.now(), log, scratch })
+    child
+}
+
+/// The place in `waiting` of a step that can start now.
+priv fn next(waiting: Vec<Step>, running: Vec<Running>, places: u64) -> Option<u64> {
+    let heavy: u64 = 0
+    for one in running { if one.step.is_heavy { heavy += 1 } }
+    waiting.find_index { step =>
+        (!step.is_heavy || heavy < places) && !step.after.any({ name => waiting.any({ s => s.name == name }) || running.any({ r => r.step.name == name }) })
+    }
+}
+
+/// Runs the steps, as many at the same time as fit. Returns how many are wrong.
+priv fn run_steps(move waiting: Vec<Step>, at: Place, run: str, places: u64) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem, std.sys.IoError, NotFound } {
+    let children = Vec.new_linear<std.sys.IoChild>()
+    defer Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+    let running: Vec<Running> = []
+    let wrong: u64 = 0
+    while !waiting.is_empty() || !running.is_empty() {
+        while next(waiting, running, places) is .Some(i) {
+            children.push_linear(start(waiting.remove(i)?, at, run, places, mut running)?)
+        }
+        for i in 0..running.len() {
+            let .Some(exit) = children[i].wait_within(0)? else { continue }
+            std.sys.IoChild.abort(children.swap_remove(i)?)
+            let one = running.swap_remove(i)?
+            let seconds = (std.sys.Clock.now() - one.start) / 1_000_000_000
+            let (line, good) = report(one.step.name, exit, seconds, kit.files.read_text(one.log)?, one.log)
+            kit.say(line)?
+            if !good { wrong += 1 }
+            std.sys.Fs.remove_tree(one.scratch) ?? ()
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000))
+    }
+    wrong
+}
+
+/// A new folder for the logs. The last runs stay.
+priv fn new_run(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { kit.Problem, std.sys.IoError } {
+    let all = "$root/target/check"
+    std.sys.Fs.make_dir_all(all)?
+    let old = [name.clone() for name in kit.files.names(all)? if kit.re.matches(RUN, name)]
+    for name in old.view_of()[..old.len() - std.num.min(old.len(), RUNS_KEPT - 1)] { std.sys.Fs.remove_tree("$all/$name") ?? () }
+    let run = "$all/${std.time.format_civil(std.time.local(std.sys.Clock.wall())?, "%Y%m%d-%H%M%S")}-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(run)?
+    run
+}
+
+priv fn check(set: settings.Settings, memory: u64, words: Vec<str>) -> u8
+    needs { Machine } fails { kit.Problem } {
+    let at = Place { set: set.clone(), scratch: "", blood: blood_path()? }
+    let all = table(at)
+    let asked = request(words, all)?
+    if asked.is_list {
+        for step in all { kit.say(line_of(step))? }
+        return 0
+    }
+    // The steps and this command come from the same sources, so a new dev takes over. A step that needs hemo builds it.
+    if build(set, ["slot", "check", "dev"])? {
+        let again: Vec<str> = [tool(at, "dev"), "check"]
+        for word in words { again.push(word.clone()) }
+        return kit.run.attached_in(again, "")?
+    }
+    let .Some(places) = set.places(memory) else { fail kit.problem("slots (${set.slots.from}) is ${set.slots.value}, not a number from 1 to 64") }
+    let chosen = [step.clone() for step in all if asked.names.is_empty() || asked.names.contains(step.name)]
+    let ready = [step.clone() for step in chosen if !(asked.is_fast && step.is_heavy)]
+    let left = [step.name.clone() for step in chosen if asked.is_fast && step.is_heavy]
+    try {
+        let run = new_run(set.root)?
+        let count = ready.len()
+        let wrong = run_steps(move ready, at, run, places)?
+        kit.say("${count - wrong} of $count steps are right, logs in $run")?
+        if !left.is_empty() { kit.say("not run, because of --fast: ${std.text.join(left, ", ")}")? }
+        if wrong == 0 && count > 0 { 0 } else { 1 }
+    } catch {
+        kit.Problem { why } => fail kit.problem(why),
+        NotFound { .. } => fail kit.problem("a step is lost"),
+        std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}"),
+    }
+}
+
+/// One step, as `check` starts it.
+priv fn step(set: settings.Settings, name: str, scratch: str) -> u8 needs { Machine } fails { kit.Problem } {
+    let t = Table { wanted: name.clone() }
+    steps(mut t, Place { set: set.clone(), scratch: scratch.clone(), blood: blood_path()? })?
+}

@@ -1,0 +1,79 @@
+namespace commands
+
+// How answers look: one fact in each line, or one JSON object in each line. `Answer` counts the lines, so every command cuts and says so in the same way.
+
+pub const FOUND: u8 = 0
+pub const NOT_FOUND: u8 = 1
+pub const REFUSED: u8 = 2
+pub const FAILED: u8 = 3
+
+priv const LIMIT: u64 = 200
+
+pub struct Answer {
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub errors: Vec<str> = []
+    pub code: u8 = 0
+    pub json: bool = false
+    /// What the command writes, and nothing else does: each path below `folder`, and its bytes. The rest of the answer counts only when that works.
+    pub folder: str = ""
+    pub files: Vec<(str, Vec<u8>)> = []
+    /// 0 for no limit.
+    priv limit: u64 = LIMIT
+    priv lines: u64 = 0
+}
+
+pub fn Answer.of(a: Args) -> Answer { Answer { json: a.json, limit: a.number("limit") ?? LIMIT } }
+
+/// For a command that never cuts.
+pub fn Answer.whole(a: Args) -> Answer { Answer { json: a.json, limit: 0 } }
+
+/// A text that has its own line ends.
+pub fn Answer.text(mut a: Answer, text: str) { a.out.push_str(text) }
+
+/// One line, without its end.
+pub fn Answer.line(mut a: Answer, line: str) {
+    a.lines += 1
+    if a.limit != 0 && a.lines > a.limit { return }
+    a.out.push_str(line)
+    a.out.push_byte('\n')
+}
+
+@derive(std.Json)
+priv struct Nothing { at: str, error: str }
+@derive(std.Json, Copy)
+priv struct Missing { missing: u64 }
+
+/// There is no answer for one address. The others still count.
+pub fn Answer.nothing(mut a: Answer, at: str, why: str) {
+    a.error(at, why, NOT_FOUND)
+}
+
+/// The same when hemo is to blame.
+pub fn Answer.failed(mut a: Answer, at: str, why: str) { a.error(at, why, FAILED) }
+
+priv fn Answer.error(mut a: Answer, at: str, why: str, code: u8) {
+    a.code = std.num.max(a.code, code)
+    a.errors.push("$at: $why")
+    if a.json { a.out.push_str("${std.json.encode(Nothing { at: at.clone(), error: why.clone() })}\n") }
+}
+
+/// A part of the answer for one address is missing.
+pub fn Answer.partly(mut a: Answer, at: str, why: str) {
+    a.code = std.num.max(a.code, NOT_FOUND)
+    a.errors.push("$at: $why")
+}
+
+/// The request makes no sense, which only the command itself can tell.
+pub fn Answer.refused(why: str) -> Answer { Answer { code: REFUSED, errors: [why.clone()] } }
+
+/// The last line of an answer that was cut.
+pub fn Answer.close(mut a: Answer) {
+    if a.limit == 0 || a.lines <= a.limit { return }
+    let missing = a.lines - a.limit
+    if a.json { a.out.push_str("${std.json.encode(Missing { missing })}\n") } else { a.out.push_str("... $missing more, use --limit ${a.lines}\n") }
+}
+
+/// 8 capital hex digits, as in the text output.
+pub fn hex8(v: u32) -> str { std.text.fmt_hex_u64_upper(v.to_u64(), 8) }
+/// The same with 0x, as in JSON.
+pub fn address(v: u32) -> str { "0x${hex8(v)}" }

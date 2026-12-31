@@ -1,0 +1,1 @@
+Package { name: "delink.reloc", caps: [], deps: [Dep { name: "delink" }, Dep { name: "listing" }, Dep { name: "program" }, Dep { name: "analysis" }] }

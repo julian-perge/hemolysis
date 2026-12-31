@@ -1,0 +1,129 @@
+namespace commands.check
+
+/// .text at 0x11000 (0x100 bytes) and .data at 0x12000 (0x40 bytes):
+///   11000  mov eax,0x12000; call 0x11020; ret
+///   11020  mov eax,[esp+4]; inc eax; ret
+///   11030  nop, and then bytes that are no instruction
+///   11040  jmp 0x11020
+///   11080  the slot of NtCreateEvent
+/// Everything else in .text is padding. `patch` changes one byte.
+priv fn game_file(patch: (u64, u8)) -> Vec<u8> fails { std.Malformed } {
+    let d = Vec.filled<u8>(0x700, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    for (at, v) in [(0x104u64, 0x10000u32), (0x108, 0x500), (0x10C, 0x4000), (0x110, 0x178), (0x118, 0x10178), (0x11C, 2), (0x120, 0x10380), (0x128, 0x11000 ^ 0xA8FC_57AB), (0x158, 0x11080 ^ 0x5B6D_40B6), (0x178, 0x1D0)] { d.put_u32_le(at, v) }
+    let sections = [[0x6u32, 0x11000, 0x100, 0x500, 0x100, 0x10480], [0x7u32, 0x12000, 0x40, 0x600, 0x30, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { d.put_u32_le(0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.data\0", 0, 12)
+    for i in 0x500u64..0x600 { d[i] = 0xcc }
+    for x in [(0x500u64, "b800200100e816000000c3"), (0x520, "8b44240440c3"), (0x530, "90ffff"), (0x540, "ebde"), (0x580, "bd00008000000000")] { let bytes = std.enc.hex_decode_vec(x.1)?; for i in 0..bytes.len() { d[x.0 + i] = bytes[i] } }
+    d[patch.0] = patch.1
+    d
+}
+priv const NO_PATCH: (u64, u8) = (0x5ff, 0xcc)
+priv const HEAD: str = "address\tkind\tsize\tname\ttier\tevidence\n"
+priv const TICK: str = "0x00011000\tfunction\t11\ttick\tsdk\tx\n"
+priv const DOUBLE: str = "0x00011020\tfunction\t6\tDouble\tsdk\tx\n"
+priv const REST: str = "0x00011040\tfunction\t2\tJump\tsdk\tx\n0x00011080\tdata\t4\tNtCreateEvent\tsdk\tx\n0x00012000\tdata\t0\tg_Hud\tsdk\tx\n"
+
+/// What hemo check says of a symbols.txt, without the line that says that our own facts have no data yet.
+priv fn said(symbols: str, library: str = "", patch: (u64, u8) = NO_PATCH, json: bool = false) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError, commands.Refused } {
+    std.sys.Fs.make_dir_all("/t")?
+    std.sys.Fs.write("/g.xbe", game_file(patch)?)?
+    std.sys.write_text("/s.txt", symbols)?
+    std.sys.write_text("/t/xbsymdb.tsv", "address\tlibrary\tname\tsource\n")?
+    std.sys.write_text("/t/library.tsv", "address\tkind\tvalue\tsource\n$library")?
+    std.sys.write_text("/t/types.tsv", "name\tid\tdefinition\tsource\n")?
+    let c = all()[0]
+    let a = commands.Args.new()
+    a.json = json
+    let g = commands.Game.load(commands.Files.find("/", commands.Given {})?, c.reads(a))?
+    g.find_facts(c.reads(a), project.Cache.off(""))
+    let out = check(g, a)
+    (std.text.from_utf8_lossy(out.out).replace("not checked: where data begins, because the facts about the code have no data\n", ""), out.code)
+}
+priv fn env() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HEMO_GAME", "/g.xbe"), ("HEMO_SYMBOLS", "/s.txt"), ("HEMO_TABLES", "/t")])? }
+
+test "a file without a mistake has no finding" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        assert said("$HEAD$TICK$DOUBLE$REST")? == ("3 functions and 2 data rows, 0 findings\n", commands.FOUND)
+        let (json, _) = said("$HEAD$TICK$DOUBLE$REST", "", NO_PATCH, true)?
+        assert json.starts_with("{\"functions\":3,\"data\":2,\"findings\":0,")
+    }
+}
+
+test "a wrong start or size is named with its line and the reason" {
+    let cases: Vec<(str, str)> = [
+        ("0x00011010\tfunction\t1\tx\tsdk\tx\n", "there is only padding here, the byte 0xCC")
+        ("0x00011030\tfunction\t1\tx\tsdk\tx\n", "its code goes on to 0x00011031, where the bytes are no instruction")
+        ("0x00011031\tfunction\t1\tx\tsdk\tx\n", "the bytes here are no instruction")
+        ("0x00011082\tfunction\t1\tx\tsdk\tx\n", "it is in the data at 0x00011080, which has 4 bytes")
+        ("0x00012004\tfunction\t1\tx\tsdk\tx\n", "the section .data holds no code")
+        ("0x00010004\tfunction\t1\tx\tsdk\tx\n", "the section headers holds no code")
+        ("0x00020000\tfunction\t1\tx\tsdk\tx\n", "the game has no memory there")
+        ("0x00020000\tdata\t0\tx\tsdk\tx\n", "the game has no memory there")
+        ("0x00011005\tdata\t0\tx\tsdk\tx\n", "it is in code, at the instruction 0x00011005 of tick")
+        ("0x00011006\tdata\t0\tx\tsdk\tx\n", "it is in code, at the instruction 0x00011005 of tick")
+        ("0x00011081\tdata\t0\tx\tsdk\tx\n", "it is in the middle of the data at 0x00011080, which has 4 bytes")
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        for c in cases {
+            let wanted = "/s.txt:7: ${c.0[..10]} x: ${c.1}\n"
+            let (text, code) = said("$HEAD$TICK$DOUBLE$REST${c.0}")?
+            assert text.ends_with(" rows, 1 finding\n$wanted") && code == commands.NOT_FOUND
+        }
+        // The new function takes the rest of the one that it is in.
+        let inside = said("$HEAD$TICK$DOUBLE${REST}0x00011001\tfunction\t5\tx\tsdk\tx\n")?.0
+        assert inside.contains(" 2 findings\n/s.txt:2: 0x00011000 tick: the row says 11 bytes, and the body has 5 bytes\n/s.txt:7: 0x00011001 x: it is inside the instruction at 0x00011000 of tick\n")
+        for n in [5u32, 7] {
+            let (size, _) = said("$HEAD$TICK${DOUBLE.replace("\t6\t", "\t$n\t")}$REST")?
+            assert size.ends_with("1 finding\n/s.txt:3: 0x00011020 Double: the row says $n bytes, and the body has 6 bytes\n")
+        }
+        // The byte 0xCC in an instruction and in data is no padding.
+        let number = said("$HEAD$TICK$DOUBLE${REST}0x00011001\tfunction\t5\tx\tsdk\tx\n", "", (0x501, 0xcc))?.0
+        assert number.contains("\n/s.txt:7: 0x00011001 x: it is inside the instruction at 0x00011000 of tick\n")
+        let slot = said("$HEAD$TICK$DOUBLE${REST.replace("data\t4\tNtCreateEvent", "function\t1\tx")}", "", (0x580, 0xcc))?.0
+        assert slot.contains("\n/s.txt:5: 0x00011080 x: it is in the data at 0x00011080, which has 4 bytes\n")
+    }
+}
+
+test "a start that the code before runs into is wrong, unless something calls it" {
+    let row = "0x00011024\tfunction\t2\tx\tsdk\tx\n"
+    let double = DOUBLE.replace("\t6\t", "\t4\t")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        assert said("$HEAD$TICK$double$REST$row")?.0.ends_with("1 finding\n/s.txt:7: 0x00011024 x: the code of Double goes on into it at 0x00011020, and nothing calls it or points at it\n")
+        // Now tick calls 11024.
+        assert said("$HEAD$TICK$double$REST$row", "", (0x506, 0x1a))?.0.ends_with(", 0 findings\n")
+    }
+}
+
+test "a function that is called, one of library.tsv and an import need a row" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // The code of Double is then in the body of Jump.
+        assert said("$HEAD$TICK$REST")?.0.contains("\n/s.txt: 0x00011020: the instruction at 0x00011005 in tick calls it, and there is no row for a function\n")
+        let library = "0x00011020\tfixup\tx\ty\n0x00011000\tfixup\tx\ty\n"
+        assert said("$HEAD$TICK$REST", library)?.0.ends_with("1 finding\n/s.txt: 0x00011020: library.tsv says in line 2 that a function begins here, and there is no row for one\n")
+        // The row says that data is there.
+        assert said("$HEAD$TICK${DOUBLE.replace("function", "data")}$REST", library)?.0.contains(" library.tsv says in line 2 ")
+        assert said("$HEAD$TICK$DOUBLE${REST.replace("0x00011080\tdata\t4\tNtCreateEvent\tsdk\tx\n", "")}")?.0.ends_with("1 finding\n/s.txt: 0x00011080 NtCreateEvent: a kernel import is here, and there is no row for it\n")
+    }
+}
+
+test "every mistake in the rows is found, and the rest is checked all the same" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env()?), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (text, code) = said("$HEAD${TICK.replace("tick", "Double")}$DOUBLE${REST.replace("\t2\tJump\tsdk", "\tx\tJump\tgood")}0x00011000\tdata\t0\tagain\tsdk\t\n0x0001100\tdata\t0\tshort\tsdk\tx\nx\n0x00011005\tdata\t0\tlate\tsdk\tx")?
+        assert code == commands.NOT_FOUND && text == """
+            3 functions and 3 data rows, 9 findings
+            /s.txt:3: 0x00011020 Double: the name Double is at 0x00011020 here and at 0x00011000 in line 2. A name belongs to one address
+            /s.txt:4: 0x00011040 Jump: 'x' is not a size in decimal digits
+            /s.txt:4: 0x00011040 Jump: 'good' is not a tier. The tiers are auto, sdk, string, gc and matched
+            /s.txt:7: 0x00011000 again: the name again has no evidence
+            /s.txt:7: 0x00011000 again: the address 0x00011000 is already in line 2
+            /s.txt:8: 0x0001100 short: '0x0001100' is not an address such as 0x00012ABC
+            /s.txt:9: 1 columns, but a row has 6
+            /s.txt:10: 0x00011005 late: the file ends inside this row
+            /s.txt:10: 0x00011005 late: it is in code, at the instruction 0x00011005 of Double
+
+            """
+        assert said("name\n$TICK")? == ("0 functions and 0 data rows, 1 finding\n/s.txt:1: the header is not 'address kind size name tier evidence' with tabs between\n", commands.NOT_FOUND)
+    }
+}

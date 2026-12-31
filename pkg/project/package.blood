@@ -1,0 +1,11 @@
+Package {
+    name: "project"
+    caps: [.Fs, .Env, .Clock, .Process]
+    deps: [
+        Dep { name: "names", caps: [] }, Dep { name: "xbe", caps: [] }, Dep { name: "xbe.listing", caps: [] }, Dep { name: "program", caps: [] },
+        Dep { name: "listing" }, Dep { name: "delink" }, Dep { name: "labels" }, Dep { name: "labels.records" }, Dep { name: "analysis" }, Dep { name: "analysis.body" }, Dep { name: "analysis.values" }, Dep { name: "analysis.constant" }, Dep { name: "analysis.stack" },
+        Dep { name: "analysis.switches", caps: [.Process] }, Dep { name: "analysis.data" }, Dep { name: "analysis.outside", caps: [.Process] },
+        Dep { name: "program.engine", caps: [.Process] }, Dep { name: "ir" }, Dep { name: "image" }, Dep { name: "sleigh" }, Dep { name: "proto" }, Dep { name: "builtin", caps: [.Fs] }, Dep { name: "differences", caps: [.Fs] },
+    ]
+    test_caps: [.Scheduler]
+}

@@ -1,0 +1,39 @@
+namespace analysis
+
+test "a reference as a line of the reference table" {
+    let r = Reference { from: 0x11010, to: .Memory(0x2eb624), operand: .Some(1), kind: .ReadWrite, source: .Default, primary: true }
+    for (x, want) in [
+        (r, "00011010\t002eb624\t1\tREAD_WRITE\tDEFAULT\tprimary\t-\n"),
+        (Reference { to: .Stack(-0x1c), kind: .Write, source: .Analysis, primary: false, ..r }, "00011010\tStack[-0x1c]\t1\tWRITE\tANALYSIS\t-\t-\n"),
+        (Reference { to: .Stack(8), operand: .None, kind: .Flow(.ComputedCall), offset: .Some(-4), ..r }, "00011010\tStack[0x8]\t-1\tCOMPUTED_CALL\tDEFAULT\tprimary\toffset=-4\n"),
+        (Reference { to: .External(0x1f), kind: .Data, source: .Imported, ..r }, "00011010\tEXTERNAL:0000001f\t1\tDATA\tIMPORTED\tprimary\t-\n"),
+    ] {
+        let out = std.bytes.Bytes.new()
+        x.push_row(mut out)
+        assert out.to_str()? == want
+    }
+}
+
+test "two kinds for one address become the one that says more" {
+    let jump: Reference.Kind = .Flow(.Jump)
+    for (old, new, want) in [
+        (Reference.Kind.Read, Reference.Kind.Write, Reference.Kind.ReadWrite), (.ReadWrite, .Read, .ReadWrite), (.Read, .Read, .Read),
+        (.Data, .Read, .Read), (.Read, .Data, .Read), (.Read, jump, jump), (jump, .Read, jump), (jump, .Indirection, .Indirection),
+    ] { assert old.join(new) == want }
+}
+
+test "references of one instruction are kept as Ghidra keeps them" {
+    let r = Reference { from: 0x1000, to: .Memory(0x2000), operand: .Some(1), kind: .Data, source: .Default, primary: false }
+    let list: Vec<Reference> = []
+    for x in [r, Reference { to: .Memory(0x3000), ..r }, Reference { operand: .None, ..r }] { insert(mut list, x) }
+    assert [x.primary for x in list] == [true, false, true]
+    // The same again changes nothing.
+    insert(mut list, Reference { source: .Analysis, ..r })
+    assert list.len() == 3 && list[0].source is .Default
+    // Another kind goes to the end and keeps its place as the primary one.
+    insert(mut list, Reference { kind: .Read, source: .Analysis, ..r })
+    assert list[2] == Reference { kind: .Read, source: .Analysis, primary: true, ..r }
+    // Something in a library takes the place of all memory at its operand.
+    insert(mut list, Reference { to: .External(3), ..r })
+    assert list.len() == 2 && list[0].operand is .None && list[1] == Reference { to: .External(3), primary: true, ..r }
+}

@@ -1,0 +1,359 @@
+namespace analysis.values
+
+// Follows the code of a function along every way through it, and tells an evaluator what the instructions do with the values that are known there. Ported from
+// Ghidra's SymbolicPropogator, whose analyzers for constants and for the stack are two evaluators.
+//
+// Not here, because no processor file or no function of a supported program has it: inlined functions, p-code in place of an operation of the processor, and p-code
+// behind a call.
+
+/// What an analysis wants to know. A part that it does not need can stay as it is. Each may read the state `f.t` and change the references `f.refs`.
+pub trait Evaluator {
+    fn trust(e: Self) -> Trust
+    /// What registers hold at the entry, beside those of the processor file.
+    fn known(e: Self, s: Scene) -> Vec<(proto.Loc, Value)> { [] }
+    /// An instruction uses a place: it reads or writes it, or goes there.
+    fn uses(mut e: Self, s: Scene, b: Body, mut f: Flow, u: Use) {}
+    /// An instruction stores this value.
+    fn stores(mut e: Self, s: Scene, b: Body, mut f: Flow, step: u32, v: Value) {}
+    fn returns(mut e: Self, s: Scene, b: Body, mut f: Flow, step: u32) {}
+    /// An instruction is done, and `f` is as it left it.
+    fn after(mut e: Self, s: Scene, b: Body, mut f: Flow, step: u32) {}
+}
+
+pub struct Use {
+    /// The position of the instruction in the body.
+    pub step: u32
+    pub place: Value
+    /// The operation of p-code that does it.
+    pub op: u8
+    pub kind: analysis.Reference.Kind
+    /// Where a load or store has the address from.
+    pub pointer: Option<sleigh.Var> = .None
+    /// The address is no doubtful number.
+    pub sure: bool = true
+}
+
+/// The work on one function.
+pub struct Flow {
+    pub t: State
+    /// The references of each instruction, in the order in which they were made. The computed jumps among them are followed.
+    pub refs: Vec<Vec<analysis.Reference>>
+}
+
+/// A way that is still to go.
+priv struct Way {
+    from: u64
+    to: u64
+    /// The operation to go on with.
+    index: u32 = 0
+    /// How many instructions it already went over code that was seen before, or `NEW`.
+    again: i32
+    /// The state to begin with.
+    past: u64
+    temporaries: Vec<(u64, Value)> = []
+}
+priv const NEW: i32 = -1
+/// After so many it stops.
+priv const MOST_AGAIN: i32 = 16
+/// So many equal instructions in a row are not looked at any more.
+priv const MOST_EQUAL: u32 = 102
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// A way that begins with what is known now.
+priv fn Flow.way(f: Flow, from: u64, to: u64, index: u32, again: i32) -> Way {
+    Way { from, to, index, again, past: f.t.past.len(), temporaries: if index == 0 { [] } else { f.t.temporaries.clone() } }
+}
+
+/// With the references that the instructions make themselves.
+pub fn Flow.new(s: Scene, b: Body) -> Flow { Flow { t: State.new(s), refs: [analysis.operand.references(s.sla(), x.i, x.over) for x in b.steps] } }
+
+/// Follow all code of `b` from its entry. A way that leaves `b` ends there, so nothing comes behind a jump into another function.
+pub fn Flow.run<E: Evaluator>(mut f: Flow, s: Scene, b: Body, mut e: E) {
+    let entry = b.entry
+    go_back(mut f.t, 0)
+    for r in s.env.arch.tracked.at(proto.Addr { space: s.sla().code, offset: entry }) { f.t.put(s, register(r.at), number(r.val, r.at.size)) }
+    for (r, v) in e.known(s) { f.t.put(s, register(r), v) }
+    settle(mut f.t, true)
+    let todo: Vec<Way> = [f.way(NOWHERE, entry, 0, NEW)]
+    let seen = Vec.filled(b.steps.len(), false)
+    // From where the ways to an address came.
+    let came: Map<u64, Vec<u64>> = Map.new()
+    while (try todo.pop()) is .Ok(w) {
+        go_back(mut f.t, w.past)
+        f.t.temporaries = w.temporaries.clone()
+        let before = came.lookup(w.to) ?? []
+        if before.contains(w.from) { continue }
+        came.push_entry(w.to, w.from)
+        let known = !before.is_empty() || (b.step_at(w.to) is .Some(k) && seen[k])
+        let again = if w.again == NEW && known { 0 } else { w.again }
+        f.follow(s, b, mut e, w.to, w.index, again, mut seen, mut todo)
+    }
+}
+
+/// Go on from an address until the way ends or was gone before.
+priv fn Flow.follow<E: Evaluator>(mut f: Flow, s: Scene, b: Body, mut e: E, from: u64, index: u32, old: i32, mut seen: Vec<bool>, mut todo: Vec<Way>) {
+    let (at, first, again) = (from, index, old)
+    let (last, equal) = (std.u32.MAX, 1u32)
+    loop {
+        f.t.at = at
+        let .Some(k) = b.step_at(at) else { return }
+        if !seen[k] { again = NEW }
+        equal = if last != std.u32.MAX && b.steps[last].i.text == b.steps[k].i.text { equal + 1 } else { 1 }
+        if equal > MOST_EQUAL { return }
+        let goes_on = f.apply(s, b, mut e, k, first, again, mut todo)
+        e.after(s, b, mut f, k)
+        if seen[k] && last != std.u32.MAX {
+            again += 1
+            if again >= MOST_AGAIN || b.steps[k].kind.is_call() { return }
+        }
+        seen[k] = true
+        first = 0
+        last = k
+        if !goes_on { return }
+        let .Some(next) = b.steps[k].fall() else { return }
+        at = next
+    }
+}
+
+/// Do what one instruction does, from operation `first` on. Whether the way goes on behind it.
+priv fn Flow.apply<E: Evaluator>(mut f: Flow, s: Scene, b: Body, mut e: E, k: u32, first: u32, again: i32, mut todo: Vec<Way>) -> bool {
+    let code = b.steps[k].code().clone()
+    if code.ops.is_empty() { return true }
+    let at = b.steps[k].i.addr
+    // The functions whose fixup is in `code` already.
+    let fixed: Vec<u64> = []
+    let n = first.to_i64()
+    while n < code.ops.len().to_i64() {
+        let op = code.ops[n.to_u64()]
+        n += 1
+        let out = if op.outs > 0 { location(code.vars[op.first]) } else { UNKNOWN }
+        let ins = [code.vars[op.first + op.outs.to_u32() + i] for i in 0..op.ins.to_u32()]
+        match op.code {
+            num.COPY => {
+                f.reads(s, b, mut e, k, op.code, ins[0])
+                if op.outs > 0 && out != location(ins[0]) {
+                    let v = f.get(s, e, ins[0], false)
+                    f.t.put(s, out, if v.number() is .Some(m) && ins[0].size > out.size { value(v.base, m, out.size) } else { v })
+                }
+            }
+            num.LOAD => {
+                let v = f.get(s, e, ins[1], false)
+                let x = UNKNOWN
+                if place(s, ins[0].offset.to_u32(), v, out.size) is .Some(to) {
+                    e.uses(s, b, mut f, Use { step: k, place: to, op: op.code, kind: .Read, pointer: .Some(ins[1]), sure: !(v.base is .Doubt) })
+                    x = f.t.get(s, to, false, e.trust())
+                }
+                f.t.put(s, out, x)
+            }
+            num.STORE => {
+                let v = f.get(s, e, ins[1], true)
+                let to = place(s, ins[0].offset.to_u32(), v, ins[2].size)
+                if to is .Some(p) { e.uses(s, b, mut f, Use { step: k, place: p, op: op.code, kind: .Write, pointer: .Some(ins[1]), sure: !(v.base is .Doubt) }) }
+                let x = f.t.get(s, location(ins[2]), false, .Doubtful)
+                if fixed.is_empty() { e.stores(s, b, mut f, k, x) }
+                if to is .Some(p) { f.t.put(s, p, x) }
+            }
+            num.BRANCHIND => {
+                let v = f.get(s, e, ins[0], false)
+                if target(s, v, 0) is .Some(to) { e.uses(s, b, mut f, Use { step: k, place: to, op: op.code, kind: .Flow(b.steps[k].kind), sure: !(v.base is .Doubt) }) }
+                settle(mut f.t, true)
+                for r in f.refs[k] { if r.kind is .Flow(.ComputedJump | .ConditionalComputedJump) && r.to is .Memory(to) { todo.push(f.way(at, to, 0, again)) } }
+            }
+            num.CALL | num.CALLIND => {
+                let to: Option<Value> = .Some(location(ins[0]))
+                if op.code == num.CALLIND {
+                    let v = f.get(s, e, ins[0], false)
+                    to = target(s, v, v.size)
+                    if to is .Some(p) {
+                        // The instruction may have the reference to this place already, as something that it reads.
+                        if f.refs[k].is_empty() || f.refs[k][0].to != target_of(p) {
+                            e.uses(s, b, mut f, Use { step: k, place: p, op: op.code, kind: .Flow(b.steps[k].kind), sure: !(v.base is .Doubt) })
+                        }
+                    }
+                }
+                let (called, function) = f.called(s, k, to, op.code == num.CALLIND)
+                if to is .Some(p) { if !(p.base is .Outside) { settle(mut f.t, false) } }
+                if function is .Some(i) && called is .Some(entry) && !fixed.contains(entry) {
+                    if s.fixup(i, at, entry) is .Some(new) {
+                        fixed.push(entry)
+                        code = behind(new, code, n.to_u32())
+                        n = 0
+                        continue
+                    }
+                }
+                f.call(s, b.steps[k], called, function)
+            }
+            num.CALLOTHER => if op.outs > 0 { f.t.put(s, out, UNKNOWN) },
+            num.BRANCH => {
+                if ins[0].space != 0 { settle(mut f.t, true); todo.push(f.way(at, ins[0].offset, 0, again)); return false }
+                let by = ins[0].offset.to_i32().to_i64()
+                // Never back, which could be a loop.
+                if by < 0 { break }
+                n += by - 1
+            }
+            num.CBRANCH => {
+                let inner = ins[0].space == 0
+                let by = ins[0].offset.to_i32().to_i64()
+                if !inner || n - 1 + by >= code.ops.len().to_i64() { settle(mut f.t, false) }
+                let v = f.t.get(s, location(ins[1]), false, .Doubtful)
+                let taken = v.number() is .Some(m) && m != 0
+                // Both ways are gone, the likely one first.
+                if inner {
+                    if by <= 0 { continue }
+                    todo.push(f.way(at, at, (if taken { n } else { n - 1 + by }).to_u32(), again))
+                    if taken { n += by - 1 }
+                } else {
+                    if taken { todo.push(f.way(at, at, n.to_u32(), again)) }
+                    todo.push(f.way(at, ins[0].offset, 0, again))
+                    if taken { return false }
+                }
+            }
+            num.RETURN => e.returns(s, b, mut f, k),
+            _ => {
+                if (op.code == num.INT_ZEXT || op.code == num.INT_SEXT) { f.reads(s, b, mut e, k, op.code, ins[0]) }
+                if op.outs > 0 { let v = f.compute(s, e, op.code, ins, out.size); f.t.put(s, out, v) }
+            }
+        }
+    }
+    settle(mut f.t, true)
+    true
+}
+
+priv fn Flow.get<E: Evaluator>(f: Flow, s: Scene, e: E, v: sleigh.Var, signed: bool) -> Value { f.t.get(s, location(v), signed, e.trust()) }
+
+/// An address that stands in the instruction and is read.
+priv fn Flow.reads<E: Evaluator>(mut f: Flow, s: Scene, b: Body, mut e: E, k: u32, op: u8, v: sleigh.Var) {
+    if v.space == s.sla().code { e.uses(s, b, mut f, Use { step: k, place: location(v), op, kind: .Read }) }
+}
+
+/// Where a jump or a call to a value goes.
+priv fn target(s: Scene, v: Value, size: u32) -> Option<Value> { if v.number() is .Some(_) { place(s, s.sla().code, v, size) } else if v.base is .Outside { .Some(v) } else { .None } }
+pub fn target_of(v: Value) -> analysis.Reference.Target { if v.base is .Outside { .External(v.offset) } else { .Memory(v.offset) } }
+
+/// The address that is called, and the function there. A call through a pointer that nobody can follow goes to the place that the instruction refers to first.
+priv fn Flow.called(f: Flow, s: Scene, k: u32, to: Option<Value>, through: bool) -> (Option<u64>, Option<u32>) {
+    let .Some(p) = to else { return (.None, .None) }
+    if !(p.base is .Outside) { if s.program.function_at(p.offset) is .Some(i) { return (.Some(p.offset), .Some(i.to_u32())) } }
+    if through && !f.refs[k].is_empty() {
+        let r = f.refs[k][0]
+        if r.to is .Memory(at) && !(r.kind is .Flow(_)) { return (.Some(at), if s.program.function_at(at) is .Some(i) { .Some(i.to_u32()) } else { .None }) }
+    }
+    (if p.base is .Outside { .None } else { .Some(p.offset) }, .None)
+}
+
+/// The p-code that stands for a call of a function.
+priv fn Scene.fixup(s: Scene, function: u32, at: u64, entry: u64) -> Option<sleigh.Pcode> {
+    let .Some(name) = s.program.functions[function].fixup else { return .None }
+    let a = s.env.arch
+    let i = a.inject_named(.CallFixup, name)
+    if i < 0 { return .None }
+    let out = sleigh.Pcode.new()
+    let x = a.injects[i.to_u64()]
+    let site = proto.Site { at: proto.Addr { space: s.sla().code, offset: at }, call: proto.Addr { space: s.sla().code, offset: entry } }
+    a.machine.expand(x, x.code, site, mut out) catch { proto.Bad { .. } => return .None }
+    if out.ops.is_empty() { .None } else { .Some(move out) }
+}
+/// `new`, and behind it the operations of `old` from `n` on.
+priv fn behind(move new: sleigh.Pcode, old: sleigh.Pcode, n: u32) -> sleigh.Pcode {
+    for i in n.to_u64()..old.ops.len() {
+        let op = old.ops[i]
+        let first = new.vars.len().to_u32()
+        for v in op.first..op.first + op.outs.to_u32() + op.ins.to_u32() { new.vars.push(old.vars[v]) }
+        new.ops.push(sleigh.Op { first, ..op })
+    }
+    move new
+}
+
+/// What a call does to registers and the stack. SymbolicPropogator.handleFunctionSideEffects.
+priv fn Flow.call(mut f: Flow, s: Scene, x: Step, to: Option<u64>, function: Option<u32>) {
+    let a = s.env.arch
+    let model = a.default_model
+    let purge: Option<i32> = .None
+    if function is .Some(i) {
+        let g = s.program.functions[i]
+        purge = g.purge
+        if g.convention is .Some(name) { let m = a.model(name); if m != proto.NONE { model = m } }
+    }
+    // A call to the next instruction only pushes its address.
+    if to is .None || x.fall() != to {
+        for r in a.models[model].effects { if r.kind == proto.KILLED { f.t.put(s, register(r.at), UNKNOWN) } }
+    }
+    if function is .Some(i) { if s.program.functions[i].no_return { settle(mut f.t, false) } }
+    // The return address, and what the function takes off itself.
+    let back = if a.return_address.space == a.machine.stack { a.return_address.size.to_i32() } else { 0 }
+    let sp = register(s.stack_pointer())
+    let all: Option<i32> = if a.models[model].extrapop != proto.EXTRAPOP_UNKNOWN { .Some(back) } else if purge is .Some(n) { .Some(back + n) } else { .None }
+    if all is .Some(n) {
+        if n != 0 { let v = f.t.get(s, sp, true, .Doubtful); f.t.put(s, sp, add(v, number(n.to_i64().to_u64(), sp.size))) }
+    } else {
+        // Ghidra leaves the stack pointer alone behind a call of one byte.
+        if x.i.length != 1 { f.t.put(s, sp, UNKNOWN) }
+    }
+}
+
+/// The result of an operation that only computes.
+@overflow(wrap)
+priv fn Flow.compute<E: Evaluator>(f: Flow, s: Scene, e: E, op: u8, ins: Vec<sleigh.Var>, size: u32) -> Value {
+    let from = ins[0].size
+    let signed = op is num.INT_SEXT | num.INT_SRIGHT | num.INT_MULT | num.INT_SDIV | num.INT_SREM | num.SUBPIECE | num.INT_SLESS | num.INT_SLESSEQUAL
+    if op == num.INT_XOR && ins[0].space == s.registers() && location(ins[0]) == location(ins[1]) { return number(0, size) }
+    let a = f.get(s, e, ins[0], signed)
+    if op == num.INT_ZEXT || op == num.INT_SEXT { return extended(a, from, size, signed) }
+    let b = if ins.len() > 1 { f.get(s, e, ins[1], signed && op != num.INT_SRIGHT) } else { a }
+    match op {
+        num.INT_ADD => return if a == b && a.number() is .Some(n) { let x = number(n, a.size); add(x, x) } else { add(a, b) },
+        num.INT_SUB => return subtract(a, b),
+        num.INT_AND => return and(a, b),
+        num.INT_OR => return or(a, b),
+        num.INT_LEFT => return left(a, b),
+        num.SUBPIECE => {
+            let .Some(n) = b.number() else { return UNKNOWN }
+            // The low part of something relative is still that, if it is as wide as an address.
+            if a.is_relative() && n == 0 && size == s.sla().spaces[s.sla().code].size { return a }
+            if a.number() is .Some(m) && size <= 8 { return number((m.to_i64() >> (8 * n & 63).to_i64()).to_u64() & mask(size), size) }
+            return UNKNOWN
+        }
+        _ => {}
+    }
+    let .Some(m) = a.number() else { return UNKNOWN }
+    let .Some(n) = b.number() else { return UNKNOWN }
+    let (i, j) = (m.to_i64(), n.to_i64())
+    let r: u64 = match op {
+        num.INT_CARRY => bit(m > (m + n) & mask(from)),
+        num.INT_SCARRY => { let (x, y, z) = (sign(m, from), sign(n, from), sign(m + n, from)); bit(x == y && z != x) }
+        num.INT_SBORROW => { let (x, y, z) = (sign(m, from), sign(n, from), sign(m - n, from)); bit(x != y && z != x) }
+        num.INT_2COMP => (0 - m) & mask(from),
+        num.INT_NEGATE => ~m,
+        num.INT_XOR | num.BOOL_XOR => m ^ n,
+        num.BOOL_AND => m & n,
+        num.BOOL_OR => m | n,
+        num.BOOL_NEGATE => bit(m == 0),
+        num.INT_RIGHT => m >> (n & 63),
+        num.INT_SRIGHT => (i >> (j & 63)).to_u64(),
+        num.INT_MULT => m * n,
+        num.INT_DIV if n != 0 => m / n,
+        num.INT_REM if n != 0 => m % n,
+        num.INT_SDIV if n != 0 => if j == -1 { 0 - m } else { (i / j).to_u64() },
+        num.INT_SREM if n != 0 => if j == -1 { 0 } else { (i % j).to_u64() },
+        num.INT_EQUAL => bit(m == n),
+        num.INT_NOTEQUAL => bit(m != n),
+        num.INT_LESS => bit(m < n),
+        num.INT_LESSEQUAL => bit(m <= n),
+        num.INT_SLESS => bit(i < j),
+        num.INT_SLESSEQUAL => bit(i <= j),
+        _ => return UNKNOWN,
+    }
+    number(r, a.size)
+}
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+priv fn sign(n: u64, size: u32) -> u64 { n >> (size.wrapping_mul(8).wrapping_sub(1) & 63) & 1 }
+
+/// VarnodeContext.extendValue.
+priv fn extended(v: Value, from: u32, size: u32, signed: bool) -> Value {
+    if v.number() is .Some(n) {
+        if from >= size { return v }
+        return value(v.base, if v.size > 8 { n } else if signed { extend(n, v.size) } else { n & mask(v.size) }, size)
+    }
+    if v.base is .Space(_) && v.size < size { let c = counted(v); return value(c.base, 0, size) }
+    v
+}

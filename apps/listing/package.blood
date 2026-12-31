@@ -1,0 +1,5 @@
+Package {
+    name: "listing_files"
+    entry: "listing_files.main"
+    deps: [Dep { name: "ir" }, Dep { name: "sleigh" }, Dep { name: "listing" }, Dep { name: "xbe", caps: [] }, Dep { name: "xbe.listing", caps: [] }, Dep { name: "langs", caps: [.Fs] }, Dep { name: "builtin", caps: [.Fs] }]
+}

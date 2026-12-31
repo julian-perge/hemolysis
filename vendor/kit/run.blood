@@ -1,0 +1,105 @@
+/// Programs that a program of ours starts.
+namespace kit.run
+
+/// Runs a program on the terminal of the caller, which can type into it.
+pub service Terminal default Terminal.Live {
+    fn attached(words: Vec<str>, folder: str) -> std.sys.Exit fails { std.sys.IoError };
+}
+
+pub layer Terminal.Live: Terminal needs { std.sys.Process } {
+    fn attached(words: Vec<str>, folder: str) -> std.sys.Exit fails { std.sys.IoError } {
+        let command = std.sys.RawCommand.new([std.text.into_bytes(word.clone()) for word in words])
+        command.cwd = folder.clone()
+        let streams = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        std.sys.run_raw_inherit(command, streams)?
+    }
+}
+
+/// Runs programs at the same time, at most eight.
+pub service Together default Together.Live {
+    fn run_all(commands: Vec<std.sys.Command>) -> Vec<std.sys.Output> fails { std.sys.IoError };
+}
+
+pub layer Together.Live: Together needs { std.sys.Process } {
+    fn run_all(commands: Vec<std.sys.Command>) -> Vec<std.sys.Output> fails { std.sys.IoError } { std.sys.run_batch(commands, 8)? }
+}
+
+/// The exit code as a shell gives it: 128 and the number for a signal.
+pub fn code(exit: std.sys.Exit) -> u8 {
+    match exit { .Code(code) => code, .Signal(number) => 128 + number, .Unknown => 1 }
+}
+
+/// Runs a program on the terminal and returns its exit code.
+pub fn attached(words: Vec<str>) -> u8 needs { Terminal } fails { kit.Problem } { attached_in(words, "")? }
+
+/// The same in another folder.
+pub fn attached_in(words: Vec<str>, folder: str) -> u8 needs { Terminal } fails { kit.Problem } {
+    code(Terminal.attached(words, folder) catch { std.sys.IoError { kind, .. } => fail kit.problem("cannot start ${words[0]}: ${kind.message()}") })
+}
+
+/// Runs a program to its end and returns what it wrote, whatever its exit code is.
+pub fn output(words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { kit.Problem } {
+    output_in(words, "")?
+}
+
+/// The same in another folder.
+pub fn output_in(words: Vec<str>, folder: str) -> std.sys.Output needs { std.sys.Process } fails { kit.Problem } {
+    std.sys.Process.run_status(command(words, folder)) catch { std.sys.IoError { path, kind } => fail kit.problem("cannot start ${words[0]}: $path: ${kind.message()}") }
+}
+
+/// A program to start: its words, its folder, what it reads, and the environment variables that it gets besides ours.
+pub struct Start { pub words: Vec<str>, pub folder: str = "", pub stdin: Option<str> = .None, pub env: Vec<(str, str)> = [] }
+
+/// Runs a program to its end and returns what it wrote, whatever its exit code is.
+pub fn Start.output(start: Start) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let started = command(start.words, start.folder)
+    started.env = .Some(environment(start.env))
+    let output = if start.stdin is .Some(text) { try fed(started, text) } else { try std.sys.Process.run_status(started) }
+    match output {
+        .Ok(done) => done,
+        .Err(fault) => fail kit.problem("cannot start ${start.words[0]}: ${fault.path}: ${fault.kind.message()}"),
+    }
+}
+
+priv fn fed(command: std.sys.Command, text: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    if (try child.write_all(std.bytes.of_str(text))) is .Err(error) && !(error.kind is .BrokenPipe) {
+        std.sys.IoChild.abort(move child)
+        fail error
+    }
+    std.sys.IoChild.close(move child)?
+}
+
+/// Our environment with other values for some names, as `NAME=value`.
+pub fn environment(own: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = ["${pair.0}=${pair.1}" for pair in own]
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(entry.key)
+        if !own.any({ pair => std.text.eq_ignore_ascii_case(pair.0, name) }) { all.push("$name=${std.text.from_utf8_lossy(entry.value)}") }
+    }
+    all
+}
+
+/// The same for several programs at the same time. The answers are in the order of the commands.
+pub fn outputs_in(commands: Vec<Vec<str>>, folder: str) -> Vec<std.sys.Output> needs { Together } fails { kit.Problem } {
+    outputs([command(words, folder) for words in commands])?
+}
+
+/// The same for commands that each have their own folder or time limit. `timed_out` says which one the limit ended.
+pub fn outputs(commands: Vec<std.sys.Command>) -> Vec<std.sys.Output> needs { Together } fails { kit.Problem } {
+    Together.run_all(commands) catch { std.sys.IoError { path, kind } => fail kit.problem("cannot start $path: ${kind.message()}") }
+}
+
+/// The stdout of a program that must end with 0, without the last line end.
+pub fn text(words: Vec<str>) -> str needs { std.sys.Process } fails { kit.Problem } {
+    let done = output(words)?
+    if !(done.status is .Code(0)) { fail kit.problem("${std.text.join(words, " ")} ended with ${done.status}: ${done.stderr.trim()}") }
+    std.text.trim_end(done.stdout)
+}
+
+pub fn command(words: Vec<str>, folder: str) -> std.sys.Command {
+    let command = std.sys.command(words[0])
+    command.args = words.slice(1, words.len())
+    command.cwd = folder.clone()
+    command
+}

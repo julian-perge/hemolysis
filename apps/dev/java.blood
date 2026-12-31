@@ -1,0 +1,12 @@
+namespace dev.java
+
+pub const LOG: str = "HEMO_JAVA_CALLS"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let words = std.text.join(std.os.args(), " ")
+    std.sys.Stdio.eprintln("this java only writes down that somebody called it")
+    let .Some(log) = std.sys.Env.var_non_empty(LOG) else { return 3 }
+    let before = std.sys.Fs.read_text(log) ?? ""
+    if (try std.sys.write_text(log, "${before}java $words\n")).is_err() { return 3 }
+    1
+}

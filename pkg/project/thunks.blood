@@ -1,0 +1,48 @@
+namespace project
+
+// Thunks whose jump is a call and a return.
+//
+// Such a jump goes to a function, and SharedReturnAnalysisCmd leaves it alone where a function begins. But in the reference Ghidra analyzed the file before it
+// got the starts of symbols.txt. Then it knew a function only where a call went. So a thunk that it reached in another way was code outside functions, and
+// its jump got the override that it still has.
+
+/// The thunks that the program reaches through a pointer or a jump, and not by a call. Code to which nothing refers does not count: Ghidra did not know it.
+priv fn late_thunks(mut w: Work) -> Vec<u64> {
+    let (n, d) = (w.program.functions.len(), listing.Decoder.of(w.env))
+    let (known, reached, called) = (Vec.filled<bool>(n, false), Vec.filled<bool>(n, false), Vec.filled<bool>(n, false))
+    for r in w.references {
+        let .Memory(to) = r.to else { continue }
+        let .Some(i) = w.program.function_at(to) else { continue }
+        if w.code.owner(r.from) != .Some(i) { known[i] = true }
+        if is_pointer(r) { reached[i] = true }
+    }
+    for r in w.references {
+        let .Memory(to) = r.to else { continue }
+        let .Some(i) = w.program.function_at(to) else { continue }
+        if w.program.functions[i].thunk is .None { continue }
+        let .Some(from) = w.code.owner(r.from) else { continue }
+        let .Some(k) = w.code.step(w.env.code[0], r.from) else { continue }
+        // The reference says "call" for a jump with the override too, the instruction does not.
+        let kind = w.code.steps[k].kind
+        if r.kind is .Flow(_) {
+            if known[from] { if kind.is_call() { called[i] = true } else { reached[i] = true } }
+        } else if r.kind is .Data && r.source is .Analysis && !is_offset(mut d, w, r.from, to) { reached[i] = true }
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let f = w.program.functions[i]
+        let .Some(to) = f.thunk else { continue }
+        if reached[i] && !called[i] && w.program.function_at(to) is .Some(_) { out.push(f.entry) }
+    }
+    out
+}
+
+/// Whether data makes a reference. No instruction makes one of this kind itself.
+priv fn is_pointer(r: analysis.Reference) -> bool { r.kind is .Data && r.source is .Default }
+
+/// Whether an instruction has the number only as the distance from a register, as in `MOV [ESI + 0x12f30],EDX`.
+priv fn is_offset(mut d: listing.Decoder, w: Work, at: u64, number: u64) -> bool {
+    let r = try d.at(w.env.code[0], w.code.memory, at)
+    let .Ok(i) = r else { return false }
+    i.operands.any { o => o.handle.ptr_space != sleigh.NONE && o.shown.any { h => h.space == 0 && h.offset == number } }
+}

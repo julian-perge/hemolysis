@@ -1,0 +1,310 @@
+namespace data_tables
+
+// Which row each difference in the C follows from. FACTS are the records in which our data and our code outside functions took the place of Ghidra's. For a listed
+// function this takes the code away that only hemo has. If the C is not the one that FACTS give then, it puts back Ghidra's data, with its code and references
+// there, at one address after the other that the function has to do with. At last it does so with Ghidra's bodies of the functions that end too early there.
+
+/// The program with our data, and everything that is needed to change it.
+pub struct Mix {
+    /// FACTS, and the same with our variables where the facts about functions are ours.
+    bodies: program.Program
+    facts: program.Program
+    ours: Facts
+    data: analysis.data.Found
+    /// Without the code that only hemo has.
+    less: Facts
+    /// The code outside functions that only Ghidra has.
+    lost: Vec<analysis.outside.Piece>
+    /// Ghidra's bodies of the functions that have another one here.
+    bodies_of: Map<u64, Vec<program.Span>>
+    theirs: Map<u64, analysis.data.Item>
+    /// Ghidra's code, and its references.
+    code: Vec<(u64, u32)>
+    references: Vec<analysis.Reference>
+    names: delink.Input
+    sections: Vec<program.engine.Section>
+    env: ir.Env
+    ours_uses: Map<u64, (bool, bool)> = Map.new()
+    theirs_uses: Map<u64, (bool, bool)> = Map.new()
+}
+
+pub fn Mix.engine(m: Mix, p: program.Program) -> program.engine.Engine fails { Unreadable } {
+    program.engine.Engine.with_all(m.env.clone(), m.sections, p.clone()) catch { program.engine.Failed { why } => fail Unreadable { why } }
+}
+
+/// The kinds of the references of the code to each address, as far as records of data depend on them.
+priv fn uses_of(all: Vec<analysis.Reference>) -> Map<u64, (bool, bool)> {
+    let out: Map<u64, (bool, bool)> = Map.new()
+    for r in all { if r.to is .Memory(to) { let old = out.lookup(to) ?? (false, false); out.insert(to, (true, old.1 || r.kind is .Write | .ReadWrite)) } }
+    out
+}
+
+priv fn Mix.is_code(m: Mix, at: u64) -> bool { let i = program.position(m.names.instructions.len(), at) { k => m.names.instructions[k].at }; i < m.names.instructions.len() && m.names.instructions[i].at == at }
+
+/// The records with all that we have.
+pub fn Mix.whole(m: Mix) -> program.Program { let p = m.facts.clone(); put_records(m.ours, m.names, mut p); p }
+
+/// Our records with the code outside functions that Ghidra has.
+pub fn Mix.with_code(m: Mix) -> program.Program {
+    let (t, p, f) = (m.names.clone(), m.facts.clone(), m.less.clone())
+    let gone: Set<u64> = Set.new()
+    for x in m.ours.outside { if m.is_extra(x.at) { let _ = gone.insert(x.at) } }
+    t.references.retain { r => !gone.contains(r.from) }
+    t.instructions.retain { i => !gone.contains(i.at) }
+    for x in m.lost {
+        f.outside.push(x)
+        t.instructions.push(delink.Instruction { at: x.at, length: x.length })
+        for r in m.references { if r.from == x.at { t.references.push(r) } }
+    }
+    t.sort()
+    put_records(f, t, mut p)
+    p
+}
+
+/// Our records without the code that only hemo has, and with Ghidra's data at these addresses and its references to them.
+pub fn Mix.program(m: Mix, back: Vec<u64>) -> program.Program {
+    let (f, t, p) = (m.data.clone(), m.names.clone(), m.facts.clone())
+    let kept: Set<u64> = Set.new()
+    for x in m.less.outside { let _ = kept.insert(x.at) }
+    let gone: Set<u64> = Set.new()
+    for x in m.ours.outside { if !kept.contains(x.at) { let _ = gone.insert(x.at) } }
+    t.instructions.retain { i => !gone.contains(i.at) }
+    t.references.retain { r => !gone.contains(r.from) }
+    for at in back {
+        let gone: Vec<analysis.data.Item> = []
+        if m.theirs.lookup(at) is .Some(i) { for x in at..at + i.size.to_u64() { if f.sheet.item(x) is .Some(o) { if !gone.contains(o) { gone.push(o) } } } }
+            else if m.data.sheet.items.lookup(at) is .Some(o) { if f.sheet.items.lookup(at) == .Some(o) { gone.push(o) } }
+        for i in gone { f.sheet.remove(i) }
+        t.data.retain { d => !(gone.any { i => i.at == d.at }) }
+        t.references.retain { r => !(gone.any { i => i.at == r.from }) }
+        // The name of a pointer depends on the code where it goes.
+        for x in [at, if m.theirs.lookup(at) is .Some(i) { f.sheet.pointee(i) ?? at } else { at }] {
+            t.instructions.retain { i => x < i.at || x >= i.at + i.length.to_u64() }
+            let k = program.position(m.code.len(), x + 1) { k => m.code[k].0 }
+            if k > 0 && x < m.code[k - 1].0 + m.code[k - 1].1.to_u64() { t.instructions.push(delink.Instruction { at: m.code[k - 1].0, length: m.code[k - 1].1 }) }
+        }
+        t.references.retain { r => r.to != .Memory(at) || !m.is_code(r.from) }
+        for r in m.references { if r.to == .Memory(at) { t.references.push(r) } }
+        let .Some(i) = m.theirs.lookup(at) else { continue }
+        f.sheet.put(i)
+        let ty: delink.Type = match i.what { .Pointer | .Entry | .Import => .Pointer, .Text => .Plain("string"), .Wide => .Plain("unicode"), .Undefined => .Plain("undefined${i.size}"), _ => .Plain("byte") }
+        t.data.push(delink.Data { at, size: i.size, ty })
+        if f.sheet.pointee(i) is .Some(to) { t.references.push(analysis.Reference { from: at, to: .Memory(to), operand: .Some(0), kind: .Data, source: .Default, primary: true }) }
+    }
+    f.list()
+    t.instructions.sort_by { a, b => a.at.cmp(b.at) }
+    t.data.sort_by { a, b => a.at.cmp(b.at) }
+    t.references.sort_by { a, b => a.from.cmp(b.from) }
+    let less = m.less.clone()
+    less.data = move f
+    put_records(less, t, mut p)
+    p
+}
+
+/// The functions with another body for Ghidra whose bytes here hold one of these addresses, which are in no function for Ghidra.
+pub fn Mix.cut(m: Mix, places: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    m.bodies_of.for_each { entry, _ => if places.any({ at => m.is_cut(entry, at) }) { out.push(entry) } }
+    out
+}
+/// Whether only our body of a function has an address.
+pub fn Mix.is_cut(m: Mix, entry: u64, at: u64) -> bool {
+    let (Some(k), Some(theirs)) = (m.names.function_at(entry), m.bodies_of.get_view(entry)) else { return false }
+    m.names.functions[k].body.any({ s => s.first <= at && at <= s.last }) && !theirs.any({ s => s.first <= at && at <= s.last })
+}
+
+/// The same as `program` with Ghidra's bodies of these functions, and with its code where only ours have some.
+pub fn Mix.with_bodies(m: Mix, functions: Vec<u64>, back: Vec<u64>) -> program.Program {
+    let n = m.clone()
+    let is_cut = [i.at for i in m.names.instructions if functions.any({ f => m.is_cut(f, i.at) })]
+    let gone: Set<u64> = Set.new()
+    for at in is_cut { let _ = gone.insert(at) }
+    n.names.instructions.retain { i => !gone.contains(i.at) }
+    n.names.references.retain { r => !gone.contains(r.from) }
+    for x in m.lost {
+        if !(functions.any { f => m.is_cut(f, x.at) }) { continue }
+        n.less.outside.push(x)
+        n.names.instructions.push(delink.Instruction { at: x.at, length: x.length })
+        for r in m.references { if r.from == x.at { n.names.references.push(r) } }
+    }
+    for f in functions {
+        let body = m.bodies_of.lookup(f) ?? []
+        if n.names.function_at(f) is .Some(k) { n.names.functions[k].body = body.clone() }
+        if n.facts.function_at(f) is .Some(k) { n.facts.functions[k].body = body.clone() }
+    }
+    n.names.sort()
+    n.program(back)
+}
+
+/// The rows about data that a function has to do with: where its references and the names in either text of its C go, and where a pointer there goes.
+pub fn Mix.near(m: Mix, function: u64, texts: Vec<str>) -> Vec<u64> {
+    let places: Vec<u64> = []
+    if m.names.function_at(function) is .Some(k) { for b in m.names.functions[k].body {
+        let i = program.position(m.names.references.len(), b.first) { k => m.names.references[k].from }
+        while i < m.names.references.len() && m.names.references[i].from <= b.last {
+            let r = m.names.references[i]
+            if r.to is .Memory(to) && !(r.kind is .Flow(_)) { places.push(to) }
+            i += 1
+        }
+    } }
+    for t in texts { places.append_move(addresses(t)) }
+    let out: Vec<u64> = []
+    for to in places {
+        for at in m.beside(to) { if !out.contains(at) { out.push(at) } }
+        let next: Option<u64> = if m.theirs.lookup(to) is .Some(x) { m.data.sheet.pointee(x) } else { .None }
+        if next is .Some(x) { for at in m.beside(x) { if !out.contains(at) { out.push(at) } } }
+    }
+    out
+}
+/// The numbers of 6 to 8 hex digits behind "_" or "0x".
+priv fn addresses(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let d = std.bytes.of_str(text)
+    for i in 1..d.len() {
+        if !(d[i - 1] == '_' || d[i - 1] == 'x') { continue }
+        let end = i
+        while end < d.len() && (d[end] >= '0' && d[end] <= '9' || d[end] >= 'a' && d[end] <= 'f') { end += 1 }
+        if end - i < 6 || end - i > 8 { continue }
+        let at = hex(text[i..end]) catch { Unreadable { .. } => continue }
+        if !out.contains(at) { out.push(at) }
+    }
+    out
+}
+/// The items of either side that hold an address or begin in the 8 bytes there, if they are not equal.
+priv fn Mix.beside(m: Mix, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at < 1000 { return out }
+    let from = if m.data.sheet.item(at) is .Some(i) { i.at } else { at }
+    for back in 0u64..1000 { if m.theirs.lookup(at - back) is .Some(i) { if i.at + i.size.to_u64() > at && i.at < from { from = i.at }; break } }
+    if m.ours_uses.lookup(at) != m.theirs_uses.lookup(at) { out.push(at) }
+    for x in from..at + 8 { let (g, o) = (m.theirs.lookup(x), m.data.sheet.items.lookup(x)); if !is_same(g, o) && !out.contains(x) { out.push(x) } }
+    out
+}
+/// Two pointers are the same for the decompiler, unless only one of them never changes.
+priv fn is_same(g: Option<analysis.data.Item>, o: Option<analysis.data.Item>) -> bool {
+    if g is .Some(x) && o is .Some(y) { x.size == y.size && (x.what == y.what && !y.constant || y.what is .Structure(_) | .Dword | .Index | .Import) } else { g is .None && o is .None }
+}
+
+/// The listed row that says how the two sides differ at an address: the data there, or the first of the `references` to it that only one side has.
+priv fn Mix.row_at(m: Mix, references: Vec<Vec<str>>, at: u64) -> Option<str> {
+    if !is_same(m.theirs.lookup(at), m.data.sheet.items.lookup(at)) { return .Some("data/${hex8(at)}") }
+    for w in references { if w[1].contains("|${hex8(at)}|") { return .Some("references/${w[1]}") } }
+    .None
+}
+
+/// The first address in a text at which only hemo has code.
+pub fn Mix.extra_code(m: Mix, text: str) -> Option<u64> {
+    for at in addresses(text) { if m.is_extra(at) { return .Some(at) } }
+    .None
+}
+pub fn Mix.is_extra(m: Mix, at: u64) -> bool { m.ours.outside.any({ x => x.at == at }) && !m.less.outside.any({ x => x.at == at }) }
+
+/// A function whose C is another one with our data.
+priv struct Left { function: u64, wanted: str, ours: str, claim: Vec<u64> = [], near: Vec<u64> = [], helps: Vec<u64> = [] }
+
+priv const CLAIM: str = "with Ghidra's data and references at"
+
+/// For each function of `rows` whose C is that of the facts again with Ghidra's data at some addresses: these addresses, or none if our data changes nothing.
+priv fn Mix.causes(m: Mix, rows: Vec<Vec<str>>) -> Map<u64, Vec<u64>> fails { Unreadable } {
+    let plain = m.engine(m.facts)?
+    let mixed = m.engine(m.whole())?
+    let less = m.engine(m.program([]))?
+    let same = m.engine(m.with_code())?
+    let found: Map<u64, Vec<u64>> = Map.new()
+    let left: Vec<Left> = []
+    // What the list says already is tried first.
+    let claims: Set<Vec<u64>> = Set.new()
+    let all: Set<u64> = Set.new()
+    for w in rows {
+        let f = hex(w[1])?
+        let x = Left { function: f, wanted: plain.c(f) ?? "no C", ours: mixed.c(f) ?? "no C" }
+        if x.ours == x.wanted { found.insert(f, []); continue }
+        if (less.c(f) ?? "no C") == x.wanted { if m.extra_code(x.ours) is .Some(at) { found.insert(f, [at]); continue } }
+        if (same.c(f) ?? "no C") == x.wanted { let at = addresses(x.wanted).find_index({ at => m.lost.any { y => y.at == at } }); if at is .Some(n) { found.insert(f, [addresses(x.wanted)[n]]); continue } }
+        if w[7].starts_with(CLAIM) { x.claim = addresses(w[7].replace(" ", "_")); let _ = claims.insert(x.claim.clone()) }
+        x.near = m.near(f, [x.wanted.clone(), x.ours.clone()])
+        for at in x.near { let _ = all.insert(at) }
+        left.push(move x)
+    }
+    for back in claims.items_view() {
+        let e = m.engine(m.program(back))?
+        for x in left { if x.claim == back && (e.c(x.function) ?? "no C") == x.wanted { found.insert(x.function, back.clone()) } }
+    }
+    let order = all.items()
+    order.sort()
+    for at in order {
+        if !(left.any { x => !found.contains(x.function) && x.near.contains(at) }) { continue }
+        let e = m.engine(m.program([at]))?
+        for x in mut left {
+            if found.contains(x.function) || !x.near.contains(at) { continue }
+            let c = e.c(x.function) ?? "no C"
+            if c == x.wanted { found.insert(x.function, [at]) } else if c != x.ours { x.helps.push(at) }
+        }
+    }
+    // Some help only together.
+    for x in left { for back in [x.helps.clone(), x.near.clone()] {
+        if found.contains(x.function) || back.is_empty() { continue }
+        let e = m.engine(m.program(back))?
+        if (e.c(x.function) ?? "no C") == x.wanted { found.insert(x.function, back.clone()) }
+    } }
+    for x in left {
+        if found.contains(x.function) { continue }
+        let functions = m.cut(x.near)
+        if functions.is_empty() { continue }
+        let e = m.engine(m.with_bodies(functions, [at for at in x.near if functions.any({ f => m.is_cut(f, at) })]))?
+        if (e.c(x.function) ?? "no C") == x.wanted { found.insert(x.function, functions) }
+    }
+    found
+}
+
+/// What the C of a function is with only our facts about functions, and why that is not Ghidra's, or nothing if nobody knows. `other` is the reason of the row
+/// in set bodies, `variables` has the first listed variable of each function, and `bodies` and `facts` are engines.
+priv fn without_data(function: u64, other: Option<Reason>, reference: str, variables: Map<u64, str>, mut bodies: program.engine.Engine, mut facts: program.engine.Engine) -> Option<(str, Option<Reason>)> {
+    let (b, f) = (bodies.c(function) ?? "no C", facts.c(function) ?? "no C")
+    if f == reference { return .Some(("equal", .None)) }
+    if other is .None && b != reference { return .None }
+    if b == f { return .Some(("that of set bodies", other.clone())) }
+    // Only the variables are not the same in the two.
+    let .Some(row) = variables.lookup(function) else { return .None }
+    .Some(("the one that variables/$row alone makes", because("follows:variables/$row", "With Ghidra's variables and all else as here the C is ${if other is .Some(_) { "that of set bodies" } else { "Ghidra's" }}")))
+}
+
+/// Write the reasons of the rows about the C of `set` into the list. `c` has Ghidra's C.
+priv fn write_causes(mut m: Mix, list: str, set: str, c: str) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    m.ours_uses = uses_of([r for r in m.names.references if m.is_code(r.from)])
+    m.theirs_uses = uses_of(m.references)
+    let rows = read_list(list)?
+    let mine = rows.filter { w => w[0] == "c" && w[2] == set }
+    let found = m.causes(mine)?
+    let references = rows.filter { w => w[0] == "references" && w[2] == set }
+    let (bodies, variables): (Map<str, Reason>, Map<u64, str>) = (Map.new(), Map.new())
+    if set == OWN {
+        for w in rows {
+            if w[0] == "c" && w[2] == "bodies" { bodies.insert(w[1].clone(), Reason { reason: w[6].clone(), evidence: w[7].clone() }) }
+            if w[0] == "variables" && w[2] == set { let f = hex(w[1].split("|")[0])?; if !variables.contains(f) { variables.insert(f, w[1].clone()) } }
+        }
+    }
+    let (plain, facts, whole) = (m.engine(m.bodies)?, m.engine(m.facts)?, m.engine(m.whole())?)
+    for w in mut rows {
+        if w[0] != "c" || w[2] != set { continue }
+        let at = hex(w[1])?
+        let other = bodies.lookup(w[1])
+        let r: Option<Reason> = .None
+        // The row has to be about this C.
+        if check.short(std.bytes.of_str(whole.c(at) ?? "no C")) != w[5] { put_reason(mut w, r); continue }
+        let alone = without_data(at, other, std.text.from_utf8_lossy(std.sys.Fs.read("$c/${w[1]}.c")?), variables, mut plain, mut facts)
+        if found.lookup(at) is .Some(back) && alone is .Some((same, why)) {
+            if back.is_empty() { r = why.clone() } else if m.is_extra(back[0]) {
+                r = because("follows:instructions/${hex8(back[0])}", "the C shows that place. Without the code that only hemo has it is $same")
+            } else if m.lost.any({ x => x.at == back[0] }) {
+                r = because("follows:instructions/${hex8(back[0])}", "the C shows that place. With the code that only Ghidra has it is $same")
+            } else if m.bodies_of.contains(back[0]) {
+                r = because("follows:functions/${hex8(back[0])}", "with Ghidra's body of ${std.text.join([hex8(x) for x in back], ", ")}, and its code and data behind the end, the C is $same")
+            } else if m.row_at(references, back[0]) is .Some(row) {
+                r = because("follows:$row", "$CLAIM ${std.text.join([hex8(x) for x in back], ", ")} the C is $same")
+            }
+        }
+        put_reason(mut w, r)
+    }
+    write_list(list, rows)?
+}

@@ -1,0 +1,181 @@
+namespace commands
+
+pub const VERSION: str = "0.1.0"
+/// The commit in vendor/bludra/UPSTREAM.
+pub const BLUDRA: str = "5036038f8e997d8b976f856c22caf6e4d8caac85"
+
+/// A longer field is printed as its size.
+priv const LONG: u32 = 16
+
+priv fn info_command() -> Command {
+    Command {
+        name: "info"
+        help: "header, sections, hashes, counts, versions, the files in use, the cache"
+        when: "Use it to see which game and names are in use, in which section an address lies, or if the facts about the code are there."
+        params: [Param { name: "facts", kind: .Flag, help: "make the facts about the code now if the cache does not have them", input: .Some(.Facts) }]
+        inputs: [.Language, .KeptFacts]
+        more: """
+            Numbers of the header are in hex, and their names are those of the Ghidra loader. AddressOfEntryPoint and PointerToKernelThunkTable
+            are as they stand in the file. The lines entry and thunks have them decoded.
+
+            The facts about the code (functions, switches, references) are made once, in some seconds, and kept in a cache. A changed name
+            needs no new ones. Another game file, a start of a function more or less, a change in library.tsv or types.tsv, or another build
+            of hemo does.
+            HEMO_CACHE names the folder of the cache, and HEMO_CACHE=off switches it off. It is always safe to remove the folder.
+            """
+        answer: info
+    }
+}
+
+@derive(std.Json)
+priv struct File { path: str, from: str }
+@derive(std.Json)
+priv struct SectionRow { name: str, start: str, end: str, bytes: u64, stored: u64, flags: str }
+@derive(std.Json)
+priv struct Counts { functions: u64, data: u64, names: u64, imports: u64, libraries: u64, tiers: Map<str, u64> }
+@derive(std.Json)
+priv struct Versions { hemo: str, bludra: str, language: Option<str>, language_file: Option<str>, language_sha256: Option<str> }
+@derive(std.Json)
+priv struct FactsRow { made: str, age_seconds: i64, key: str, file: Option<str>, functions: u64, instructions: u64, switches: u64, references: u64, problems: u64 }
+@derive(std.Json)
+priv struct CacheRow { folder: Option<str>, files: u64, bytes: u64, limit: u64, error: Option<str> }
+@derive(std.Json)
+priv struct Info {
+    game: File
+    symbols: File
+    tables: Option<File>
+    config: Option<str>
+    bytes: u64
+    sha1: str
+    sha256: str
+    key: str
+    entry: str
+    thunks: str
+    header: Map<str, str>
+    certificate: Map<str, str>
+    sections: Vec<SectionRow>
+    counts: Counts
+    versions: Versions
+    facts: Option<FactsRow>
+    cache: Option<CacheRow>
+}
+
+priv fn some(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+priv fn facts_row(g: Game) -> Option<FactsRow> {
+    let .Ok(p) = g.facts else { return .None }
+    let .Some(s) = g.cache else { return .None }
+    let o: view project.Origin = p.origin
+    let c: view project.Facts = p.code
+    .Some(FactsRow {
+        made: std.time.format_rfc3339(std.time.Timestamp { ns: o.made.ns / 1_000_000_000 * 1_000_000_000 }), age_seconds: std.num.max((s.at.ns - o.made.ns) / 1_000_000_000, 0), key: o.key.clone(), file: some(o.path)
+        functions: c.functions.len(), instructions: c.instructions.len(), switches: c.switches.len(), references: c.references.len(), problems: c.whole.problems.len()
+    })
+}
+
+priv fn cache_row(g: Game) -> Option<CacheRow> {
+    let .Some(s) = g.cache else { return .None }
+    // Why these facts are not in it, or why nothing is.
+    let why = if g.facts is .Ok(p) { p.origin.why.clone() } else { s.cache.why.clone() }
+    .Some(CacheRow { folder: some(s.cache.folder), files: s.files, bytes: s.bytes, limit: s.cache.limit, error: some(why) })
+}
+
+/// A time in the unit in which it is easy to read.
+priv fn age(seconds: i64) -> str {
+    if seconds < 120 { "$seconds s" } else { if seconds < 7200 { "${seconds / 60} min" } else { if seconds < 172_800 { "${seconds / 3600} h" } else { "${seconds / 86_400} days" } } }
+}
+
+priv fn as_file(p: Place) -> File { File { path: p.path.clone(), from: p.from.clone() } }
+
+/// Every field of a structure. Numbers are in hex, texts as they are, and arrays of bytes are the bytes.
+priv fn fields(x: xbe.Image, p: xbe.Placed) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for f in x.layout(p.kind).fields {
+        let value = if f.unit == .Char || f.unit == .Utf16 { x.text(p, f.name) ?? "" }
+            else if x.value(p, f.name) is .Some(v) { std.text.fmt_hex_u64_upper(v.to_u64(), f.size.to_u64() * 2) }
+            else { std.text.to_hex(x.bytes(p, f.name) ?? []) }
+        out.insert(f.name.clone(), value)
+    }
+    out
+}
+
+priv fn flags_of(b: xbe.Block) -> str { "r${if b.write { "w" } else { "-" }}${if b.execute { "x" } else { "-" }}" }
+
+pub fn info(g: Game, a: Args) -> Answer {
+    let x = g.sources.image
+    let tiers: Map<str, u64> = Map.new()
+    let functions: u64 = 0
+    for e in g.sources.tables.symbols.entries {
+        if e.kind != .Function { continue }
+        functions += 1
+        let tier = tier_name(e.tier)
+        let so_far = tiers.lookup(tier) ?? 0
+        tiers.insert(tier, so_far + 1)
+    }
+    let v = Versions { hemo: VERSION, bludra: BLUDRA, language: .None, language_file: .None, language_sha256: .None }
+    let out = Answer.of(a)
+    match g.language {
+        .Ok(l) => {
+            v.language = .Some("${l.id} ${l.version}")
+            v.language_file = .Some(l.path.clone())
+            v.language_sha256 = .Some(std.text.to_hex(std.crypto.sha256(l.sla).to_vec()))
+        }
+        .Err(why) => { out.code = NOT_FOUND; out.errors.push(why.clone()) }
+    }
+    let i = Info {
+        game: as_file(g.files.game)
+        symbols: as_file(g.files.symbols)
+        tables: if g.files.tables is .Some(t) { .Some(as_file(t)) } else { .None }
+        config: if g.files.config.is_empty() { .None } else { .Some(g.files.config.clone()) }
+        bytes: g.sources.file.len()
+        sha1: std.text.to_hex(std.crypto.sha1(g.sources.file).to_vec())
+        sha256: std.text.to_hex(std.crypto.sha256(g.sources.file).to_vec())
+        key: xbe.key_name(x.key)
+        entry: address(x.entry)
+        thunks: address(x.thunks)
+        header: fields(x, x.header)
+        certificate: fields(x, x.certificate)
+        sections: [SectionRow { name: b.name.clone(), start: address(b.start), end: address(b.start + (b.size - 1)), bytes: b.size.to_u64(), stored: x.stored(b).len(), flags: flags_of(b) } for b in x.blocks]
+        counts: Counts { functions, data: g.sources.tables.symbols.entries.len() - functions, names: g.sources.tables.symbols.entries.len(), imports: x.imports.len(), libraries: x.libraries.len(), tiers }
+        versions: v
+        facts: facts_row(g)
+        cache: cache_row(g)
+    }
+    if g.facts is .Err(why) && why != NO_FACTS { out.code = NOT_FOUND; out.errors.push("the facts about the code: $why") }
+    if a.json { out.line(std.json.encode(i)); return out }
+    out.line("game       ${i.game.path} (${i.game.from})")
+    out.line("symbols    ${i.symbols.path} (${i.symbols.from})")
+    out.line(if i.tables is .Some(t) { "tables     ${t.path} (${t.from})" } else { "tables     none, so the names of the libraries are missing" })
+    out.line("config     ${i.config ?? "none"}")
+    out.line("hemo       ${i.versions.hemo}")
+    out.line("bludra     ${i.versions.bludra}")
+    out.line(if i.versions.language is .Some(l) { "language   $l, ${i.versions.language_file ?? ""} sha256 ${i.versions.language_sha256 ?? ""}" } else { "language   cannot be read" })
+    out.line(if i.facts is .Some(f) { "facts      ${age(f.age_seconds)} old, made ${f.made}: ${f.functions} functions, ${f.instructions} instructions, ${f.switches} switches, ${f.references} references, ${f.problems} problems" }
+        else { "facts      none kept. A command that needs them makes them in some seconds, and hemo info --facts does so now" })
+    if i.cache is .Some(c) {
+        let error = if c.error is .Some(why) { ": $why" } else { "" }
+        out.line("cache      ${if c.folder is .Some(at) { "$at, ${c.files} ${if c.files == 1 { "file" } else { "files" }}, ${c.bytes} of ${c.limit} bytes" } else { "none" }}$error")
+    }
+    out.line("bytes      ${i.bytes}")
+    out.line("sha1       ${i.sha1}")
+    out.line("sha256     ${i.sha256}")
+    out.line("entry      ${hex8(x.entry)} (${i.key} key)")
+    out.line("thunks     ${hex8(x.thunks)}")
+    out.line("functions  ${i.counts.functions}: ${std.text.join(["${t.1} ${t.0}" for t in i.counts.tiers.entries()], ", ")}")
+    out.line("data       ${i.counts.data}")
+    out.line("imports    ${i.counts.imports}")
+    for s in i.sections { out.line("section    ${s.start[2..]}..${s.end[2..]}  ${s.flags}  ${s.name}  ${s.bytes} bytes, ${s.stored} stored") }
+    out.fields("header     ", x, x.header, i.header)
+    out.fields("certificate", x, x.certificate, i.certificate)
+    out
+}
+
+priv fn Answer.fields(mut out: Answer, what: str, x: xbe.Image, p: xbe.Placed, values: Map<str, str>) {
+    for f in x.layout(p.kind).fields {
+        let value = if f.size > LONG && f.unit != .Utf16 { "${f.size} bytes at ${address(p.address + f.offset)}" } else { values.lookup(f.name) ?? "" }
+        out.line("$what ${f.name}  ${if value.is_empty() { "(empty)" } else { value }}")
+    }
+}
+
+/// The commands of this package.
+pub fn all() -> Vec<Command> { [info_command(), mem_command(), data_command()] }

@@ -1,0 +1,248 @@
+namespace constants
+
+priv const USAGE: str = """
+    constants FILE.xbe PROGRAM.txt TABLES JUMPS.tsv OUT.tsv [numbers=FILE] [less=FILE] [trust=no] [threads=1]
+        Write the references of code in functions that come from values, in the form of ref/m0/references.tsv, from facts that others found:
+        PROGRAM.txt   the records of pkg/program: imports, blocks, conventions and what functions give back
+        TABLES        a folder with functions.tsv (which functions there are, body, purge, fixup, no return) and instructions.tsv (address, length, flow)
+        JUMPS.tsv     the jumps through a table and their targets, as rows of references.tsv in the order in which they were found
+    numbers=FILE  write those of the references that come from a plain number into FILE too
+    less=FILE     write the references into FILE that hemo makes only when it knows less than TABLES say, with the cause behind each row:
+                  code      no code is known, so no address is refused because it lies in the middle of code
+                  ADDRESS   the work begins there and comes into the function, which is a part of that code
+    trust=no      do not count on the values that writable memory has in the file
+    threads=1     use one thread and not all
+
+    constants check OUT FACT_TABLES [--update]
+        Are the references from values Ghidra's, and is each reason in docs/differences.tsv one that Ghidra's logs and a run give? In the root of the repo, with
+        the folder OUT, which must be new, and the program of apps/fact-tables. It leaves two kinds out: references to the stack (stack_tables check) and code
+        outside functions (data_tables check).
+        set ghidra-input  with Ghidra's bodies, purges, fixups, flows and tables of jumps: every reference in functions with the source ANALYSIS. The mark of a
+                          plain number has to agree with the analyzer of Ghidra that made the row.
+        set own           with what hemo finds out by itself: the references of functions from every source, and the reasons of all rows about functions but
+                          the frames, about symbols and imports, and about instructions in functions of Ghidra.
+        The evidence is in ref/c3 (dev reference again), ref/c4 and ref/c6 (dev reference order), ref/c7 and ref/m0. Each row that is tested gets a wrong reason
+        first, so a row that nothing tests keeps it and fails. Then wrong inputs, which have to change the rows that are named there.
+        --update puts new rows and their reasons into docs/differences.tsv first.
+    """
+
+priv struct Wrong { why: str }
+
+/// Each line of a table, which has at least so many cells.
+priv fn each_line<E>(path: str, least: u64, line: Vec<str> -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, Wrong, E } {
+    let d = std.sys.Fs.read(path)?
+    let (at, n) = (0u64, 0u64)
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let w = std.text.from_utf8_lossy(d[at..end]).split("\t")
+        n += 1
+        if w.len() < least { fail Wrong { why: "$path:$n: ${w.len()} cells, but there must be $least" } }
+        line(w)?
+        at = end + 1
+    }
+}
+priv fn hex(s: str) -> u64 fails { Wrong } { std.num.parse_u64_radix(s, 16) catch { _ => fail Wrong { why: "'$s' is no address" } } }
+priv fn decimal(s: str) -> i64 fails { Wrong } { std.num.parse_i64(s) catch { _ => fail Wrong { why: "'$s' is no number" } } }
+
+priv fn after(name: str, cell: str) -> str fails { Wrong } { if cell.starts_with(name) { cell[name.len()..].clone() } else { fail Wrong { why: "'$cell' does not begin with '$name'" } } }
+
+priv fn spans(text: str) -> Vec<program.Span> fails { Wrong } {
+    let out: Vec<program.Span> = []
+    for r in text.split(",") {
+        if r.is_empty() { continue }
+        let w = r.split("-")
+        if w.len() != 2 { fail Wrong { why: "'$r' is no range of addresses" } }
+        out.push(program.Span { first: hex(w[0])?, last: hex(w[1])? })
+    }
+    out
+}
+
+priv fn flow_of(name: str) -> Option<program.Flow> fails { Wrong } {
+    match name { "NONE" => .None, "BRANCH" => .Some(.Branch), "CALL" => .Some(.Call), "CALL_RETURN" => .Some(.CallReturn), "RETURN" => .Some(.Return), _ => fail Wrong { why: "'$name' is no flow" } }
+}
+
+/// The function that a line of functions.tsv is about, which has what PROGRAM.txt leaves out.
+priv fn function_of(w: Vec<str>, p: program.Program) -> program.Function fails { Wrong } {
+    let entry = hex(w[0])?
+    let f = if p.function_at(entry) is .Some(i) { p.functions[i].clone() } else { program.Function { entry, name: w[1].clone(), body: [] } }
+    let purge = decimal(after("purge=", w[13])?)?
+    f.body = spans(w[4])?
+    f.no_return = w[6] == "noreturn=true"
+    f.fixup = if w[8] == "fixup=null" { .None } else { .Some(after("fixup=", w[8])?) }
+    f.purge = if purge == std.i32.MAX.to_i64() { .None } else { .Some(purge.to_i32()) }
+    f
+}
+
+/// How many functions, or instructions, one thread takes at once.
+priv const SHARE: u64 = 32
+priv const CODE_SHARE: u64 = 10_000
+
+/// What the work on a share of the functions needs.
+priv struct Work { options: analysis.constant.Options, jumps: Map<u64, Vec<u64>>, functions: u64 }
+
+/// The rows of a share, and those of them that come from plain numbers.
+priv struct Rows { all: std.bytes.Bytes = std.bytes.Bytes.new(), numbers: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn write(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Wrong } {
+    let options = analysis.constant.Options {}
+    let (numbers, less): (Option<str>, Option<str>) = (.None, .None)
+    for x in a[5..] {
+        if x.starts_with("numbers=") { numbers = .Some(x["numbers=".len()..].clone()) }
+        else if x.starts_with("less=") { less = .Some(x["less=".len()..].clone()) }
+        else if x == "trust=no" { options.trust_written = false }
+        else if x == "threads=1" {}
+        else { fail Wrong { why: USAGE } }
+    }
+    let env = builtin.env() catch { ir.BadEnv { why } => fail Wrong { why } }
+    let m = xbe.listing.image(xbe.Image.parse(std.sys.Fs.read(a[0])?) catch { xbe.Error { field, why } => fail Wrong { why: "${a[0]}: $field: $why" }, _ => ? })
+    let p = program.read(std.sys.Fs.read(a[1])?) catch { program.Bad { line, why } => fail Wrong { why: "${a[1]}:$line: $why" }, _ => ? }
+    let functions: Vec<program.Function> = []
+    each_line<Wrong>("${a[2]}/functions.tsv", 14) { w => if !w[0].contains(":") { functions.push(function_of(w, p)?) } }?
+    p.functions = move functions
+    p.flows = []
+    let code: Vec<(u64, u32)> = []
+    each_line<Wrong>("${a[2]}/instructions.tsv", 4) { w =>
+        code.push((hex(w[0])?, decimal(w[1])?.to_u32()))
+        if flow_of(w[3])? is .Some(flow) { p.flows.push((hex(w[0])?, flow)) }
+    }?
+    p.sort()
+    let work = Work { options, jumps: Map.new(), functions: p.functions.len() }
+    each_line<Wrong>(a[3], 2) { w => work.jumps.push_entry(hex(w[0])?, hex(w[1])?) }?
+
+    let start = std.sys.Clock.now()
+    let starts = [k * CODE_SHARE for k in 0..code.len() / CODE_SHARE + 1]
+    let named = std.tasks.par_map(starts) { from => analysis.values.names(env, m, code[from..std.num.min(from + CODE_SHARE, code.len())]) }
+    let s = analysis.values.Scene.new(env.clone(), m.clone(), p.clone(), code, named)
+    let shares = [k * SHARE for k in 0..work.functions / SHARE + 1]
+    let out = Rows {}
+    for x in std.tasks.par_map_dynamic(shares, 1, { from => share(s, work, from) }) { out.all.push_bytes(x.all); out.numbers.push_bytes(x.numbers) }
+    std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1_000_000} ms for the references")
+    std.sys.Fs.write(a[4], out.all.into_vec())?
+    if numbers is .Some(path) { std.sys.Fs.write(path, out.numbers.into_vec())? }
+    if less is .Some(path) {
+        let blind = analysis.values.Scene.new(env.clone(), m.clone(), p.clone(), [], named)
+        p.flows = [x for x in p.flows if !(x.1 is .CallReturn)]
+        let joined = analysis.values.Scene.new(move env, move m, move p, code, named)
+        let l = Less { starts: starts_of(s, joined, code), blind: move blind, joined: move joined }
+        let list = std.bytes.Bytes.new()
+        for x in std.tasks.par_map_dynamic(shares, 1, { from => blind_share(s, l, work, from) }) { list.push_bytes(x) }
+        for x in std.tasks.par_map_dynamic([k * SHARE for k in 0..l.starts.len() / SHARE + 1], 1, { from => joined_share(s, l, work, from) }) { list.push_bytes(x) }
+        std.sys.Fs.write(path, list.into_vec())?
+    }
+}
+
+priv fn share(s: analysis.values.Scene, w: Work, from: u64) -> Rows {
+    let out = Rows {}
+    let d = listing.Decoder.of(s.env)
+    let c = analysis.constant.Constants { options: w.options }
+    for i in from..std.num.min(from + SHARE, w.functions) {
+        let b = analysis.values.Body.of(s, mut d, i)
+        for list in analysis.constant.references(s, b, w.jumps, mut c).refs { for r in list {
+            if r.source is .Analysis | .Number { r.push_row(mut out.all) }
+            if r.source is .Number { r.push_row(mut out.numbers) }
+        } }
+    }
+    move out
+}
+
+/// Where `less=` looks: Ghidra began at places like these before it knew all functions.
+priv struct Start {
+    entry: u64
+    /// The code that belongs to it.
+    area: Vec<program.Span>
+    /// The function whose rows count.
+    function: u64
+}
+
+/// What `less=` needs of the program. `blind` knows no code, and in `joined` a jump to a function stays a jump.
+priv struct Less { blind: analysis.values.Scene, joined: analysis.values.Scene, starts: Vec<Start> }
+
+/// Every function, together with one that ends in a jump to it. Every run of code in no function, together with a function that it goes into. And every later
+/// piece of a function.
+priv fn starts_of(s: analysis.values.Scene, joined: analysis.values.Scene, code: Vec<(u64, u32)>) -> Vec<Start> {
+    let out: Vec<Start> = []
+    let list = [(g.entry, g.body.clone()) for g in s.program.functions]
+    let next: Option<u64> = .None
+    for (at, length) in code {
+        if s.function_around(at) is .Some(_) { continue }
+        if next == .Some(at) { let k = list.len() - 1; list[k].1[0].last = at + length.to_u64() - 1 } else { list.push((at, [program.Span { first: at, last: at + length.to_u64() - 1 }])) }
+        next = .Some(at + length.to_u64())
+    }
+    let d = listing.Decoder.of(s.env)
+    for (entry, area) in list {
+        let own = s.program.function_at(entry)
+        if own is .Some(i) { for x in area { if x.first > entry { out.push(Start { entry: x.first, area: area.clone(), function: i }) } } }
+        let into: Set<u64> = Set.new()
+        for x in analysis.values.Body.new(joined, mut d, entry, area).steps {
+            let to: Vec<u64> = []
+            if x.fall() is .Some(at) { to.push(at) }
+            for r in analysis.operand.references(s.sla(), x.i, x.over) { if r.kind.is_flow() && !x.kind.is_call() && r.to is .Memory(at) { to.push(at) } }
+            for at in to { if s.function_around(at) is .Some(i) && own != .Some(i.to_u64()) { let _ = into.insert(i.to_u64()) } }
+        }
+        for i in into.items_view() { out.push(Start { entry, area: together(area, s.program.functions[i].body), function: i }) }
+    }
+    out
+}
+
+/// The rows of `less=` for a share of the functions.
+priv fn blind_share(s: analysis.values.Scene, l: Less, w: Work, from: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let d = listing.Decoder.of(s.env)
+    let c = analysis.constant.Constants { options: w.options }
+    for i in from..std.num.min(from + SHARE, w.functions) {
+        let b = analysis.values.Body.of(s, mut d, i)
+        let plain = analysis.constant.references(s, b, w.jumps, mut c)
+        push_new(mut out, analysis.constant.references(l.blind, b, w.jumps, mut c), b, plain, "code")
+    }
+    move out
+}
+
+/// The rows of `less=` for a share of the starts.
+priv fn joined_share(s: analysis.values.Scene, l: Less, w: Work, from: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let d = listing.Decoder.of(s.env)
+    let c = analysis.constant.Constants { options: w.options }
+    for x in l.starts[from..std.num.min(from + SHARE, l.starts.len())] {
+        let b = analysis.values.Body.of(s, mut d, x.function)
+        let plain = analysis.constant.references(s, b, w.jumps, mut c)
+        let whole = analysis.values.Body.new(l.joined, mut d, x.entry, x.area)
+        let cause = std.bytes.Bytes.new()
+        cause.push_hex(x.entry, 8, .Lower)
+        push_new(mut out, analysis.constant.references(l.joined, whole, w.jumps, mut c), b, plain, std.text.from_utf8_lossy(cause))
+    }
+    move out
+}
+priv fn together(a: Vec<program.Span>, b: Vec<program.Span>) -> Vec<program.Span> {
+    let out = a.clone()
+    for x in b { out.push(x) }
+    out.sort_by { x, y => x.first.cmp(y.first) }
+    out
+}
+
+/// The references from values in `more` of the instructions in `b`, but not those that `plain`, which belongs to `b`, has.
+priv fn push_new(mut out: std.bytes.Bytes, more: analysis.values.Flow, b: analysis.values.Body, plain: analysis.values.Flow, cause: str) {
+    for list in more.refs { for r in list {
+        if !(r.source is .Analysis) { continue }
+        let .Some(k) = b.step_at(r.from) else { continue }
+        if plain.refs[k].any({ x => x.to == r.to && x.operand == r.operand && !(x.source is .Number) }) { continue }
+        let row = std.bytes.Bytes.new()
+        r.push_row(mut row)
+        out.push_bytes(row.view_of()[0..row.len() - 1])
+        out.push_str("\t$cause\n")
+    } }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() is 3 | 4 && a[0] == "check" && (a.len() == 3 || a[3] == "--update") {
+        return provide { std.tasks.PoolTasks } { kit.finish("constants", try check_all(a[1], a[2], a.len() == 4)) }
+    }
+    if a.len() < 5 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try {
+        if a.contains("threads=1") { provide { std.tasks.Tasks.Deterministic } { write(a)? } } else { provide { std.tasks.PoolTasks } { write(a)? } }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+        Wrong { why } => { std.sys.Stdio.eprintln(why); 2 }
+    }
+}

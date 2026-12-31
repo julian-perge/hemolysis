@@ -1,0 +1,83 @@
+/// The C of all functions without any facts but their addresses: does apps/exact give what Ghidra's C++ gives?
+/// Where a side has no C, because it fails or stops, its row says "no C".
+namespace dev
+
+/// The hash of ref/bare/original.tsv. A build of the C++ with the GNU library gives another C for 0x2B5909, and the reference is Ghidra on macOS
+/// (docs/research/bludra.md).
+priv const ORIGINAL: str = "09904f38cb65529c9ab8fe1ff073feed71ec953aef0f034615b4ee5d216a1898"
+
+/// More functions than this do not stop the program, so it is broken in another way.
+priv const STOPS: u64 = 20
+
+/// The addresses in a flat file, which begins with lines of text.
+priv fn functions_of(flat: str) -> Vec<str> needs { Machine } fails { kit.Problem } {
+    let bytes = kit.files.read(flat)?
+    let end = std.bytes.find(bytes, 0, bytes.len(), b"\nend\n")
+    let all: Vec<str> = []
+    for line in std.text.from_utf8_lossy(bytes.view_of()[..end]).lines() {
+        if line.starts_with("func ") { all.push(line.split_whitespace()[1].clone()) }
+    }
+    all
+}
+
+/// Both programs print "address . . . bytes hash" for a function with C.
+priv fn bare_rows(lines: Vec<str>) -> str {
+    sorted_lines([{
+        let cells = line.split_whitespace()
+        if cells.len() == 6 && cells[4] != "0" { "${cells[0]}\t${cells[4]}\t${cells[5]}" } else { "${cells[0]}\tno C" }
+    } for line in lines if line != ""])
+}
+
+priv fn bare_c(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let reference = at.set.reference.value.clone()
+    let flat = "$reference/bludra/rebuilt.flat"
+    let wanted = kit.files.read("$reference/bare/original.tsv")?
+    if sha256(wanted) != ORIGINAL { fail kit.problem("$reference/bare/original.tsv is not the reference, make it with dev reference bare-c") }
+    let program = built(at, "exact")?
+    let left = functions_of(flat)?
+    let count = left.len()
+    let ours: Vec<str> = []
+    let stops: u64 = 0
+    while !left.is_empty() {
+        let out = "${at.scratch}/some"
+        let exit = run_filter(Filter { words: [program.clone(), at.set.ghidra.value.clone(), flat.clone()], stdin: "${std.text.join(left, "\n")}\n", out: out.clone() })?
+        let some = kit.files.read_text(out)?.lines()
+        let n = some.len()
+        ours.append_move(move some)
+        if exit is .Code(0) { break }
+        // The program stopped inside the function after its last answer. Go on behind it.
+        stops += 1
+        if stops > STOPS || n >= left.len() { fail kit.problem("exact ended with $exit after $n answers") }
+        ours.push(left[n].clone())
+        left = left.slice(n + 1, left.len())
+    }
+    let rows = bare_rows(ours)
+    if !same("the C of $count functions", wanted, std.bytes.of_str(rows))? { return 1 }
+    let without = [line.clone() for line in rows.lines() if line.ends_with("\tno C")].len()
+    kit.say("${rows.lines().len() - without} of $count equal, $without without C on either side")?
+    0
+}
+
+/// Makes ref/bare/original.tsv with ref/bludra/original, a build of Ghidra's C++ on macOS that reads a flat file. It takes 2 minutes.
+priv fn make_bare_c(set: settings.Settings) -> u8 needs { Machine } fails { kit.Problem } {
+    let reference = set.reference.value.clone()
+    let flat = "$reference/bludra/rebuilt.flat"
+    let all = functions_of(flat)?
+    let size = all.len() / 6 + 1
+    let runs: Vec<std.sys.Command> = []
+    for part in 0u64..6 {
+        let list = "$reference/bare/part.$part"
+        kit.files.write(list, std.bytes.of_str("${std.text.join(all.slice(std.num.min(part * size, all.len()), std.num.min((part + 1) * size, all.len())), "\n")}\n"))?
+        // Every function runs in a new process, because the C++ can depend on earlier ones. One of them never ends.
+        let run = kit.run.command(["$reference/bludra/original", set.ghidra.value.clone(), flat.clone(), "@$list", "0", "fresh"], "")
+        run.env = .Some(kit.run.environment([("LIMIT", "60")]))
+        runs.push(move run)
+    }
+    let lines: Vec<str> = []
+    for done in std.sys.run_batch(runs, 6) catch { e => fail broken(e) } { lines.append_move(done.stdout.lines()) }
+    let rows = bare_rows(lines)
+    kit.files.write("$reference/bare/original.tsv", std.bytes.of_str(rows))?
+    for part in 0u64..6 { std.sys.Fs.remove("$reference/bare/part.$part") ?? () }
+    kit.say("${sha256(std.bytes.of_str(rows))}  $reference/bare/original.tsv")?
+    0
+}

@@ -1,0 +1,391 @@
+namespace xbe
+
+// An Xbox executable, read from its bytes:
+//
+//   let x = xbe.Image.parse(bytes)?
+//   x.entry, x.imports, x.blocks          what the program is
+//   x.value(x.header, "TimeDateStamp")    a field of a structure
+//   x.read(address, count)                memory as the console would see it
+//
+// It follows ghidra-xbe at b5171ca (XbeLoader.java), and is stricter: what that loader logs and skips in a damaged file is an `Error` here.
+
+/// `field` is the field of the file that is wrong, such as "XBE_SECTION_HEADER 3 (.data) FileSize".
+pub struct Error { pub field: str, pub why: str }
+
+pub fn Error.text(e: Error) -> str { "${e.field}: ${e.why}" }
+
+/// The key that hides the entry point and the address of the kernel thunk table.
+@derive(Copy, Eq)
+pub enum Key { Retail, Debug, Chihiro }
+
+/// A structure in memory. `Image.layout` has its fields.
+@derive(Copy, Eq)
+pub struct Placed { pub kind: Kind, pub address: u32 }
+
+/// A section as its header describes it, in the order of the file.
+pub struct Section {
+    pub name: str
+    pub flags: u32
+    pub address: u32
+    pub size: u32
+    pub file_offset: u32
+    pub file_size: u32
+}
+
+pub fn Section.is_writable(s: Section) -> bool { s.flags & 1 != 0 }
+pub fn Section.is_executable(s: Section) -> bool { s.flags & 4 != 0 }
+
+/// A stretch of memory: the headers or a section. All of it can be read. `size` is never 0.
+pub struct Block {
+    pub name: str
+    pub start: u32
+    pub size: u32
+    pub write: bool = false
+    pub execute: bool = false
+    /// So many bytes come from `offset` in the file. The rest is zero.
+    priv offset: u64
+    priv stored: u64
+}
+
+/// The slot at `address` gets the address of a kernel export. The name is empty when the loader knows none for this ordinal.
+pub struct Import { pub address: u32, pub ordinal: u32, pub name: str }
+
+/// An entry of .XTLID: the function or data at `target` is number `id` of the libraries.
+pub struct LibraryName {
+    pub address: u32
+    pub id: u32
+    pub target: u32
+    /// Library and name, when the number is known.
+    pub name: Option<(str, str)>
+}
+
+pub struct Image {
+    pub key: Key = .Retail
+    pub entry: u32 = 0
+    /// The kernel thunk table. 0 when there is none.
+    pub thunks: u32 = 0
+    pub imports: Vec<Import> = []
+    pub sections: Vec<Section> = []
+    /// The memory map, in order of address. Blocks do not overlap.
+    pub blocks: Vec<Block> = []
+    pub header: Placed = Placed { kind: .File, address: 0 }
+    pub certificate: Placed = Placed { kind: .Certificate, address: 0 }
+    pub tls: Option<Placed> = .None
+    pub libraries: Vec<Placed> = []
+    pub features: Vec<Placed> = []
+    /// All structures, in order of address. Where two would overlap, only the one that the loader places first is here.
+    pub structures: Vec<Placed> = []
+    pub library_names: Vec<LibraryName> = []
+    priv layouts: Vec<Layout> = []
+    priv file: Vec<u8> = []
+}
+
+priv const NAME_LIMIT: u32 = 255
+/// Far more than the kernel exports. It stops a damaged table.
+priv const IMPORT_LIMIT: u64 = 4096
+
+priv fn hex(x: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    out.push_hex(x.to_u64(), 1, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn wrong(field: str, why: str) -> Error { Error { field: field.clone(), why: why.clone() } }
+
+// Memory
+
+priv fn Block.end(b: Block) -> u64 { b.start.to_u64() + b.size.to_u64() }
+
+/// The bytes that the file has for a block. All others of the block are zero.
+pub fn Image.stored(x: Image, b: Block) -> [u8] from { x } { x.file.view_of()[b.offset..b.offset + b.stored] }
+
+/// The block that holds an address.
+pub fn Image.block_at(x: Image, address: u32) -> Option<view Block> {
+    let (low, high) = (0u64, x.blocks.len())
+    while low < high {
+        let middle = (low + high) / 2
+        let b = x.blocks[middle]
+        if address < b.start { high = middle } else if address.to_u64() >= b.end() { low = middle + 1 } else { return x.blocks.get_view(middle) }
+    }
+    .None
+}
+
+/// Whether there is memory for `count` bytes from `address` on, in one block or in several without a gap.
+pub fn Image.has(x: Image, address: u32, count: u64) -> bool {
+    let at = address.to_u64()
+    let end = at + std.num.min(count, 0x1_0000_0001)
+    while at < end {
+        if at > std.u32.MAX { return false }
+        let .Some(b) = x.block_at(at.to_u32()) else { return false }
+        at = b.end()
+    }
+    true
+}
+
+/// `count` bytes from `address` on, or nothing when some of them are not in memory.
+pub fn Image.read(x: Image, address: u32, count: u64) -> Option<Vec<u8>> {
+    if !x.has(address, count) { return .None }
+    let out: Vec<u8> = []
+    while out.len() < count {
+        let at = (address.to_u64() + out.len()).to_u32()
+        let .Some(b) = x.block_at(at) else { return .None }
+        let skip = (at - b.start).to_u64()
+        let n = std.num.min(count - out.len(), b.size.to_u64() - skip)
+        let stored = x.stored(b)
+        let from = std.num.min(skip, stored.len())
+        let to = std.num.min(skip + n, stored.len())
+        let filled = out.len() + n
+        out.push_bytes(stored[from..to])
+        out.resize_u8(filled, 0)
+    }
+    .Some(out)
+}
+
+/// A little-endian word of 1 to 4 bytes.
+priv fn Image.number(x: Image, address: u32, size: u32) -> Option<u32> {
+    if x.block_at(address) is .Some(b) {
+        let skip = (address - b.start).to_u64()
+        if size == 4 && skip + 4 <= b.stored { return .Some(std.bytes.load_u32_le(x.file, b.offset + skip)) }
+    }
+    let .Some(d) = x.read(address, size.to_u64()) else { return .None }
+    let v: u32 = 0
+    for i in 0..d.len() { v = v | (d[i].to_u32() << (i.to_u32() * 8)) }
+    .Some(v)
+}
+
+pub fn Image.dword(x: Image, address: u32) -> Option<u32> { x.number(address, 4) }
+
+// Structures
+
+priv fn index_of(kind: Kind) -> u64 { match kind { .File => 0, .Certificate => 1, .Section => 2, .Tls => 3, .Library => 4 } }
+
+/// The fields that a structure has in this file.
+pub fn Image.layout(x: Image, kind: Kind) -> view Layout { x.layouts[index_of(kind)] }
+
+/// The bytes of a field, or nothing when this version of the structure does not have it.
+pub fn Image.bytes(x: Image, p: Placed, field: str) -> Option<Vec<u8>> {
+    let .Some(f) = x.layout(p.kind).field(field) else { return .None }
+    x.read(p.address.wrapping_add(f.offset), f.size.to_u64())
+}
+
+/// A field with one number, or nothing when this version of the structure does not have it.
+pub fn Image.value(x: Image, p: Placed, field: str) -> Option<u32> {
+    let .Some(f) = x.layout(p.kind).field(field) else { return .None }
+    if !f.counts.is_empty() { return .None }
+    x.number(p.address.wrapping_add(f.offset), f.size)
+}
+
+/// A field with a text, up to the first zero.
+pub fn Image.text(x: Image, p: Placed, field: str) -> Option<str> {
+    let .Some(f) = x.layout(p.kind).field(field) else { return .None }
+    let .Some(d) = x.bytes(p, field) else { return .None }
+    if f.unit != Unit.Utf16 { return .Some(ascii(d[0..std.bytes.find_byte(d, 0, d.len(), 0)])) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        let c = std.bytes.load_u16_le(d, i).to_u32()
+        i += 2
+        if c == 0 { break }
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < d.len() {
+            let low = std.bytes.load_u16_le(d, i).to_u32()
+            if low >= 0xDC00 && low < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        let _ = out.push_scalar(if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c })
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Text in ASCII. Any other byte becomes U+FFFD, as in Java.
+priv fn ascii(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in d { let _ = out.push_scalar(if c < 0x80 { c.to_u32() } else { 0xFFFD }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Put a structure at the address that `from` gives.
+priv fn Image.place(mut x: Image, kind: Kind, address: u32, from: str) -> Placed fails { Error } {
+    let size = x.layout(kind).size
+    if !x.has(address, size.to_u64()) { fail wrong(from, "${hex(address)} has no memory for the $size bytes of ${x.layout(kind).name}") }
+    let p = Placed { kind, address }
+    let (low, high) = (0u64, x.structures.len())
+    while low < high {
+        let middle = (low + high) / 2
+        let other = x.structures[middle]
+        if address.to_u64() + size.to_u64() <= other.address { high = middle } else if other.address.to_u64() + x.layout(other.kind).size.to_u64() <= address { low = middle + 1 } else { return p }
+    }
+    x.structures.insert(low, p) ?? ()
+    p
+}
+
+/// `count` structures in a row.
+priv fn Image.place_all(mut x: Image, address: u32, count: u32, from: str, counted: str) -> Vec<Placed> fails { Error } {
+    let all: Vec<Placed> = []
+    if address == 0 { return all }
+    let size = x.layout(.Library).size
+    if !x.has(address, count.to_u64() * size.to_u64()) { fail wrong(counted, "there is no memory for $count structures at ${hex(address)}, which $from gives") }
+    // Without this, a section that is only zeros could hold very many.
+    if count.to_u64() * size.to_u64() > x.file.len() { fail wrong(counted, "$count structures are more than the file has") }
+    for i in 0..count { all.push(x.place(.Library, address + i * size, from)?) }
+    all
+}
+
+// Reading a file
+
+priv const FILE: str = "XBE_FILE_HEADER"
+
+priv fn Image.header_value(x: Image, field: str) -> u32 { x.value(x.header, field) ?? 0 }
+
+priv fn dword_of(d: [u8], l: Layout, field: str) -> u32 { if l.field(field) is .Some(f) { std.bytes.load_u32_le(d, f.offset.to_u64()) } else { 0 } }
+
+priv fn Image.read_header(mut x: Image) fails { Error } {
+    if !x.file.view_of().starts_with(b"XBEH") { fail wrong("$FILE magic", "the file does not begin with XBEH") }
+    let least = layout_of(.File, 0)
+    if x.file.len() < least.size.to_u64() { fail wrong(FILE, "the file ends after ${x.file.len()} bytes") }
+    let (base, size) = (dword_of(x.file, least, "ImageBase"), dword_of(x.file, least, "SizeOfHeaders"))
+    x.layouts = [layout_of(.File, dword_of(x.file, least, "SizeOfImageHeader")), layout_of(.Certificate, 0), layout_of(.Section, 0), layout_of(.Tls, 0), layout_of(.Library, 0)]
+    if size.to_u64() > x.file.len() { fail wrong("$FILE SizeOfHeaders", "${hex(size)} is more than the ${hex(x.file.len().to_u32())} bytes of the file") }
+    if size < x.layout(.File).size { fail wrong("$FILE SizeOfHeaders", "${hex(size)} is less than the header itself") }
+    if base.to_u64() + size.to_u64() > 0x1_0000_0000 { fail wrong("$FILE ImageBase", "${hex(base)} leaves no room for the headers") }
+    x.blocks.push(Block { name: "headers", start: base, size, offset: 0, stored: size.to_u64() })
+    x.header = Placed { kind: .File, address: base }
+}
+
+/// The entry point and the thunk table, with the tests of the loader for the key in its order.
+priv fn Image.unhide(mut x: Image) {
+    let (entry, thunks) = (x.header_value("AddressOfEntryPoint"), x.header_value("PointerToKernelThunkTable"))
+    if entry & 0xF000_0000 == 0x4000_0000 {
+        x.key = .Chihiro
+        x.entry = entry ^ 0x40B5_C16E
+        x.thunks = thunks ^ 0x2290_059D
+    } else if entry ^ 0x9485_9D4B < 0x400_0000 {
+        x.key = .Debug
+        x.entry = entry ^ 0x9485_9D4B
+        x.thunks = thunks ^ 0xEFB1_F152
+    } else {
+        x.key = .Retail
+        x.entry = entry ^ 0xA8FC_57AB
+        x.thunks = thunks ^ 0x5B6D_40B6
+    }
+}
+
+priv fn Image.read_section_name(x: Image, address: u32, field: str) -> str fails { Error } {
+    let .Some(b) = x.block_at(address) else { fail wrong(field, "${hex(address)} is not in the headers") }
+    let d = x.stored(b)
+    let from = (address - b.start).to_u64()
+    let to = std.num.min(from + NAME_LIMIT.to_u64(), d.len())
+    let end = std.bytes.find_byte(d, from, to, 0)
+    if end == to { fail wrong(field, "the name at ${hex(address)} has no end") }
+    ascii(d[from..end])
+}
+
+/// Read the section headers while the headers are the only memory, then add the sections to it.
+priv fn Image.read_sections(mut x: Image) fails { Error } {
+    let table = x.header_value("PointerToSectionTable")
+    let count = x.header_value("NumberOfSections")
+    let size = x.layout(.Section).size
+    if count == 0 { return }
+    if !x.has(table, 1) { fail wrong("$FILE PointerToSectionTable", "${hex(table)} is not in the headers") }
+    if !x.has(table, count.to_u64() * size.to_u64()) { fail wrong("$FILE NumberOfSections", "$count section headers at ${hex(table)} do not fit into the headers") }
+    let blocks: Vec<Block> = []
+    for i in 0..count {
+        let p = x.place(.Section, table + i * size, "$FILE PointerToSectionTable")?
+        let title: str = "${x.layout(.Section).name} $i"
+        let name = x.read_section_name(x.value(p, "SectionName") ?? 0, "$title SectionName")?
+        title.push(" ($name)")
+        let s = Section {
+            name
+            flags: x.value(p, "Flags") ?? 0
+            address: x.value(p, "VirtualAddress") ?? 0
+            size: x.value(p, "VirtualSize") ?? 0
+            file_offset: x.value(p, "FileAddress") ?? 0
+            file_size: x.value(p, "FileSize") ?? 0
+        }
+        let (offset, stored) = (s.file_offset.to_u64(), s.file_size.to_u64())
+        if stored > 0 && offset > x.file.len() { fail wrong("$title FileAddress", "${hex(s.file_offset)} is behind the end of the file, ${hex(x.file.len().to_u32())}") }
+        if stored > 0 && stored > x.file.len() - offset { fail wrong("$title FileSize", "${hex(s.file_size)} bytes from ${hex(s.file_offset)} on are more than the file has, ${hex(x.file.len().to_u32())}") }
+        if s.address.to_u64() + s.size.to_u64() > 0x1_0000_0000 { fail wrong("$title VirtualSize", "${hex(s.size)} bytes from ${hex(s.address)} on go past the end of memory") }
+        if s.size > 0 {
+            blocks.push(Block {
+                name: s.name.clone()
+                start: s.address
+                size: s.size
+                write: s.is_writable()
+                execute: s.is_executable()
+                offset: if stored > 0 { offset } else { 0 }
+                stored: std.num.min(stored, s.size.to_u64())
+            })
+        }
+        x.sections.push(move s)
+    }
+    x.blocks.append_move(move blocks)
+    x.blocks.sort_by { a, b => a.start.cmp(b.start) }
+    for i in 1..x.blocks.len() {
+        let a = x.blocks[i - 1]
+        let b = x.blocks[i]
+        if a.end() > b.start.to_u64() { fail wrong("${x.layout(.Section).name} VirtualAddress", "the memory of ${a.name} at ${hex(a.start)} and ${b.name} at ${hex(b.start)} overlaps") }
+    }
+}
+
+priv fn Image.read_imports(mut x: Image) fails { Error } {
+    if x.thunks == 0 { return }
+    let table = "$FILE PointerToKernelThunkTable"
+    for i in 0u64..IMPORT_LIMIT {
+        let at = x.thunks.to_u64() + i * 4
+        let slot: Option<u32> = if at <= std.u32.MAX { x.dword(at.to_u32()) } else { .None }
+        let .Some(v) = slot else { fail wrong(table, "the table at ${hex(x.thunks)} leaves the memory after $i imports") }
+        if v == 0 { return }
+        let ordinal = v & 0x7FFF_FFFF
+        if v == ordinal || ordinal >= KERNEL.len() { fail wrong("kernel thunk $i at ${hex(at.to_u32())}", "${hex(v)} is not the number of a kernel export") }
+        x.imports.push(Import { address: at.to_u32(), ordinal, name: KERNEL[ordinal.to_u64()].clone() })
+    }
+    fail wrong(table, "the table at ${hex(x.thunks)} has no end after $IMPORT_LIMIT imports")
+}
+
+pub fn library_name(id: u32) -> Option<(str, str)> {
+    let i = std.slice.binary_search_by(XTLID[..]) { e => e.0.cmp(id) } catch { std.NotFound {} => return .None }
+    .Some((XTLID[i].1.clone(), XTLID[i].2.clone()))
+}
+
+priv fn Image.read_library_names(mut x: Image) {
+    let .Some(k) = x.blocks.find_index({ b => b.name == ".XTLID" }) else { return }
+    let start = x.blocks[k].start
+    // Behind the stored bytes all numbers are zero.
+    let count = (x.blocks[k].stored + 7) / 8
+    for i in 0..count {
+        let at = start.to_u64() + i * 8
+        if at + 4 > std.u32.MAX { return }
+        let id = x.dword(at.to_u32()) ?? 0
+        if id == 0 { continue }
+        x.library_names.push(LibraryName { address: at.to_u32(), id, target: x.dword(at.to_u32() + 4) ?? 0, name: library_name(id) })
+    }
+}
+
+pub fn Image.parse(move file: Vec<u8>) -> Image fails { Error } {
+    let x = Image { file }
+    x.read_header()?
+    x.unhide()
+    x.read_sections()?
+    if !x.has(x.entry, 1) { fail wrong("$FILE AddressOfEntryPoint", "${hex(x.entry)}, decoded with the ${key_name(x.key)} key, is not in memory") }
+    x.read_imports()?
+    x.header = x.place(.File, x.header.address, "$FILE ImageBase")?
+    let certificate = x.header_value("CertificateHeader")
+    let .Some(size) = x.dword(certificate) else { fail wrong("$FILE CertificateHeader", "${hex(certificate)} is not in memory") }
+    x.layouts[index_of(.Certificate)] = layout_of(.Certificate, size)
+    x.certificate = x.place(.Certificate, certificate, "$FILE CertificateHeader")?
+    let tls = x.header_value("PointerToTlsDirectory")
+    if tls != 0 { x.tls = .Some(x.place(.Tls, tls, "$FILE PointerToTlsDirectory")?) }
+    for field in ["PointerToKernelLibrary", "PointerToXapiLibrary"] {
+        let at = x.header_value(field)
+        if at != 0 { let _ = x.place(.Library, at, "$FILE $field")? }
+    }
+    x.libraries = x.place_all(x.header_value("PointerToLibraries"), x.header_value("NumberOfLibraries"), "PointerToLibraries", "$FILE NumberOfLibraries")?
+    x.features = x.place_all(x.header_value("PointerToFeatureLibraries"), x.header_value("NumberOfFeatureLibraries"), "PointerToFeatureLibraries", "$FILE NumberOfFeatureLibraries")?
+    x.read_library_names()
+    x
+}
+
+pub fn key_name(k: Key) -> str { match k { .Retail => "retail", .Debug => "debug", .Chihiro => "Chihiro" } }

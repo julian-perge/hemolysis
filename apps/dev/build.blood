@@ -1,0 +1,82 @@
+namespace dev
+
+priv struct Program {
+    name: str
+    sources: Vec<str>
+    is_heavy: bool = false
+}
+
+// The first one is slot, because the heavy build needs it.
+priv fn programs() -> Vec<Program> {
+    [
+        Program { name: "slot", sources: ["tools/slot", "pkg/settings", "pkg/memory"] },
+        Program { name: "check", sources: ["apps/check", "pkg/differences", "pkg/settings"] },
+        // With the engine in it, a build takes 3.7 GB of memory.
+        Program { name: "hemo", sources: ["apps/hemo", "pkg", "vendor/bludra/pkg"], is_heavy: true },
+        Program { name: "dev", sources: ["apps/dev", "pkg/settings", "pkg/memory", "vendor/kit"] },
+    ]
+}
+
+priv fn ending() -> str { if std.os.target() is .Windows { ".exe" } else { "" } }
+
+priv fn modified(path: str) -> i64 needs { std.sys.Fs } fails { kit.Problem } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { error => fail kit.problem("$error") }
+    stat.modified.ns
+}
+
+/// Whether `out` is missing or older than the compiler or a source.
+priv fn is_old(out: str, blood: str, root: str, program: Program) -> bool needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    if !kit.path.is_there(out) { return true }
+    let built = modified(out)?
+    let sources: Vec<str> = [blood.clone(), "$root/workspace.blood", "$root/package.lock"]
+    for folder in program.sources { sources.append_move(kit.files.below("$root/$folder", ".blood")?) }
+    for source in sources { if modified(source)? > built { return true } }
+    false
+}
+
+/// Puts a new program in the place of another one, which may run. Windows neither overwrites nor deletes a running .exe, but it renames one.
+priv fn replace(new: str, out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if (try std.sys.Fs.rename(new, out)).is_ok() { return }
+    let aside = "$out.old-${std.sys.Process.pid()}"
+    std.sys.Fs.rename(out, aside)?
+    errdefer std.sys.Fs.rename(aside, out) ?? ()
+    std.sys.Fs.rename(new, out)?
+    std.sys.Fs.remove(aside) ?? ()
+}
+
+/// Deletes the programs that an earlier build renamed away, as far as they have ended.
+priv fn drop_old(bin: str) needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    for name in kit.files.names(bin)? {
+        if name.contains(".old-") { std.sys.Fs.remove("$bin/$name") ?? () }
+    }
+}
+
+/// Builds those of `programs` that `names` has, as far as they are old. Returns whether `dev` itself is a new one now.
+priv fn build(set: settings.Settings, names: Vec<str>) -> bool
+    needs { kit.run.Terminal, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { kit.Problem } {
+    let bin = "${set.root}/tools/bin"
+    let blood = blood_path()?
+    let is_new = false
+    try {
+        std.sys.Fs.make_dir_all(bin)?
+        drop_old(bin)?
+        for program in programs() {
+            if !names.contains(program.name) { continue }
+            let out = "$bin/${program.name}${ending()}"
+            if !is_old(out, blood, set.root, program)? { continue }
+            let new = "$bin/${program.name}.new-${std.sys.Process.pid()}${ending()}"
+            let words: Vec<str> = if program.is_heavy { ["$bin/slot${ending()}", "heavy"] } else { [] }
+            words.append_move([blood.clone(), "build", "${program.name}.main", "--release", "-o", new.clone()])
+            let start = std.sys.Clock.wall()
+            if kit.run.attached_in(words, set.root)? != 0 { fail kit.problem("${program.name} does not build") }
+            // An edit during the build is newer than the program.
+            std.sys.Fs.set_times(new, .Omit, .At(start))?
+            replace(new, out)?
+            if program.name == "dev" { is_new = true }
+        }
+    } catch {
+        kit.Problem { why } => fail kit.problem(why),
+        std.sys.IoError { path, kind } => fail kit.problem("$path: ${kind.message()}"),
+    }
+    is_new
+}

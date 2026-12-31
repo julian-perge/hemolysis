@@ -1,0 +1,421 @@
+/// Are the answers of info, mem and data right? They need no facts about the code.
+///   mem    all of .rdata and .data in every view, against the bytes of the game
+///   data   the named data of symbols.txt, and with --labels the other names of Ghidra's symbol table
+///   info   header, blocks and counts, against Ghidra's tables
+///   all    8 calls at once, what hemo says to a wrong request, and a planted error for each command
+/// The step `commands` has the questions that agents asked, and `speed` the time of a call.
+namespace dev
+
+/// A program and what it gets in its environment.
+pub struct Hemo { program: str, how: Manner, folder: str = "" }
+
+pub fn Hemo.start(h: Hemo, words: Vec<str>) -> std.sys.Command needs { Machine } {
+    let all: Vec<str> = [h.program.clone()]
+    for word in words { all.push(word.clone()) }
+    let command = kit.run.command(wrapped(h.how, all), h.folder)
+    command.env = .Some(kit.run.environment(h.how.env))
+    command
+}
+
+pub fn Hemo.asked(h: Hemo, words: Vec<str>) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    std.sys.Process.run_status(h.start(words)) catch { e => fail broken(e) }
+}
+
+/// The lines of an answer without an error.
+pub fn Hemo.lines(h: Hemo, words: Vec<str>) -> Vec<str> needs { Machine } fails { kit.Problem } {
+    let done = h.asked(words)?
+    if !(done.status is .Code(0)) { fail kit.problem("hemo ${std.text.join(words, " ")} ended with ${done.status}: ${done.stderr.trim()}") }
+    done.stdout.lines()
+}
+
+/// The same with another value of one variable.
+pub fn Hemo.with(h: Hemo, name: str, value: str) -> Hemo {
+    let env = [pair.clone() for pair in h.how.env if pair.0 != name]
+    env.push((name.clone(), value.clone()))
+    Hemo { program: h.program.clone(), how: Manner { wrapper: h.how.wrapper.clone(), env }, folder: h.folder.clone() }
+}
+
+/// One JSON object in each line.
+priv fn Hemo.rows(h: Hemo, words: Vec<str>) -> Vec<std.json.Value> needs { Machine } fails { kit.Problem } {
+    [json(line)? for line in h.lines(words)?]
+}
+
+priv fn json(text: str) -> std.json.Value fails { kit.Problem } { std.json.Value.parse(text) catch { std.json.Bad { .. } => fail kit.problem("this is no JSON: ${cut(text)}") } }
+
+/// A value below some names, as text. A missing one is `null`.
+priv fn value_of(row: std.json.Value, path: str) -> str {
+    let at = row.clone()
+    for name in path.split(".") {
+        at = if at.get_view(name) is .Some(next) { next.to_owned() } else { std.json.Value.Null }
+    }
+    at.as_str() ?? at.encode()
+}
+
+/// What an answer has to be, under a name for the report.
+priv struct Answer { what: str, text: str }
+
+// ---- What Ghidra's tables and the bytes of the game say
+
+priv fn shown_hex(value: u64) -> str { std.text.fmt_hex_u64_upper(value, 8) }
+
+priv fn word_at(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | bytes[at + 1].to_u64() << 8 | bytes[at + 2].to_u64() << 16 | bytes[at + 3].to_u64() << 24
+}
+
+/// The primary labels of the libraries that have no row in symbols.txt: address, name, library.
+priv fn library_labels(m0: str) -> Vec<(str, str, str)> needs { Machine } fails { kit.Problem } {
+    let named: Set<str> = Set.new()
+    for c in cells_of("$m0/symbols.txt")? { let _ = named.insert(std.text.ascii_lower_str(c[0][2..].clone())) }
+    let all: Vec<(str, str, str)> = []
+    for c in cells_of("$m0/symbols.tsv")? {
+        if c[0].starts_with("EXTERNAL") || c[3] != "Label" || c[5] != "primary" || c[4] == "DEFAULT" { continue }
+        if c[2].starts_with("switchD_") || c[2].ends_with("::override") || named.contains(c[0]) { continue }
+        all.push(("0x${upper(c[0])}", c[1].clone(), c[2].clone()))
+    }
+    all.sort()
+    all
+}
+
+/// The rows of symbols.txt, which `bodecomp.sync export` wrote: address, kind, size, name, tier, evidence.
+priv fn symbol_rows(m0: str) -> Vec<Vec<str>> needs { Machine } fails { kit.Problem } {
+    let rows = cells_of("$m0/symbols.txt")?
+    rows.slice(1, rows.len())
+}
+
+/// One line of a view. A text can hold a line end, so it stands there as JSON.
+priv fn text_line(address: str, text: str) -> str { "text $address ${std.json.encode<str>(text)}" }
+
+/// Each byte is one character.
+priv fn latin(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push_char(std.text.Char(b.to_u32())) }
+    out
+}
+
+/// All views of .rdata and .data. The part that the file does not store is zero.
+priv fn wanted_views(game: [u8], names: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..word_at(game, 0x11C) {
+        let header = word_at(game, 0x120) - 0x10000 + i * 0x38
+        let (start, size, raw, kept, name) = (word_at(game, header + 4), word_at(game, header + 8), word_at(game, header + 12), word_at(game, header + 16), word_at(game, header + 20) - 0x10000)
+        if !game[name..].starts_with(b".rdata\0") && !game[name..].starts_with(b".data\0") { continue }
+        let bytes = game[raw..raw + std.num.min(size, kept)].to_vec()
+        bytes.resize_u8(size, 0)
+        for k in 0..size / 4 {
+            let word = shown_hex(word_at(bytes, 4 * k))
+            out.push_str("word ${shown_hex(start + 4 * k)}  $word")
+            if names.get_view("0x$word") is .Some(known) { out.push_str("  $known") }
+            out.push_str("\nfloat ${shown_hex(start + 4 * k)}  $word\n")
+        }
+        let at: u64 = 0
+        while at < size {
+            let end = std.num.min(at + 16, size)
+            out.push_str("hex ${shown_hex(start + at)}  ${std.text.join([std.text.fmt_hex_u64_upper(b.to_u64(), 2) for b in bytes.view_of()[at..end]], " ")}\n")
+            at = end
+        }
+        at = 0
+        while at < size {
+            let end = std.bytes.find_byte(bytes, at, size, 0)
+            if end > at { out.push_str("${text_line("0x${shown_hex(start + at)}", latin(bytes.view_of()[at..end]))}\n") }
+            at = end + 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether a text is the float with these bits. It has to give them back, and what is no number is written as nan, inf or -inf.
+priv fn is_float(bits: u64, text: str) -> bool {
+    let is_negative = bits >> 31 == 1
+    if bits >> 23 & 0xFF == 0xFF { return text == (if bits & 0x7F_FFFF != 0 { "nan" } else { if is_negative { "-inf" } else { "inf" } }) }
+    let number = std.num.parse_f64(text) catch { std.Malformed { .. } => return false }
+    number.to_f32().to_bits().to_u64() == bits
+}
+
+/// Name and value of each field of a structure that lies at `at` in the file. Ghidra's table gives the layout.
+priv fn wanted_fields(types: Vec<Vec<str>>, structure: str, game: [u8], at: u64, prefix: str) -> str fails { kit.Problem } {
+    let .Some(i) = types.find_index({ c => c[0] == "/XBE/$structure" }) else { fail kit.problem("types.tsv has no $structure") }
+    let out = ""
+    for line in types[i][4].split("\\n") {
+        let c = line.split_whitespace()
+        if c.len() < 4 { continue }
+        let (offset, size) = (std.num.parse_u64(c[0]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }, std.num.parse_u64(c[2]) catch { std.Malformed { .. } | std.Overflow { .. } => continue })
+        let bytes = game[at + offset..at + offset + size]
+        let value = match c[1] {
+            "dword" | "pointer" => shown_hex(word_at(bytes, 0)),
+            kind if kind.ends_with("*") => shown_hex(word_at(bytes, 0)),
+            kind if kind.starts_with("char") || kind.starts_with("unicode") => latin([b for b in bytes if b != 0]),
+            _ => std.enc.hex_str(bytes),
+        }
+        out.push("$prefix ${c[3]} $value\n")
+    }
+    out
+}
+
+/// The version of a language in Ghidra's list of them, where it stands before the name.
+priv fn language_version(list: str, id: str) -> str {
+    let version = ""
+    for line in list.lines() {
+        if kit.re.groups(VERSION, line) is .Some(found) { version = found[1].clone() }
+        if line.contains("id=\"$id\"") { return version }
+    }
+    ""
+}
+
+priv const VERSION: Option<regex.Matcher> = kit.re.compiled(r#"^ *version="([^"]*)""#)
+
+priv const LANGUAGE: str = "x86:LE:32:default"
+
+priv fn wanted_info(at: Place, game: [u8]) -> str needs { Machine } fails { kit.Problem } {
+    let (m0, loader) = ("${at.set.reference.value}/m0", "${at.set.reference.value}/xbe/default/loader")
+    let types = cells_of("$loader/types.tsv")?
+    let out = wanted_fields(types, "XBE_FILE_HEADER", game, 0, "header")?
+    out.push(wanted_fields(types, "XBE_CERTIFICATE_HEADER", game, 0x184, "certificate")?)
+    for c in cells_of("$loader/blocks.tsv")? { out.push("block ${c[0]} 0x${upper(c[1])} 0x${upper(c[2])} ${c[3]} ${c[4]}\n") }
+    let imports = cells_of("$m0/externals.tsv")?
+    // functions.tsv also has the imports that are functions.
+    let outside = imports.filter({ c => c[4] == "true" }).len()
+    let rows = symbol_rows(m0)?
+    out.push("functions ${cells_of("$m0/functions.tsv")?.len() - outside}\nnames ${rows.len()}\ndata ${rows.filter({ c => c[1] == "data" }).len()}\nimports ${imports.len()}\n")
+    let tiers: Map<str, u64> = Map.new()
+    for c in rows { if c[1] == "function" { tiers.insert(c[4].clone(), (tiers.lookup(c[4]) ?? 0) + 1) } }
+    out.push(sorted_lines(["tier $tier ${tiers.lookup(tier) ?? 0}" for tier in tiers.keys_view()]))
+    for c in cells_of("$m0/symbols.tsv")? { if c[6] == "entry" && c[3] == "Function" { out.push("entry 0x${upper(c[0])}\n") } }
+    let languages = "${at.set.root}/vendor/ghidra/$LANGUAGE_FOLDER"
+    out.push("sha1 ${std.enc.hex_str(std.crypto.sha1(game))}\nsha256 ${sha256(game)}\n")
+    for line in kit.files.read_text("${at.set.root}/vendor/bludra/UPSTREAM")?.lines() { if line.starts_with("commit ") { out.push("bludra ${line[7..]}\n") } }
+    out.push("language $LANGUAGE ${language_version(kit.files.read_text("$languages/x86.ldefs")?, LANGUAGE)}\nlanguage file ${sha256(kit.files.read("$languages/x86.sla")?)}\n")
+    out
+}
+
+/// All answers that the commands have to give.
+priv fn wanted_answers(at: Place) -> Vec<Answer> needs { Machine } fails { kit.Problem } {
+    let m0 = "${at.set.reference.value}/m0"
+    let game = kit.files.read("${at.set.reference.value}/default.xbe")?
+    let labels = library_labels(m0)?
+    let names: Map<str, str> = Map.new()
+    for c in symbol_rows(m0)? { names.insert(c[0].clone(), c[3].clone()) }
+    // Only what lies in a block of the game: the libraries also name offsets in structures, such as _tls_array at 4.
+    let blocks = cells_of("${at.set.reference.value}/xbe/default/loader/blocks.tsv")?
+    for (address, name, _) in labels {
+        let place = std.text.ascii_lower_str(address[2..].clone())
+        if blocks.any({ c => c[1] <= place && place <= c[2] }) { names.insert(address.clone(), name.clone()) }
+    }
+    [
+        Answer { what: "mem", text: wanted_views(game, names) }
+        Answer { what: "data", text: std.text.join(["${c[0]}\t${c[3]}\t${c[4]}\n" for c in symbol_rows(m0)? if c[1] == "data"], "") }
+        Answer { what: "data --labels", text: std.text.join(["${l.0}\t${l.1}\t${l.2}\n" for l in labels], "") }
+        Answer { what: "info", text: wanted_info(at, game)? }
+    ]
+}
+
+// ---- What hemo says, in the same form
+
+priv const SECTIONS: [(str, str); 2] = [("0x002E1C00", "157580"), ("0x003083A0", "900256")]
+
+priv fn said_views(h: Hemo) -> str needs { Machine } fails { kit.Problem } {
+    let out = std.bytes.Bytes.new()
+    for (start, size) in SECTIONS {
+        let ask: Vec<str> = ["mem", start.clone(), "--limit", "0", "--bytes", size.clone()]
+        let (hex, float, text): (Vec<str>, Vec<str>, Vec<str>) = (ask.clone(), ask.clone(), ask.clone())
+        hex.append_move(["--as", "hex"])
+        float.append_move(["--as", "float"])
+        text.append_move(["--as", "text", "--json"])
+        let (words, floats) = (h.lines(ask)?, h.lines(float)?)
+        // Word and float in turn, as they are wanted. A view that is shorter than the other one still shows all its lines.
+        for i in 0..std.num.max(words.len(), floats.len()) {
+            if i < words.len() { out.push_str("word ${words[i]}\n") }
+            if i >= floats.len() { continue }
+            let c = floats[i].split("  ")
+            let is_right = c.len() == 3 && is_float(std.num.parse_u64_radix(c[1], 16) ?? 0, c[2])
+            out.push_str(if is_right { "float ${c[0]}  ${c[1]}\n" } else { "float ${floats[i]} is wrong\n" })
+        }
+        for line in h.lines(hex)? { out.push_str("hex $line\n") }
+        for row in h.rows(text)? {
+            let .Some(texts) = row.get_view("texts") else { fail kit.problem("hemo mem --as text has no texts") }
+            for i in 0..texts.len() { if texts.at_view(i) is .Some(one) { out.push_str("${text_line(value_of(one, "address"), value_of(one, "text"))}\n") } }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn said_data(h: Hemo) -> str needs { Machine } fails { kit.Problem } {
+    std.text.join(["${value_of(row, "address")}\t${value_of(row, "name")}\t${value_of(row, "tier")}\n" for row in h.rows(["data", "--json", "--limit", "0"])?], "")
+}
+
+priv fn said_labels(h: Hemo) -> str needs { Machine } fails { kit.Problem } {
+    sorted_lines(["${value_of(row, "address")}\t${value_of(row, "name")}\t${value_of(row, "library")}" for row in h.rows(["data", "--labels", "--json", "--limit", "0"])? if row.get_view("library").is_some()])
+}
+
+/// Each name of an object with its value, in lines.
+priv fn pairs_of(row: std.json.Value, name: str, prefix: str) -> Vec<str> {
+    let .Some(object) = row.get_view(name) else { return [] }
+    let .Object { keys, .. } = object else { return [] }
+    ["$prefix $key ${value_of(object, key)}" for key in keys.view_of()]
+}
+
+priv fn said_info(h: Hemo) -> str needs { Machine } fails { kit.Problem } {
+    let rows = h.rows(["info", "--json"])?
+    if rows.len() != 1 { fail kit.problem("hemo info --json has ${rows.len()} lines") }
+    let row = rows[0].clone()
+    let lines = pairs_of(row, "header", "header")
+    lines.append_move(pairs_of(row, "certificate", "certificate"))
+    if row.get_view("sections") is .Some(sections) {
+        for i in 0..sections.len() {
+            if sections.at_view(i) is .Some(s) { lines.push("block ${std.text.join([value_of(s, name) for name in ["name", "start", "end", "bytes", "flags"]], " ")}") }
+        }
+    }
+    for name in ["functions", "names", "data", "imports"] { lines.push("$name ${value_of(row, "counts.$name")}") }
+    if row.get_view("counts") is .Some(counts) {
+        let tiers = pairs_of(counts, "tiers", "tier")
+        tiers.sort()
+        lines.append_move(move tiers)
+    }
+    for name in ["entry", "sha1", "sha256"] { lines.push("$name ${value_of(row, name)}") }
+    lines.append_move(["bludra ${value_of(row, "versions.bludra")}", "language ${value_of(row, "versions.language")}", "language file ${value_of(row, "versions.language_sha256")}"])
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn says(h: Hemo, what: str) -> str needs { Machine } fails { kit.Problem } {
+    match what {
+        "mem" => said_views(h)?,
+        "data" => said_data(h)?,
+        "data --labels" => said_labels(h)?,
+        "info" => said_info(h)?,
+        _ => fail kit.problem("nothing here asks hemo for $what"),
+    }
+}
+
+// ---- The step
+
+/// Compares some of the answers.
+priv fn answers_right(h: Hemo, wanted: Vec<Answer>) -> bool needs { Machine } fails { kit.Problem } {
+    let good = true
+    for one in wanted { good = same(one.what, std.bytes.of_str(one.text), std.bytes.of_str(says(h, one.what)?))? && good }
+    good
+}
+
+/// A wrong input: the answer `what` has to differ, and the first lines of the report have to name `words`.
+priv fn sees_plant(h: Hemo, wanted: Vec<Answer>, fault: str, what: str, words: str) -> bool needs { Machine } fails { kit.Problem } {
+    let .Some(i) = wanted.find_index({ one => one.what == what }) else { fail kit.problem("there is no answer $what") }
+    let all = differences(std.bytes.of_str(wanted[i].text), std.bytes.of_str(says(h, what)?))
+    let is_found = all.slice(0, std.num.min(all.len(), SHOWN)).any({ line => line.contains(words) })
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: $fault (${all.len()} lines of $what, with $words)")?
+    is_found
+}
+
+/// symbols.txt with one row in another form. `row` stands in the row, which goes when `new` is empty.
+priv fn with_row(symbols: str, row: str, new: str) -> str fails { kit.Problem } {
+    let (out, count): (str, u64) = ("", 0)
+    for line in symbols.lines() {
+        if !line.contains(row) { out.push("$line\n"); continue }
+        count += 1
+        if new != "" { out.push("${line.replace(row, new)}\n") }
+    }
+    if count != 1 { fail kit.problem("$count rows of symbols.txt have ${row.trim()}") }
+    out
+}
+
+/// Whether 8 calls at the same time all say what one call says. `last` is the program for the last of them.
+priv fn same_at_once(h: Hemo, last: Hemo, words: Vec<str>) -> bool needs { Machine } fails { kit.Problem } {
+    let one = h.lines(words)?
+    let calls: Vec<std.sys.Command> = [h.start(words) for _ in 0..7]
+    calls.push(last.start(words))
+    let done = std.sys.run_batch(calls, 8) catch { e => fail broken(e) }
+    !one.is_empty() && done.len() == 8 && done.all({ d => d.status is .Code(0) && d.stdout.lines() == one })
+}
+
+/// Whether a call ended with this exit code and said these words on one of its outputs.
+priv fn is_said(done: std.sys.Output, code: u8, words: str) -> bool { done.status is .Code(c) && c == code && "${done.stdout}${done.stderr}".contains(words) }
+
+priv fn expects(h: Hemo, code: u8, words: str, ask: str) -> bool needs { Machine } fails { kit.Problem } {
+    let done = h.asked(ask.split(" "))?
+    if is_said(done, code, words) { return true }
+    kit.say("NOT EQUAL: hemo $ask: ${done.status}, wanted $code with: $words. It said: ${cut("${done.stdout}${done.stderr}")}")?
+    false
+}
+
+/// The answers to requests that cannot be met as they stand, and to a cut list.
+priv const REQUESTS: [(u8, str, str); 9] = [
+    (0, "002E3930  0003B2D0  FUN_0003b2d0", "mem 0x002E3930")
+    (0, "002E1C00", "mem NtCreateEvent")
+    (0, "... 1023 more, use --limit 1024", "mem 0x003E0000 --bytes 4096 --limit 1")
+    (1, "2 addresses have this name. Use one of 0x002444D0 0x002445A0", "mem D3DBaseTexture_GetLevelCount")
+    (1, "The nearest is", "mem 0x00500000 0x00011000")
+    (1, "00011000  ", "mem 0x00500000 0x00011000")
+    (2, "did you mean 'mem'", "memm 0x00011000")
+    (2, "did you mean '--bytes'", "mem 0x00011000 --byte 4")
+    (2, "cannot read the game file /nowhere", "mem 0x00011000 --game /nowhere")
+]
+
+/// The files by config/hemo.json from a folder below it, an edit of symbols.txt that shows in the next answer, and no config at all.
+priv fn config_right(at: Place, h: Hemo, symbols: str) -> bool needs { Machine } fails { kit.Problem } {
+    let project = "${at.scratch}/project"
+    // An empty variable is not set.
+    let bare = h.with("HEMO_GAME", "").with("HEMO_SYMBOLS", "").with("HEMO_TABLES", "")
+    let config: Vec<(str, str)> = [("game", "HEMO_GAME"), ("tables", "HEMO_TABLES")]
+    let lines: Vec<str> = [r#""symbols": "config/symbols.txt""#]
+    for (name, variable) in config {
+        let .Some(i) = h.how.env.find_index({ pair => pair.0 == variable }) else { fail kit.problem("$variable is not given") }
+        lines.push("\"$name\": ${std.json.encode<str>(h.how.env[i].1)}")
+    }
+    kit.files.write("$project/config/hemo.json", std.bytes.of_str("{${std.text.join(lines, ", ")}}"))?
+    kit.files.write("$project/config/symbols.txt", std.bytes.of_str(symbols))?
+    std.sys.Fs.make_dir_all("$project/src/a") catch { e => fail broken(e) }
+    let below = Hemo { program: bare.program.clone(), how: bare.how.clone(), folder: "$project/src/a" }
+    let good = expects(below, 0, "002E3930  0003B2D0  FUN_0003b2d0", "mem 0x002E3930 --bytes 4")?
+    kit.files.write("$project/config/symbols.txt", std.bytes.of_str(with_row(symbols, "\tFUN_0003b2d0\t", "\tOnUpdate\t")?))?
+    good = expects(below, 0, "002E3930  0003B2D0  OnUpdate", "mem 0x002E3930 --bytes 4")? && good
+    let nowhere = Hemo { program: bare.program.clone(), how: bare.how.clone(), folder: at.scratch.clone() }
+    expects(nowhere, 2, "there is no config/hemo.json in ", "mem 0x002E3930 --bytes 4")? && good
+}
+
+/// All of it for one way to run hemo.
+priv fn hemo_right(at: Place, how: Manner) -> bool needs { Machine } fails { kit.Problem } {
+    let m0 = "${at.set.reference.value}/m0"
+    // With facts for a test, info says how old they are.
+    let h = Hemo { program: tool(at, "hemo"), how: how.clone() }.with("HEMO_FACTS", "")
+    let wanted = wanted_answers(at)?
+    let good = answers_right(h, wanted)?
+
+    let game = kit.files.read("${at.set.reference.value}/default.xbe")?
+    for (what, offset, answer, words) in [("one byte of .data", 0x2F7100u64, "mem", "word 003084A0"), ("one byte of the header", 0x114, "info", "header TimeDateStamp")] {
+        kit.files.write("${at.scratch}/planted.xbe", with_wrong_bit(game, offset))?
+        good = sees_plant(h.with("HEMO_GAME", "${at.scratch}/planted.xbe"), wanted, what, answer, words)? && good
+    }
+    let symbols = kit.files.read_text("$m0/symbols.txt")?
+    let file = "${at.scratch}/planted.txt"
+    let other = h.with("HEMO_SYMBOLS", file)
+    let rows: [(str, str, str, str, str); 4] = [
+        ("a wrong name behind a word", "\tFUN_0003b2d0\t", "\tFUN_0003b2d1\t", "mem", "FUN_0003b2d1")
+        ("a function less", "0x00011010\t", "", "info", "functions 21740")
+        ("a row of data less", "\tg_XapiMountedMUs\t", "", "data", "g_XapiMountedMUs")
+        ("a wrong name of data", "\tNtCreateEvent\t", "\tNtCreateEvents\t", "data", "NtCreateEvents")
+    ]
+    for (what, row, new, answer, words) in rows {
+        kit.files.write(file, std.bytes.of_str(with_row(symbols, row, new)?))?
+        good = sees_plant(other, wanted, what, answer, words)? && good
+    }
+
+    let asked: Vec<Vec<str>> = [["info"], ["mem", "0x002E3930", "--bytes", "112"], ["data"]]
+    for words in asked {
+        let is_same = same_at_once(h, h, words)?
+        kit.say("hemo ${std.text.join(words, " ")}: 8 calls at once ${if is_same { "say the same" } else { "do NOT say the same" }}")?
+        good = is_same && good
+    }
+    // The last file has a wrong name of data.
+    let is_found = !same_at_once(h, other, ["data"])?
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: another answer in one of 8 calls at once")?
+    good = is_found && good
+
+    for (code, words, ask) in REQUESTS { good = expects(h, code, words, ask)? && good }
+    good = config_right(at, h, symbols)? && good
+    if good { kit.say("${REQUESTS.len()} requests, and 3 with config/hemo.json: the right words and exit codes")? }
+    good
+}
+
+priv fn hemo(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    if !hemo_right(at, Manner { env: hemo_environment(at) })? { return 1 }
+    kit.say("info, mem and data say what Ghidra and symbols.txt say, and the 7 planted errors are seen")?
+    0
+}

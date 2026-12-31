@@ -1,0 +1,78 @@
+namespace analysis.data
+
+// Texts and pointers where a reference goes. Ported from OperandReferenceAnalyzer. DataOperandReferenceAnalyzer is the same for the references of data.
+
+/// Shorter texts are too often something else.
+priv const SHORTEST: u64 = 5
+priv const SHORTEST_WIDE: u64 = 4
+priv const LONGEST: u64 = 1000
+/// Numbers below this are no pointers.
+priv const LOWEST_POINTER: u64 = 4096
+
+pub fn Work.follow_code(mut w: Work, env: ir.Env, memory: listing.Image, references: Vec<analysis.Reference>) {
+    let d = listing.Decoder.of(env)
+    // Of all references to an address only the first one counts.
+    let done: Set<u64> = Set.new()
+    for r in references {
+        let .Memory(to) = r.to else { continue }
+        if !(r.kind is .Flow(_)) && done.insert(to) && w.s.is_followed(env, memory, mut d, r, to) { w.look(to) }
+    }
+}
+
+/// Whether a reference of the code to data is a reason to look for a text or a pointer there.
+pub fn Sheet.is_followed(s: Sheet, env: ir.Env, memory: listing.Image, mut d: listing.Decoder, r: analysis.Reference, to: u64) -> bool {
+    let in_run = !s.pointers_at(to, 3).is_empty()
+    let unused = s.item(to) is .None && !s.has(to, USED)
+    if !in_run && !unused { return true }
+    let i = try d.at(env.code[0], memory, r.from)
+    let leaves = i is .Ok(x) && (x.kind.is_jump() || x.kind.is_call())
+    // Pointers in a row are left to AddressTableAnalyzer, unless the instruction goes on where the one here leads.
+    let through = leaves && r.operand == .Some(0) && i is .Ok(x) && x.operands.len() == 1 && x.targets.is_empty()
+    // A place that only a jump or a call names stays as it is. Bytes of unknown type have been used by something.
+    !(in_run && !through || unused && leaves)
+}
+
+/// Follow the pointers in new data until there is no new data.
+pub fn Work.follow_data(mut w: Work) {
+    while !w.fresh.is_empty() {
+        let now = std.mem.take(mut w.fresh)
+        now.sort()
+        for at in now {
+            let .Some(i) = w.s.items.lookup(at) else { continue }
+            for p in w.pointers(i) { if p.1 is .Memory(to) { w.look(to) } }
+        }
+    }
+}
+
+pub fn Work.look(mut w: Work, at: u64) { if w.s.seen(at) is .Some(i) { w.s.clear(i.at, i.size.to_u64()); w.add(i) } }
+
+/// The text or the pointer at an address to which something refers, if it is not known yet.
+pub fn Sheet.seen(s: Sheet, at: u64) -> Option<Item> {
+    if s.letters(at, 1, LONGEST) is .Some(n) { if n >= SHORTEST {
+        // A text with a reference into it is none, but it is nothing else either.
+        return if s.target_behind(at, at + n + 1) is .None && s.is_free(at, n + 1) { .Some(Item { at, size: n.to_u32() + 1, what: .Text }) } else { .None }
+    } }
+    // Ghidra takes the number of letters for the number of bytes here, so a reference into the second half does not count.
+    if s.letters(at, 2, LONGEST) is .Some(n) { if n >= SHORTEST_WIDE && !s.is_end_of_wide(at, n) && s.target_behind(at, at + n) is .None {
+        return if s.is_free(at, n) && !s.has_any(at + n, at + 2 * n + 2, CODE | DATA) { .Some(Item { at, size: 2 * n.to_u32() + 2, what: .Wide }) } else { .None }
+    } }
+    let to = s.number(at, 4)?
+    if to < LOWEST_POINTER || !s.has(to, MEMORY) || s.is_amid(to) || s.target_behind(at, at + 4) is .Some(_) { return .None }
+    // Code that something runs into, or that is in the middle of a function, is nothing to point at. OperandReferenceAnalyzer.checkForPointer.
+    if s.has(to, CODE) && s.has(to, REACHED | OWNED) && !s.has(to, ENTRY) { return .None }
+    if s.is_free(at, 4) { .Some(Item { at, size: 4, what: .Pointer }) } else { .None }
+}
+
+priv fn is_letter(c: u64) -> bool { c >= 0x20 && c < 0x7f || c == 9 || c == 10 || c == 13 }
+
+/// The number of letters of `width` bytes before a zero, or nothing if something else comes first or there are `most` of them.
+pub fn Sheet.letters(s: Sheet, at: u64, width: u64, most: u64) -> Option<u64> {
+    for n in 0..most {
+        let c = s.number(at.wrapping_add(n * width), width)?
+        if c == 0 { return .Some(n) }
+        if !is_letter(c) { return .None }
+    }
+    .None
+}
+/// Whether these letters are only the end of a longer text.
+priv fn Sheet.is_end_of_wide(s: Sheet, at: u64, n: u64) -> bool { if s.letters(at.wrapping_sub(8), 2, LONGEST) is .Some(m) { m > n + 2 } else { false } }

@@ -1,0 +1,31 @@
+namespace listing
+
+/// `size` bytes of a program from `start` on. `data` has the first of them, and the others are zero.
+pub struct Section { pub name: str = "", pub start: u64, pub size: u64, pub data: Vec<u8>, pub read: bool = true, pub write: bool = false, pub execute: bool = false }
+
+/// The memory of a program. Sections do not overlap.
+pub struct Image { pub sections: Vec<Section> = [] }
+
+/// How many bytes there are from `addr` on without a gap, at most `want`. They can be in several sections.
+pub fn Image.count(m: Image, addr: u64, want: u64) -> u64 {
+    let got: u64 = 0
+    while got < want {
+        let at = addr.wrapping_add(got)
+        let more: u64 = 0
+        for s in m.sections { if at >= s.start && at - s.start < s.size { more = s.size - (at - s.start); break } }
+        if more == 0 { return got }
+        got += std.num.min(more, want - got)
+    }
+    want
+}
+
+/// Eight bytes from `addr` on as a little-endian word, with zeros where there is nothing.
+pub fn Image.word(m: Image, addr: u64) -> u64 {
+    for s in m.sections { if s.data.len() >= 8 && addr >= s.start && addr - s.start <= s.data.len() - 8 { return std.bytes.load_u64_le(s.data, addr - s.start) } }
+    let v: u64 = 0
+    for i in 0u64..8 {
+        let at = addr.wrapping_add(i)
+        for s in m.sections { if at >= s.start && at - s.start < s.data.len() { v = v | (s.data[at - s.start].to_u64() << (i * 8)); break } }
+    }
+    v
+}

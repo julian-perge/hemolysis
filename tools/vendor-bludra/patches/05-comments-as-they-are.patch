@@ -1,0 +1,16 @@
+--- a/pkg/print/notes.blood
++++ b/pkg/print/notes.blood
+@@ -131,11 +131,8 @@
+ 
+ /// `emitLineComment`: one comment, broken into lines between its words.
+ fn Printer.emit_comment(mut p: Printer, indent: i32, said: [u8]) {
+-    // Ghidra writes the words as they are, and somebody could write C into them. Not even the exact text does that.
+-    let safe = plain.remark(said, false)
+-    let odd = safe is .Some(_)
+-    let own = safe ?? std.bytes.Bytes.new()
+-    let text: [u8] = if odd { own } else { said }
++    // As Ghidra has it: a comment with the characters that end one ends there. bludra makes those harmless.
++    let text = said
+     p.slow()
+     p.out.fill.clear()
+     p.out.fill.push_str(p.options.comment_fill)

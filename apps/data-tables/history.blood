@@ -1,0 +1,237 @@
+namespace data_tables
+
+// Ghidra's analysis again, from the logs of "dev reference order": each time that Ghidra made data, the rules of pkg/analysis/data get what Ghidra knew at that moment.
+// If they make the same, then what differs at the end differs because Ghidra knew less when it looked.
+
+/// One line of a log.
+@derive(Copy)
+pub struct Event { kind: EventKind, first: u64 = 0, last: u64 = 0, analyzer: Analyzer = .Other, of_data: bool = false, reference: analysis.Reference.Kind = .Data, operand: u32 = 0, log: u8, line: u32, body: u32 = 0 }
+@derive(Copy, Eq)
+pub enum EventKind { Task, Code, Data { what: analysis.data.What }, Clear, Refer, Unrefer, Function, NoFunction }
+@derive(Copy, Eq)
+pub enum Analyzer {
+    Tables, Follow, Constants
+    /// Makes the code that `Follow` found.
+    Code
+    /// Finds the functions that never return.
+    Endless
+    Other
+}
+
+pub struct Log { events: Vec<Event> = [], bodies: Vec<Vec<program.Span>> = [] }
+
+priv fn analyzer(name: str) -> Analyzer {
+    match name {
+        "Create Address Tables" | "Create Address Tables - One Time" => .Tables,
+        "Reference" | "Data Reference" => .Follow,
+        "x86 Constant Reference Analyzer" => .Constants,
+        "Subroutine References" => .Code,
+        "Non-Returning Functions - Discovered" => .Endless,
+        _ => .Other,
+    }
+}
+priv fn what_of(ty: str) -> analysis.data.What {
+    match ty { "undefined *" => .Entry, "pointer" => .Pointer, "string" => .Text, "unicode" => .Wide, "byte" => .Index, "dword" => .Dword, _ => .Undefined }
+}
+
+pub fn Log.read(mut l: Log, path: str, log: u8) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let line: u32 = 0
+    each_line<Unreadable>(path, 1) { w =>
+        line += 1
+        let e = Event { kind: .Task, log, line }
+        let counts = true
+        match w[0] {
+            "task" => { e.analyzer = analyzer(w[1]); e.of_data = w[1] == "Data Reference" }
+            "code" => { e.kind = if w[3] == "-" { .Code } else { .Data(what_of(w[3])) }; e.first = hex(w[1])?; e.last = hex(w[2])? }
+            "clear" => { e.kind = .Clear; e.first = hex(w[1])?; e.last = hex(w[2])? }
+            "ref" | "unref" => {
+                counts = !w[1].contains(":") && !w[2].contains(":") && !w[2].contains("[")
+                if counts { e.kind = if w[0] == "ref" { .Refer } else { .Unrefer }; e.first = hex(w[1])?; e.last = hex(w[2])? }
+                if counts && w[0] == "ref" { e.reference = known(try delink.tables.kind(w[4]), w[4])?; e.operand = if w[3] == "-1" { std.u32.MAX } else { decimal(w[3])?.to_u32() } }
+            }
+            "function" | "body" => {
+                counts = !w[1].contains(":")
+                if counts { e.kind = .Function; e.first = hex(w[1])?; e.body = l.bodies.len().to_u32(); l.bodies.push(known(try delink.tables.spans(w[2]), w[2])?) }
+            }
+            "unfunction" => { e.kind = .NoFunction; e.first = hex(w[1])? }
+            _ => counts = false,
+        }
+        if counts { l.events.push(e) }
+    }?
+}
+
+/// What Ghidra knew at a moment, and since which event.
+pub struct Moment {
+    s: analysis.data.Sheet
+    decoder: listing.Decoder
+    /// The references to an address: where they come from, and of which kind.
+    to: Map<u64, Vec<(u64, analysis.Reference.Kind)>> = Map.new()
+    bodies: Map<u64, Vec<program.Span>> = Map.new()
+    /// The event that made the data at an address.
+    made: Map<u64, u32> = Map.new()
+    /// The event since which there is code at an address, it is in the body of a function, or something refers to it. 0 for what the loader made.
+    code: Vec<u32>
+    owned: Vec<u32>
+    target: Vec<u32>
+}
+
+priv fn Moment.apply(mut m: Moment, start: Start, memory: listing.Image, l: Log, n: u64) {
+    let e = l.events[n]
+    let (now, first) = (n.to_u32(), m.s.first)
+    match e.kind {
+        .Task => {}
+        .Code => {
+            let at = e.first
+            while at <= e.last {
+                let r = try m.decoder.at(start.env.code[0], memory, at)
+                let .Ok(i) = r else { break }
+                m.s.set_code(analysis.data.Code { at, length: i.length, falls: falls(start.p, i) })
+                for x in at..at + i.length.to_u64() { m.code[x - first] = now }
+                at += i.length.to_u64()
+            }
+        }
+        .Data(what) => { m.s.put(analysis.data.Item { at: e.first, size: (e.last - e.first + 1).to_u32(), what }); m.made.insert(e.first, now) }
+        .Clear => m.s.wipe(e.first, e.last),
+        .Refer => {
+            if e.last >= first && e.last < m.s.end() { if !m.s.is_target(e.last) { m.target[e.last - first] = now } }
+            m.to.push_entry(e.last, (e.first, e.reference))
+            m.s.refer(e.reference, e.last)
+        }
+        .Unrefer => {
+            let left = [r for r in m.to.lookup(e.last) ?? [] if r.0 != e.first]
+            m.s.unrefer(e.last)
+            for r in left { m.s.refer(r.1, e.last) }
+            m.to.insert(e.last, move left)
+        }
+        .Function | .NoFunction => {
+            m.s.disown(e.first, m.bodies.lookup(e.first) ?? [])
+            let body: Vec<program.Span> = if e.kind is .Function { l.bodies[e.body].clone() } else { [] }
+            if e.kind is .Function { m.s.own(e.first, body) }
+            for b in body { for x in b.first..=b.last { m.owned[x - first] = now } }
+            m.bodies.insert(e.first, move body)
+        }
+    }
+}
+
+priv struct Look { at: u32, references: u64, refused: Vec<analysis.data.Refusal>, run: u64 }
+
+/// How Ghidra's data came to be.
+pub struct History {
+    l: Log
+    m: Moment
+    /// When Ghidra last looked at a place where only hemo makes this item and nothing was there, and what it found. It looks again for each new reference.
+    looks: Map<u64, Look> = Map.new()
+    /// The single pointers that Ghidra made where fewer than 3 stood in a row.
+    short: Set<u64> = Set.new()
+    /// How many items the rules make as Ghidra did, at how many places they make nothing as Ghidra did, and what they do in another way.
+    runs: u64 = 0
+    singles: u64 = 0
+    nothing: u64 = 0
+    other: Vec<str> = []
+    w: Walk
+    /// The bytes of code that the script which makes the functions took away for good, and the event in which it did.
+    taken: Map<u64, u32> = Map.new()
+}
+
+/// `differ` has the items that only hemo makes, and `begins` the places where only hemo begins code.
+priv fn replay(start: Start, logs: Vec<str>, differ: Vec<analysis.data.Item>, begins: Vec<u64>) -> History needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let memory = xbe.listing.image(start.image)
+    // Event 0 stands for the loader.
+    let l = Log { events: [Event { kind: .Task, log: 0, line: 0 }] }
+    for i in 0..logs.len() { l.read(logs[i], i.to_u8())? }
+    let s = analysis.data.Sheet.new(memory)
+    let size = s.end() - s.first
+    let m = Moment { s: move s, decoder: listing.Decoder.of(start.env), code: Vec.filled(size, 0u32), owned: Vec.filled(size, 0u32), target: Vec.filled(size, 0u32) }
+    for x in analysis.data.loaded(start.image) {
+        m.s.put(x.item)
+        for p in x.pointers { if p.1 is .Memory(to) { m.s.refer(.Data, to); m.to.push_entry(to, (x.item.at, .Data)) } }
+    }
+    let h = History { l: move l, m: move m, w: walk_of(start, memory, begins) }
+    let by: Analyzer = .Other
+    // The references since the last search for runs, by where they are.
+    let new: Vec<analysis.Reference> = []
+    let at = h.m.s.first
+    for n in 1..h.l.events.len() {
+        let e = h.l.events[n]
+        if e.kind is .Task {
+            if by is .Follow { for i in differ { if i.what is .Pointer | .Text | .Wide && h.m.s.is_target(i.at) { h.look(i, n) } } }
+            by = e.analyzer
+            if by is .Follow { h.w.look(h.m, n, e.of_data) }
+            if by is .Code && h.l.makes_code(n) { h.other.append_move(h.w.lay(h.m, h.l, n)) }
+            if by is .Tables {
+                for b in h.w.rest(h.m) { h.other.push("${h.l.place(n)}: only hemo begins code at ${hex8(b.at)}, because of ${hex8(b.from)}") }
+                h.check_rest(start, memory, mut new, n)
+                let wanted: Vec<u64> = []
+                let k = n + 1
+                while k < h.l.events.len() && !(h.l.events[k].kind is .Task) { if h.l.events[k].kind is .Data(_) { wanted.push(h.l.events[k].first) }; k += 1 }
+                let r = h.m.s.next_run(at) ?? analysis.data.Run { end: h.m.s.end() }
+                for i in differ { if i.what is .Entry && i.at >= at && i.at < r.end { h.look(i, n) } }
+                at = r.end
+                let ours = [i.at for i in r.made]
+                if ours == wanted { h.runs += ours.len() } else { h.other.push("${h.l.place(n)}: a run of Ghidra ${shown(wanted)}, of hemo ${shown(ours)}") }
+            }
+        }
+        // What is in the way goes first, so the moment before is the one that counts.
+        let made = if e.kind is .Clear && n + 1 < h.l.events.len() && h.l.events[n + 1].kind is .Data(_) { h.l.events[n + 1] } else { e }
+        if made.kind is .Data(what) && by is .Follow && !(e.kind is .Data(_) && h.l.events[n - 1].kind is .Clear) {
+            let item = analysis.data.Item { at: made.first, size: (made.last - made.first + 1).to_u32(), what }
+            if h.m.s.pointers_at(item.at, 3).is_empty() { let _ = h.short.insert(item.at) }
+            if h.m.s.seen(item.at) == .Some(item) && h.has_cause(start, memory, new, item.at) { h.singles += 1 } else { h.other.push("${h.l.place(n)}: hemo does not make the item at ${hex8(item.at)}") }
+        }
+        if e.kind is .Refer && !(e.reference is .Flow(_)) { new.push(analysis.Reference { from: e.first, to: .Memory(e.last), operand: .Some(e.operand), kind: e.reference, source: .Analysis, primary: true }) }
+        h.m.apply(start, memory, h.l, n)
+        h.w.note(h.m, h.l, n, by)
+    }
+    h.check_rest(start, memory, mut new, h.l.events.len() - 1)
+    h.taken = taken_by_script(h.l)
+    h
+}
+/// The script comes first in the second process, before any task.
+priv fn taken_by_script(l: Log) -> Map<u64, u32> {
+    let out: Map<u64, u32> = Map.new()
+    let script = false
+    for n in 1..l.events.len() {
+        let e = l.events[n]
+        if e.log == 1 && l.events[n - 1].log == 0 { script = true }
+        if e.kind is .Task { script = false }
+        if e.kind is .Clear && script { for x in e.first..=e.last { out.insert(x, n.to_u32()) } }
+        if e.kind is .Code && e.log == 1 { for x in e.first..=e.last { let _ = out.remove(x) } }
+    }
+    out
+}
+/// Whether a task makes code.
+pub fn Log.makes_code(l: Log, task: u64) -> bool {
+    let k = task + 1
+    while k < l.events.len() && !(l.events[k].kind is .Task) { if l.events[k].kind is .Code { return true }; k += 1 }
+    false
+}
+/// Ghidra has looked at everything to which these references lead. So the rules may find nothing there that Ghidra has not made.
+pub fn History.check_rest(mut h: History, start: Start, memory: listing.Image, mut new: Vec<analysis.Reference>, n: u64) {
+    new.sort_by { a, b => a.from.cmp(b.from) }
+    let done: Set<u64> = Set.new()
+    for r in new {
+        let .Memory(to) = r.to else { continue }
+        if !done.insert(to) || h.m.s.item(r.from) is .None && !h.m.s.is_followed(start.env, memory, mut h.m.decoder, r, to) { continue }
+        if h.m.s.seen(to) is .Some(i) { h.other.push("${h.l.place(n)}: hemo makes an item at ${hex8(i.at)}, because of ${hex8(r.from)}") } else { h.nothing += 1 }
+    }
+    new.clear()
+}
+/// Whether data refers to an address, or a reference of the code that is a reason to look there.
+pub fn History.has_cause(mut h: History, start: Start, memory: listing.Image, new: Vec<analysis.Reference>, at: u64) -> bool {
+    for r in h.m.to.lookup(at) ?? [] { if h.m.s.item(r.0) is .Some(_) { return true } }
+    for r in new { if r.to == .Memory(at) { if h.m.s.is_followed(start.env, memory, mut h.m.decoder, r, at) { return true } } }
+    false
+}
+pub fn History.look(mut h: History, i: analysis.data.Item, n: u64) {
+    if h.m.s.items.lookup(i.at) is .Some(old) { if !(old.what is .Undefined) { return } }
+    let references = (h.m.to.lookup(i.at) ?? []).len()
+    if h.looks.lookup(i.at) is .Some(before) { if !(i.what is .Entry) && references <= before.references { return } }
+    h.looks.insert(i.at, Look { at: n.to_u32(), references, refused: h.m.s.refusals(i), run: h.m.s.pointers_at(i.at, 3).len() })
+}
+
+/// The log that has an event. Its line is another one each time that Ghidra runs, because Ghidra uses several threads.
+pub fn Log.file(l: Log, n: u32) -> str { if l.events[n].log == 0 { "import.tsv" } else { "functions.tsv" } }
+pub fn Log.place(l: Log, n: u64) -> str { "${l.file(n.to_u32())}:${l.events[n].line}" }
+
+priv fn hex8(x: u64) -> str { std.text.fmt_hex_u64(x, 8) }
+priv fn shown(all: Vec<u64>) -> str { if all.is_empty() { "nothing" } else { "${hex8(all[0])} to ${hex8(all[all.len() - 1])}, ${all.len()}" } }

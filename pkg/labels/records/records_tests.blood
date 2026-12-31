@@ -1,0 +1,43 @@
+namespace labels.records
+
+/// Code from 0x1000 to 0x101f, which cannot be written, and memory from 0x2000 to 0x200f, which can. The function at 0x1000 has the first 8 bytes. Instructions of 4 bytes stand
+/// at 0x1000, 0x1004, 0x1008 and 0x100c, and 4 bytes of data at 0x2000.
+priv fn small() -> delink.Input {
+    delink.Input {
+        memory: listing.Image { sections: [listing.Section { start: 0x1000, size: 0x20, data: [] }, listing.Section { start: 0x2000, size: 0x10, data: [], write: true }] }
+        instructions: [delink.Instruction { at: 0x1000 + i * 4, length: 4 } for i in 0u64..4]
+        functions: [delink.Function { entry: 0x1000, name: "f", within: "x", body: [program.Span { first: 0x1000, last: 0x1007 }] }]
+        data: [delink.Data { at: 0x2000, size: 4, ty: .Plain("undefined4") }]
+    }
+}
+priv fn refer(mut p: delink.Input, to: u64, kind: analysis.Reference.Kind) { p.references.push(analysis.Reference { from: 0x1000, to: .Memory(to), operand: .Some(0), kind, source: .Default, primary: true }) }
+priv fn shown(p: delink.Input) -> (str, str) {
+    let q = program.Program {}
+    let sorted = delink.Input { memory: listing.Image { sections: p.memory.sections.clone() }, instructions: p.instructions.clone(), functions: p.functions.clone(), references: p.references.clone(), data: p.data.clone(), labels: p.labels.clone() }
+    sorted.sort()
+    put_names(labels.Tables.of(sorted), sorted.symbols(), mut q)
+    (std.text.join(["${l.name}${if l.constant { " constant" } else { "" }}" for l in q.labels], ", "), std.text.join(["${std.text.fmt_hex_u64(x.0, 1)} ${x.1}" for x in q.places], ", "))
+}
+
+test "only what something names or refers to has a label or a name for a goto" {
+    let p = small()
+    assert shown(p) == ("", "")
+    // The entry of a function has none, and an instruction in a function no label.
+    for to in [0x1000u64, 0x1004, 0x1008] { refer(mut p, to, .Flow(.Jump)) }
+    assert shown(p) == ("LAB_00001008 constant", "1004 LAB_00001004, 1008 LAB_00001008")
+    // The middle of an instruction, of data and of a function. A byte where nothing stands is data, and a place without memory is not.
+    for to in [0x1006u64, 0x100a, 0x2002, 0x2008, 0x9000] { refer(mut p, to, .Data) }
+    assert shown(p) == ("LAB_00001008 constant, LAB_00001008+2 constant, DAT_00009000", "1004 LAB_00001004, 1008 LAB_00001008")
+    // Something writes to the code.
+    refer(mut p, 0x1008, .Write)
+    assert shown(p).0 == "LAB_00001008, LAB_00001008+2 constant, DAT_00009000"
+}
+
+test "a label in a namespace is only a name for a goto, without the function that holds it" {
+    let p = small()
+    p.labels = [
+        delink.Label { at: 0x1004, name: "prt", within: "x::f::override" }, delink.Label { at: 0x1008, name: "caseD_1", within: "switchD_1000" }, delink.Label { at: 0x100c, name: "there" }
+        delink.Label { at: 0x9000, name: "offset", within: "lib" },
+    ]
+    assert shown(p) == ("there constant", "1004 override_prt, 1008 switchD_1000_caseD_1, 100c there")
+}

@@ -1,0 +1,155 @@
+namespace analysis.body
+
+// With the x86 of the installed Ghidra. The code with an address behind 0x20000 is that of the game.
+
+priv const RETURN_8: str = "c20800"
+
+/// A program from pieces of memory, with a function at each start.
+priv struct Made { memory: listing.Image = listing.Image {}, p: program.Program = program.Program {}, jumps: Map<u64, Vec<u64>> = Map.new() }
+
+priv fn made(pieces: [(u64, str)], starts: Vec<u64>) -> Made fails { std.Malformed } {
+    let m = Made {}
+    for x in pieces {
+        let data = std.enc.hex_decode_vec(x.1)?
+        m.memory.sections.push(listing.Section { start: x.0, size: data.len(), data: move data })
+    }
+    for at in starts { m.p.functions.push(program.Function { entry: at, name: "", body: [] }) }
+    move m
+}
+
+/// "START BODY thunk TO purge N" for each function, "AT call and return" for each such jump or call, and "AT function" for an import that is one.
+priv fn say(m: Made) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { ir.BadEnv } {
+    let shelf = langs.Shelf.open("${settings.processors()}/x86/data/languages")
+    let k = shelf.fetch("x86:LE:32:default:windows")?
+    let c = Code.new(listing.Decoder.of(shelf.envs[k]), m.memory.clone())
+    let p = m.p.clone()
+    c.fill(shelf.envs[k].code[0], m.jumps, mut p)
+    let out: Vec<str> = []
+    for f in p.functions {
+        let row = hex(f.entry)
+        for s in f.body { row.push(" ${hex(s.first)}-${hex(s.last)}") }
+        if f.thunk is .Some(to) { row.push(" thunk ${hex(to)}") }
+        if f.purge is .Some(n) { row.push(" purge $n") }
+        out.push(row)
+    }
+    for w in p.flows { assert w.1 is .CallReturn; out.push("${hex(w.0)} call and return") }
+    for x in p.imports { if x.function { out.push("${hex(x.at)} function") } }
+    out
+}
+priv fn hex(at: u64) -> str { std.text.fmt_hex_u64(at, 1) }
+
+test "a body is what the flow reaches, and ends where another function begins" {
+    provide { std.sys.Host } {
+        // test eax,eax; jz 1008; jmp 100a; two bytes that nobody reaches; nop; nop; ret
+        let code: [(u64, str); 1] = [(0x1000, "85c07404eb04cccc9090c3")]
+        assert say(made(code, [0x1000])?)? == ["1000 1000-1005 1008-100a purge 0"]
+        assert say(made(code, [0x1000, 0x1008])?)? == ["1000 1000-1005 purge 0", "1008 1008-100a purge 0"]
+    }
+}
+
+test "the targets of a jump through a table belong to the body" {
+    provide { std.sys.Host } {
+        // jmp dword ptr [eax*4 + 2000]; ret; int3; ret 8
+        let code: [(u64, str); 1] = [(0x1000, "ff248500200000c3cc$RETURN_8")]
+        assert say(made(code, [0x1000])?)? == ["1000 1000-1006"]
+        let m = made(code, [0x1000])?
+        m.jumps.insert(0x1000, [0x1009, 0x1007])
+        assert say(m)? == ["1000 1000-1007 1009-100b purge 0"]
+    }
+}
+
+test "a thunk jumps to a function, to another thunk or to an import, and has the purge of the last one" {
+    provide { std.sys.Host } {
+        let m = made([(0x1000, "e9fb0f0000"), (0x1010, "e9ebffffff"), (0x1020, "ff2500300000"), (0x2000, RETURN_8)], [0x1000, 0x1010, 0x1020, 0x2000])?
+        m.p.imports = [program.Import { at: 0x3000, library: "kernel", name: "Halt", function: false }]
+        assert say(m)? == ["1000 1000-1004 thunk 2000 purge 8", "1010 1010-1014 thunk 1000 purge 8", "1020 1020-1025 thunk 3000", "2000 2000-2002 purge 8", "3000 function"]
+        // Behind this pointer is no import, so nobody knows where the jump goes. A jump to itself is no thunk.
+        assert say(made([(0x1020, "ff2500300000"), (0x1030, "ebfe")], [0x1020, 0x1030])?)? == ["1020 1020-1025", "1030 1030-1031"]
+    }
+}
+
+test "a jump to another function is a call and a return, unless a thunk makes it" {
+    provide { std.sys.Host } {
+        // nop; jmp 2000, and at 1010 nop; jz 2000; jmp 1010
+        let m = made([(0x1000, "90e9fa0f0000"), (0x1010, "900f84e90f0000ebf7"), (0x2000, RETURN_8)], [0x1000, 0x1010, 0x2000])?
+        assert say(m)? == ["1000 1000-1005 purge 8", "1010 1010-1018", "2000 2000-2002 purge 8", "1001 call and return"]
+    }
+}
+
+test "functions that only jump to each other have no purge" {
+    provide { std.sys.Host } {
+        // nop; jmp to the other one. Then the same as thunks.
+        assert say(made([(0x1000, "90e90a000000"), (0x1010, "90e9eaffffff")], [0x1000, 0x1010])?)? == ["1000 1000-1005", "1010 1010-1015", "1001 call and return", "1011 call and return"]
+        assert say(made([(0x1000, "e90b000000"), (0x1010, "e9ebffffff")], [0x1000, 0x1010])?)? == ["1000 1000-1004 thunk 1010", "1010 1010-1014 thunk 1000"]
+    }
+}
+
+test "the first return in order of address gives the purge, and one behind it counts before any jump" {
+    provide { std.sys.Host } {
+        // jz 1005; ret 8; ret, and at 1010 jz 1017; jmp 1000; ret 4
+        let m = made([(0x1000, "7403c20800c3"), (0x1010, "7405e9e9ffffffc20400")], [0x1000, 0x1010])?
+        assert say(m)? == ["1000 1000-1005 purge 8", "1010 1010-1019 purge 4", "1012 call and return"]
+    }
+}
+
+test "nothing follows a call to a function that never returns, also through a pointer that the program holds" {
+    provide { std.sys.Host } {
+        // call 2000; ret
+        let m = made([(0x1000, "e8fb0f0000c3"), (0x2000, "ebfe")], [0x1000, 0x2000])?
+        assert say(m)? == ["1000 1000-1005 purge 0", "2000 2000-2001"]
+        m = made([(0x1000, "e8fb0f0000c3"), (0x2000, "ebfe")], [0x1000, 0x2000])?
+        m.p.functions[1].no_return = true
+        assert say(m)? == ["1000 1000-1004", "2000 2000-2001", "1000 call and return"]
+        // The game ends with an error code here: call 2290e5; push [esp+4]; call 22908f; push ff; call dword ptr [30dab8]; pop ecx; pop ecx; ret. The return
+        // is not in the body, but it still gives the purge.
+        m = made([(0x224bc6, "e81a450000ff742404e8bb44000068ff000000ff15b8da30005959c3"), (0x2230fd, "ebfe"), (0x30dab8, "fd302200")], [0x2230fd, 0x224bc6])?
+        m.p.functions[0].no_return = true
+        assert say(m)? == ["2230fd 2230fd-2230fe", "224bc6 224bc6-224bde purge 0", "224bd9 call and return"]
+        // With a call to the function itself there is no purge: push ff; call 2230fd; ret
+        m = made([(0x1000, "68ff000000e8f3202200c3"), (0x2230fd, "ebfe")], [0x1000, 0x2230fd])?
+        m.p.functions[1].no_return = true
+        assert say(m)? == ["1000 1000-1009", "2230fd 2230fd-2230fe", "1005 call and return"]
+    }
+}
+
+test "code that two functions reach belongs to the last one that begins before it" {
+    provide { std.sys.Host } {
+        // __NLG_Notify1 and __NLG_Notify: push ebx; push ecx; mov ebx,30d5d0; jmp 21e8d4, and the whole function with ret 4
+        let m = made([(0x21e8c1, "5351bbd0d53000eb0a5351bbd0d530008b4d08894b08894304896b0c595bc20400")], [0x21e8c1, 0x21e8ca])?
+        assert say(m)? == ["21e8c1 21e8c1-21e8c9 purge 4", "21e8ca 21e8ca-21e8e1 purge 4"]
+        // Both functions begin behind it: the first one has it.
+        assert say(made([(0x1000, RETURN_8), (0x1010, "ebee"), (0x1020, "ebde")], [0x1010, 0x1020])?)? == ["1010 1000-1002 1010-1011 purge 8", "1020 1020-1021 purge 8"]
+    }
+}
+
+test "a function without code has one byte" {
+    provide { std.sys.Host } {
+        assert say(made([(0x1000, "90"), (0x1010, "ffff")], [0x1000, 0x1010, 0x3000])?)? == ["1000 1000-1000", "1010 1010-1010", "3000 3000-3000"]
+    }
+}
+
+test "code that several threads decoded gives the same, and nothing is left to decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 600 times a jump to the RET at 0x9000, which belongs to the last of these functions.
+        let code: Vec<(u64, str)> = [(0x9000, "c3")]
+        for i in 0u64..600 {
+            let o = std.bytes.Bytes.new()
+            o.push_byte(0xe9)
+            o.push_u32_le((0x9000 - (0x1000 + 8 * i + 5)).to_u32())
+            code.push((0x1000 + 8 * i, std.text.to_hex(o.into_vec())))
+        }
+        let m = made(code, [0x1000 + 8 * i for i in 0u64..600])?
+        let shelf = langs.Shelf.open("${settings.processors()}/x86/data/languages")
+        let k = shelf.fetch("x86:LE:32:default:windows")?
+        let s: view sleigh.Sla = shelf.envs[k].code[0]
+        let (alone, shared) = (Code.new(listing.Decoder.of(shelf.envs[k]), m.memory.clone()), Code.new(listing.Decoder.of(shelf.envs[k]), m.memory.clone()))
+        let (p, q) = (m.p.clone(), m.p.clone())
+        alone.fill(s, m.jumps, mut p)
+        shared.read(s, q)
+        assert shared.steps.len() == 601
+        shared.fill(s, m.jumps, mut q)
+        assert shared.steps.len() == 601 && alone.steps.len() == 601
+        for i in 0..p.functions.len() { assert p.functions[i].body == q.functions[i].body && p.functions[i].purge == q.functions[i].purge }
+        assert q.functions[599].body == [program.Span { first: 0x22b8, last: 0x22bc }, program.Span { first: 0x9000, last: 0x9000 }] && q.functions[0].body.len() == 1
+    }
+}

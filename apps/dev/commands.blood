@@ -1,0 +1,138 @@
+/// Do the commands of hemo answer right? apps/replay asks what agents asked Ghidra, and then for every address of the game.
+/// The step `commands` gives hemo Ghidra's facts, which tests the commands and not the analysis. The step `answers` gives it nothing from Ghidra.
+namespace dev
+
+/// The commands that agents asked for, and those that are compared with a whole table, the longest first.
+priv const ASKED: [str; 8] = ["dec", "mem", "dis", "func", "refs", "find", "strings", "funcs"]
+
+priv const WHOLE: [str; 7] = ["refs", "dis", "pcode", "func", "funcs", "strings", "find"]
+
+/// hemo gets its files only from here, so a check cannot read others by mistake. The facts are Ghidra's.
+priv fn hemo_environment(at: Place) -> Vec<(str, str)> {
+    let reference = at.set.reference.value.clone()
+    [
+        ("HEMO_REF", reference.clone()),
+        ("HEMO_GAME", "$reference/default.xbe"),
+        ("HEMO_SYMBOLS", "$reference/m0/symbols.txt"),
+        ("HEMO_TABLES", "${at.set.root}/games/bustinout"),
+        ("HEMO_FACTS", "$reference/m0/program.txt"),
+        ("HEMO_CACHE", "${at.scratch}/cache"),
+        ("HEMO_PROCESSORS", ""),
+    ]
+}
+
+@derive(Copy, Eq)
+pub enum Plant { Nothing, Fact, Listed, Gone }
+
+priv fn Plant.option(p: Plant) -> str { match p { .Nothing => "", .Fact => "--plant", .Listed => "--plant-listed", .Gone => "--plant-gone" } }
+
+priv fn Plant.what(p: Plant) -> str {
+    match p {
+        .Nothing => "nothing",
+        .Fact => "a wrong fact",
+        .Listed => "a wrong fact in the place of a listed one",
+        .Gone => "Ghidra's fact in the place of a listed one",
+    }
+}
+
+pub struct Replay { kind: str, name: str, set: str = "", plant: Plant = .Nothing }
+
+priv fn runs_of(kind: str, names: Vec<str>, set: str = "") -> Vec<Replay> {
+    let plants: Vec<Plant> = if set == "" { [.Nothing, .Fact] } else { [.Nothing, .Fact, .Listed, .Gone] }
+    let all: Vec<Replay> = []
+    for name in names { for plant in plants { all.push(Replay { kind: kind.clone(), name: name.clone(), set: set.clone(), plant }) } }
+    all
+}
+
+priv const REPLAYS_AT_ONCE: u64 = 8
+
+priv const PROGRAMS_OF_A_REPLAY: u64 = 4
+
+pub fn Replay.words(r: Replay, hemo: str) -> Vec<str> {
+    let all: Vec<str> = [r.kind.clone(), hemo.clone(), r.name.clone(), "--jobs", "$PROGRAMS_OF_A_REPLAY"]
+    if r.set != "" { all.append_move(["--set", r.set.clone()]) }
+    if r.plant != .Nothing { all.append_move([r.plant.option(), r.name.clone()]) }
+    all
+}
+
+priv const ASKED_WITHOUT_A_LISTED_ANSWER: [str; 2] = ["mem", "dis"]
+
+pub fn Replay.is_refused(r: Replay) -> bool { r.kind == "ask" && (r.plant is .Listed | .Gone) && ASKED_WITHOUT_A_LISTED_ANSWER[..].any({ name => name == r.name }) }
+
+priv const WRONG: Option<regex.Matcher> = kit.re.compiled(r"\b\d+ (different|rows of one side only)")
+
+priv fn wrong_counts(said: str) -> Vec<(str, u64)> {
+    let all: Vec<(str, u64)> = []
+    for line in said.lines() {
+        let is_detail = line.starts_with(" ")
+        if is_detail { continue }
+        for words in kit.re.all(WRONG, line) {
+            let count = std.num.parse_u64(words.split(" ")[0]) ?? 0
+            if count > 0 { all.push((line.split(":")[0].clone(), count)) }
+        }
+    }
+    all
+}
+
+priv fn Replay.is_count_of_plant(r: Replay, count: u64) -> bool {
+    let (one_answer, one_side, both_sides): (u64, u64, u64) = (1, 1, 2)
+    if r.kind == "ask" { return count == one_answer }
+    match r.plant { .Nothing => false, .Fact => count == both_sides, .Listed => count == one_side || count == both_sides, .Gone => count == one_side }
+}
+
+pub fn Replay.is_right(r: Replay, done: std.sys.Output) -> bool {
+    if r.plant == .Nothing { return done.status is .Code(0) && done.stdout.starts_with("${r.name}: ") && wrong_counts(done.stdout).is_empty() }
+    if r.is_refused() { return done.status is .Code(2) && done.stdout == "" && done.stderr.trim() == "replay: no answer of ${r.name} can have this planted error" }
+    let wrong = wrong_counts(done.stdout)
+    done.status is .Code(1) && wrong.len() == 1 && wrong[0].0 == r.name && r.is_count_of_plant(wrong[0].1)
+}
+
+pub fn Replay.title(r: Replay) -> str { "${r.kind} ${r.name}${if r.plant == .Nothing { "" } else { " ${r.plant.option()}" }}" }
+
+priv fn replayed(at: Place, program: str, how: Manner, longest_first: Vec<Replay>) -> bool needs { Machine } fails { kit.Problem } {
+    let h = Hemo { program: program.clone(), how: how.clone(), folder: at.set.root.clone() }
+    let done = std.sys.run_batch([h.start(r.words(tool(at, "hemo"))) for r in longest_first], REPLAYS_AT_ONCE) catch { e => fail broken(e) }
+    let wrong: Vec<str> = []
+    for i in 0..longest_first.len() {
+        let r: view Replay = longest_first[i]
+        let is_right = r.is_right(done[i])
+        if !is_right { wrong.push(r.title()) }
+        if r.plant == .Nothing || !is_right { kit.say("${done[i].stdout}${done[i].stderr}".trim())? }
+        if r.plant == .Nothing { continue }
+        let found = if !is_right { "NOT FOUND" } else { if r.is_refused() { "refused, no answer is listed" } else { "found" } }
+        kit.say("planted, $found: ${r.plant.what()}, ${r.title()}")?
+    }
+    if !wrong.is_empty() { kit.say("not right: ${std.text.join(wrong, ", ")}")? }
+    wrong.is_empty()
+}
+
+priv fn commands(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    let program = built(at, "replay")?
+    // func, refs and dis read other tables of the folder too.
+    let h = Hemo { program: program.clone(), how: Manner { env: hemo_environment(at) } }.with("HEMO_FACTS", "${at.set.reference.value}/m0")
+    let runs = runs_of("whole", WHOLE[..].to_vec())
+    runs.append_move(runs_of("ask", ASKED[..].to_vec()))
+    let good = replayed(at, program, h.how, runs)?
+
+    // One bit of a byte that a question reads.
+    kit.files.write("${at.scratch}/planted.xbe", with_wrong_bit(kit.files.read("${at.set.reference.value}/default.xbe")?, 0x118))?
+    let other = h.with("HEMO_GAME", "${at.scratch}/planted.xbe")
+    let done = Hemo { program: program.clone(), how: other.how.clone(), folder: at.set.root.clone() }.asked(["ask", tool(at, "hemo"), "mem", "--all"])?
+    let is_found = done.status is .Code(1) && done.stdout.contains("mem 0x00010118")
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: one byte of the game that a question reads")?
+    if !(is_found && good) { return 1 }
+    kit.say("all recorded answers of ${ASKED.len()} commands and the whole tables of ${WHOLE.len()} are Ghidra's, and ${ASKED.len() + WHOLE.len() + 1} planted errors are found")?
+    0
+}
+
+priv fn answers(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let _ = build(at.set, ["hemo"])?
+    let env = [pair.clone() for pair in hemo_environment(at) if pair.0 != "HEMO_FACTS"]
+    let runs = runs_of("whole", WHOLE[..].to_vec(), "own")
+    runs.append_move(runs_of("ask", ASKED[..].to_vec(), "own"))
+    if !replayed(at, built(at, "replay")?, Manner { env }, runs)? { return 1 }
+    let plants = [r.clone() for r in runs if r.plant != .Nothing && !r.is_refused()].len()
+    kit.say("with nothing from Ghidra, ${ASKED.len()} commands and the whole tables of ${WHOLE.len()} differ only where a row of the list says so, and $plants planted errors are found")?
+    0
+}

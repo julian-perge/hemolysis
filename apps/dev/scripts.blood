@@ -1,0 +1,34 @@
+/// The scripts of this repo are Blood. Another one needs a line here with its reason, and proto/ is left as it was.
+namespace dev
+
+priv struct Script { path: str, reason: str }
+
+priv fn allowed() -> Vec<Script> { [] }
+
+/// What is wrong with the files of the repo: a script that is not in the list, and a line of the list without its script or its reason.
+priv fn wrong_scripts(files: Vec<str>, list: Vec<Script>) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for file in files {
+        let name = std.text.ascii_lower_str(file)
+        if file.starts_with("proto/") || !(name.ends_with(".sh") || name.ends_with(".awk") || name.ends_with(".py")) { continue }
+        if !list.any({ one => one.path == file }) { wrong.push("$file: write it in Blood, or give its reason in apps/dev/scripts.blood") }
+    }
+    for one in list {
+        if !files.contains(one.path) { wrong.push("${one.path}: it is gone, so its line in apps/dev/scripts.blood goes too") }
+        if one.reason.trim() == "" { wrong.push("${one.path}: its line in apps/dev/scripts.blood has no reason") }
+    }
+    wrong
+}
+
+priv fn only_blood(root: str) -> u8 needs { Machine } fails { kit.Problem } {
+    // Also the new files that git does not know yet, but no ignored ones. A file that is deleted and not committed is still in the index.
+    let listed = kit.run.text(["git", "-C", root.clone(), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])?
+    let files = [name.clone() for name in listed.split("\0") if name != "" && kit.path.is_there("$root/$name")]
+    if files.is_empty() { fail kit.problem("git names no file in $root") }
+    let list = allowed()
+    let wrong = wrong_scripts(files, list)
+    for line in wrong { kit.say(line)? }
+    if !wrong.is_empty() { return 1 }
+    kit.say("${files.len()} files, and the ${list.len()} scripts outside proto/ that are not Blood have a reason")?
+    0
+}

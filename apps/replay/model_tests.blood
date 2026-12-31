@@ -1,0 +1,144 @@
+namespace replay
+
+priv fn little_game() -> xbe.Image fails { xbe.Error } {
+    let d = Vec.filled<u8>(0x700, 0)
+    d.copy_from_str(0, "XBEH", 0, 4)
+    for (at, v) in [(0x104u64, 0x10000u32), (0x108, 0x500), (0x10C, 0x4000), (0x110, 0x178), (0x118, 0x10178), (0x11C, 2), (0x120, 0x10380), (0x128, 0x11000 ^ 0xA8FC_57AB), (0x158, 0x11080 ^ 0x5B6D_40B6), (0x178, 0x1D0)] { d.put_u32_le(at, v) }
+    let sections = [[0x6u32, 0x11000, 0x100, 0x500, 0x100, 0x10480], [0x1u32, 0x12000, 0x40, 0x600, 0x40, 0x10486]]
+    for i in 0u64..2 { for k in 0u64..6 { d.put_u32_le(0x380 + i * 0x38 + k * 4, sections[i][k]) } }
+    d.copy_from_str(0x480, ".text\0.data\0", 0, 12)
+    d.put_u32_le(0x580, 0x8000_00BD)
+    d.put_u32_le(0x600, 0x12010)
+    xbe.Image.parse(d)?
+}
+
+priv fn cells(rows: Vec<str>) -> Vec<Vec<str>> { [r.split(" ; ") for r in rows] }
+priv fn function(at: str, name: str, body: str) -> str { "$at ; $name ; Global ; DEFAULT ; $body ; - ; - ; - ; - ; - ; - ; - ; - ; purge=0 ; - ; undefined $name() ; " }
+
+priv fn listed(line: u64, table: str, key: str, what: str, reference: str, ours: str) -> check.Listed {
+    check.Listed { line, table: table.clone(), key: key.clone(), set: "own", what: what.clone(), reference: reference.clone(), ours: ours.clone(), reason: "order", evidence: "x" }
+}
+priv fn longer_body_of_f() -> Vec<check.Listed> {
+    [
+        listed(2, "functions", "00011000", "body", "00011000-00011005,", "00011000-0001100b,")
+        listed(3, "functions", "00011000", "purge", "purge=0", "purge=4")
+        listed(4, "instructions", "00011006", "extra", "", "5|MOV EAX,0x12000|NONE|ft=.|len=.")
+        listed(5, "instructions", "0001100b", "extra", "", "1|RET|NONE|ft=.|len=.")
+        listed(6, "instructions", "00011008", "lost", "1|NOP|NONE|ft=.|len=.", "")
+        listed(7, "references", "00011006|00012000|1", "extra", "", "DATA|ANALYSIS|primary|-")
+        listed(8, "strings", "00012020", "extra", "", "5|string|Lamp")
+        listed(9, "string-refs", "00011000|00012020", "extra", "", "Lamp")
+    ]
+}
+
+priv fn little(rows: Vec<check.Listed>) -> Vec<Model> fails { Unreadable, xbe.Error } {
+    let list = Listed.of(rows, "own")
+    let functions = sides("functions", cells([function("00011000", "f", "00011000-00011005,"), function("00011010", "g", "00011010-00011014,")]), list)?
+    let instructions = sides("instructions", cells(["00011000 ; 1 ; NOP ; NONE ; ft=. ; len=.", "00011001 ; 5 ; CALL 0x00011010 ; NONE ; ft=. ; len=.", "00011008 ; 1 ; NOP ; NONE ; ft=. ; len=.", "00011010 ; 5 ; JMP 0x00011000 ; NONE ; ft=. ; len=."]), list)?
+    let references = sides("references", cells(["00011001 ; 00011010 ; 0 ; UNCONDITIONAL_CALL ; DEFAULT ; primary ; -", "00011010 ; 00011000 ; 0 ; UNCONDITIONAL_JUMP ; DEFAULT ; primary ; -", "00012000 ; 00012010 ; 0 ; DATA ; DEFAULT ; primary ; -"]), list)?
+    let strings = sides("strings", cells(["00012010 ; 5 ; string ; Hud\\n"]), list)?
+    let used = sides("string-refs", [], list)?
+    let moved = bytes_that_move(functions.ghidra, functions.ours, list)?
+    let image = little_game()?
+    let out: Vec<Model> = [Model.of(image, functions.ghidra, instructions.ghidra, references.ghidra.clone(), strings.ghidra.clone(), used.ghidra.clone(), [("g_Hud", 0x12000)], moved)?]
+    if !rows.is_empty() { out.push(Model.of(image, functions.ours, instructions.ours, references.ours.clone(), strings.ours.clone(), used.ours.clone(), [("g_Hud", 0x12000)], moved)?) }
+    out
+}
+
+priv fn both(line: str, c: Command, at: str) -> (str, str) fails { Unreadable, xbe.Error } {
+    let all = little(longer_body_of_f())?
+    let shown = [{
+        let e = m.expected(c, line, at)
+        match e { .Dues(rows) => std.text.join(["${d.fact.text()}${if d.lines.is_empty() { "" } else { " [${std.text.join(["$n" for n in d.lines], ",")}]" }}" for d in rows if !d.fact.is_count()], ", "), .Nothing(lines) => "nothing ${lines.len()}", .NotFromTables => "?" }
+    } for m in all]
+    (shown[0].clone(), shown[1].clone())
+}
+
+test "each command says what the tables hold, and with the list each changed fact names its line" {
+    let (ghidra, ours) = both("dis f", .Dis, "f")?
+    assert ghidra == "function: 0x00011000, name: f, instructions 0x00011000: NOP, instructions 0x00011001: CALL 0x00011010"
+    assert ours == "$ghidra, instructions 0x00011006: MOV EAX,0x12000 [2,4], instructions 0x0001100B: RET [2,5]"
+    assert both("dis 0x11008", .Dis, "0x11008")?.0 == "nothing 1" && both("dis 0x11030", .Dis, "0x11030")? == ("nothing 0", "nothing 0") && both("dis Nobody", .Dis, "Nobody")? == ("nothing 0", "nothing 0")
+    assert both("dis 0x11001 --around 1", .Dis, "0x11001")?.0 == "function: 0x00011000, name: f, instructions 0x00011000: NOP, instructions 0x00011001: CALL 0x00011010, instructions 0x00011008: NOP [2,6]"
+    assert both("dis 0x11008 --around 1", .Dis, "0x11008")?.1 == "nothing 0" && both("dis 0x11008 --len 4", .Dis, "0x11008")?.0 == "?"
+    assert both("refs 0x12000", .Refs, "0x12000")? == ("", "refs 0x00011006 DATA: f [2,7]") && both("refs g", .Refs, "g")?.1 == "refs 0x00011001 UNCONDITIONAL_CALL: f"
+    assert both("refs 0x11006 --from", .Refs, "0x11006")? == ("", "refs 0x00012000 DATA [7]")
+    assert both("find ins ret", .Find, "")? == ("", "found 0x0001100B: f RET [2,5]") && both("find ins mov \"eax, 0x12\"", .Find, "")?.1 == "found 0x00011006: f MOV EAX,0x12000 [2,4]"
+    assert both("strings", .Strings, "")? == ("found 0x00012010: Hud\n", "found 0x00012010: Hud\n, found 0x00012020: Lamp [8]") && both("strings HUD", .Strings, "")?.1 == "found 0x00012010: Hud\n"
+    assert both("funcs G", .Funcs, "")?.1 == "found 0x00011010: g thunk"
+    assert both("funcs --gaps", .Funcs, "")? == ("found 0x00011006: 0x0001100F [2], found 0x00011015: 0x000110FF", "found 0x0001100C: 0x0001100F [2], found 0x00011015: 0x000110FF")
+}
+
+test "func has the callers, the callees and the data behind a pointer" {
+    let (ghidra, ours) = both("func f", .Func, "f")?
+    assert ghidra == "function: 0x00011000 [2], name: f [2], start: 0x00011000 [2], end: 0x00011005 [2], signature: undefined f(void) [2], size: 6 [2], callers 0x00011010, callees 0x00011010, refs 0x00011010"
+    assert ours.contains("end: 0x0001100B [2]") && ours.contains("size: 12 [2]") && ours.ends_with("refs 0x00011010, refs 0x00012000 [2,7], refs 0x00012010<0x00012000 [2,7]")
+}
+
+test "a list that does not fit to Ghidra's tables is refused" {
+    let good = longer_body_of_f()
+    assert little(good)?.len() == 2
+    for (i, bad) in [
+        (0u64, listed(2, "functions", "00011000", "body", "00011000-00011006,", "x")), (4, listed(6, "instructions", "00011008", "lost", "1|RET|NONE|ft=.|len=.", ""))
+        (4, listed(6, "instructions", "00011009", "lost", "1|NOP|NONE|ft=.|len=.", "")), (2, listed(4, "instructions", "00011008", "extra", "", "1|NOP|NONE|ft=.|len=."))
+        (5, listed(7, "references", "00011006|00012000|1", "extra", "", "DATA|ANALYSIS|primary")), (6, listed(8, "strings", "00012020", "extra", "", "5|string|sha256:00 120 bytes"))
+    ] {
+        let rows = good.clone()
+        rows[i] = bad.clone()
+        let refused: Option<Vec<Model>> = try little(rows)
+        assert refused is .None
+    }
+}
+
+priv fn row(text: str, line: u64) -> Row { Row { text: text.clone(), lines: if line == 0 { [] } else { [line] } } }
+
+test "a row is equal, or differs as the list says, or is wrong" {
+    let (ghidra, ours): (Vec<Row>, Vec<Row>) = ([row("a", 0), row("b", 3)], [row("a", 0), row("c", 4)])
+    let good = judged(ghidra.clone(), ours.clone(), ["c", "a"])
+    assert good.equal == 1 && good.wrong.is_empty() && [x.text.clone() for x in good.listed] == ["only Ghidra: b", "only hemo: c"] && good.listed[1].lines == [4]
+    for (got, wrong) in [(["a", "b"].to_vec(), 2u64), (["a", "b", "c"].to_vec(), 1), (["a"].to_vec(), 1), (["a", "c", "x"].to_vec(), 1), (["c"].to_vec(), 1), (["a", "a", "c"].to_vec(), 1), ([], 2)] { assert judged(ghidra.clone(), ours.clone(), got.clone()).wrong.len() == wrong }
+    assert judged(ghidra.clone(), ours.clone(), ["a", "b", "c"]).wrong[0].contains("line 3")
+    assert judged([row("a", 0)], [], []).wrong == ["the tables differ, and no row of the list says why: a"]
+}
+
+priv fn after(text: str, planted: Planted) -> str {
+    let got: Vec<str> = ["a", "c"]
+    plant_in(mut got, row(text, 1), planted)
+    std.text.join(got, " ")
+}
+
+test "a planted row changes one that the list excuses, or takes the difference away" {
+    assert after("only hemo: c", .ListedFact) == "a cx" && after("only hemo: c", .NoLongerDifferent) == "a" && after("only Ghidra: b", .ListedFact) == "a c bx" && after("only Ghidra: b", .NoLongerDifferent) == "a c b"
+}
+
+priv const TO_12000: str = r#"{"references":[]}"#
+priv const OURS: str = r#"{"at":"0x00012000","refs":[{"from":"0x00011006","type":"DATA","function":"f"}]}"#
+
+priv fn refs_tally(out: str, planted: Planted, rows: Vec<check.Listed>, answer: str = TO_12000) -> Tally fails { Unreadable, xbe.Error, std.json.Bad } {
+    let list = Listed.of(rows, "own")
+    list.models = little(rows)?
+    let t = Tally {}
+    t.add(Question { line: "refs 0x00012000", command: .Refs, wanted: wanted_of(.Refs, "/get_xrefs_to", json(r#"{"addresses":"0x00012000"}"#)?, json(answer)?)? }, Answer { out: out.clone(), code: .Some(0) }, list, planted)
+    t
+}
+
+test "an answer with own facts is equal, or each fact that differs is named with its rows" {
+    let good = refs_tally(OURS, .Nowhere, longer_body_of_f())?
+    assert (good.equal, good.listed, good.different, good.exits) == (0, 1, 0, 1)
+    assert good.named == ["0x00012000 in `refs 0x00012000`: only hemo: refs 0x00011006 DATA: f, by line 2 functions/00011000 body and line 7 references/00011006|00012000|1 extra"]
+    for bad in [OURS.replace("DATA", "READ"), OURS.replace("\"f\"", "\"g\""), OURS.replace("11006", "11007"), r#"{"at":"0x00012000","refs":[]}"#, r#"{"at":"0x00012000","error":"no"}"#, ""] {
+        let t = refs_tally(bad, .Nowhere, longer_body_of_f())?
+        assert (t.equal, t.listed, t.different) == (0, 0, 1)
+    }
+    for planted in [Planted.FirstFact, .ListedFact, .NoLongerDifferent] { let t = refs_tally(OURS, planted, longer_body_of_f())?; assert t.is_planted && t.different == 1 && t.listed == 0 }
+}
+
+test "the tables have to give the answer that Ghidra gave" {
+    let t = refs_tally(OURS, .Nowhere, longer_body_of_f(), r#"{"references":[{"from_address":"00011001","type":"DATA","from_function":"f"}]}"#)?
+    assert t.different == 1 && t.report[0].contains("Ghidra's tables do not give Ghidra's answer")
+}
+
+test "a missing answer is left out, and a part of one stays" {
+    let part = r#"{"at":"0x1","instructions":[],"error":"cut"}"#
+    assert answered([r#"{"at":"0x1","error":"no"}"#, part.clone(), OURS])? == [part, OURS] && (try answered(["x"])) is .Err(_)
+}

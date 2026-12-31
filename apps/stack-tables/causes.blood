@@ -1,0 +1,46 @@
+namespace stack_tables
+
+// Why our facts lead to other rows than Ghidra's.
+
+/// The rows of one function by their table and key.
+priv fn rows_of(f: Facts, i: u64, x: Found) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let g = f.scene.program.functions[i].clone()
+    g.locals = x.locals.clone()
+    for r in x.references { add_row("references", 3, reference_row(r), mut out) }
+    for row in variables(g.entry, x.locals) { add_row("variables", 3, row, mut out) }
+    add_row("functions", 1, frame_row(hex8(g.entry), analysis.stack.frame_of(f.scene.env.arch, g)), mut out)
+    out
+}
+priv fn add_row(table: str, columns: u64, row: str, mut to: Map<str, str>) { to.insert("$table\t${std.text.join(row.split("\t")[..columns].to_vec(), "|")}", row.clone()) }
+
+priv fn is_known_alike(a: program.Function, b: program.Function) -> bool {
+    a.body == b.body && a.purge == b.purge && a.thunk == b.thunk && a.no_return == b.no_return && a.convention == b.convention && a.fixup == b.fixup
+}
+
+priv fn write_causes(mut ours: Facts, a: Vec<Found>, theirs: Facts, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Wrong } {
+    let b = look_at_all(theirs)
+    let n = ours.scene.program.functions.len()
+    if theirs.scene.program.functions.len() != n { fail Wrong { why: "Ghidra has other functions" } }
+    let other = [k for k in 0..n if !is_known_alike(ours.scene.program.functions[k], theirs.scene.program.functions[k])]
+    let out = std.bytes.Bytes.new()
+    let d = listing.Decoder.of(ours.scene.env)
+    for i in 0..n {
+        let (x, y) = (rows_of(ours, i, a[i]), rows_of(theirs, i, b[i]))
+        let left = [key.clone() for key in x.keys_view() if x.lookup(key) != y.lookup(key)]
+        for key in y.keys_view() { if !x.contains(key) { left.push(key.clone()) } }
+        if left.is_empty() { continue }
+        for k in other {
+            let kept = std.mem.replace(mut ours.scene.program.functions[k], theirs.scene.program.functions[k].clone())
+            let z = rows_of(ours, i, look(ours, mut d, i))
+            ours.scene.program.functions[k] = move kept
+            left.retain { key =>
+                let is_explained = z.lookup(key) == y.lookup(key)
+                if is_explained { out.push_str("$key\t${hex8(ours.scene.program.functions[k].entry)}\n") }
+                !is_explained
+            }
+        }
+        for key in left { out.push_str("$key\t-\n") }
+    }
+    std.sys.Fs.write(path, out.into_vec())?
+}

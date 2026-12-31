@@ -1,0 +1,7 @@
+Package {
+    name: "analysis.operand"
+    caps: []
+    deps: [Dep { name: "analysis" }, Dep { name: "listing" }, Dep { name: "sleigh" }, Dep { name: "program" }]
+    test_deps: [Dep { name: "settings", caps: [.Env, .Fs] }]
+    test_caps: [.Env, .Fs]
+}

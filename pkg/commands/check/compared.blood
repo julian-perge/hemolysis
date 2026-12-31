@@ -1,0 +1,157 @@
+namespace commands.check
+
+// symbols.txt against the code of the game. The tests are those of tools/ghidra_scripts/CreateFunctions.java of bustin-out-decomp in its mode "starts", and
+// those of `bodecomp.sync check`.
+
+/// The linker marks them as code too.
+priv const NO_CODE: Vec<str> = [".rdata", ".data", "DOLBY"]
+/// INT3, which the compiler puts between functions.
+priv const PADDING: u8 = 0xcc
+/// No instruction of x86 is longer.
+priv const LONGEST: u64 = 15
+/// Code that is not in the facts is followed for so many instructions.
+priv const FAR: u64 = 10_000
+
+priv struct Reader { sla: sleigh.Sla, memory: listing.Image, decoder: listing.Decoder }
+
+priv fn compared(g: commands.Game, rows: commands.Rows, p: project.Project, env: ir.Env) -> Vec<Finding> {
+    let c = Reader { sla: env.code[0].clone(), memory: xbe.listing.image(g.sources.image), decoder: listing.Decoder.of(env) }
+    let out: Vec<Finding> = []
+    for e in rows.file.entries {
+        let found = if e.kind == .Function { of_function(g, p, e, mut c) } else { of_data(g, p, e.at) }
+        if found is .Some(x) { out.push(Finding { line: .Some(e.line), address: .Some(commands.address(e.at)), name: .Some(e.name.clone()), kind: x.0.clone(), why: x.1.clone() }) }
+    }
+    out.append_move(without_row(g, rows, p))
+    out
+}
+
+/// The first thing that is wrong with a function row: a word and a sentence.
+priv fn of_function(g: commands.Game, p: project.Project, e: names.Entry, mut c: Reader) -> Option<(str, str)> {
+    let at = e.at.to_u64()
+    let .Some(b) = g.sources.image.block_at(e.at) else { return outside() }
+    if !holds_code(b) { return .Some(("section", "the section ${b.name} holds no code")) }
+    if over(p, at) is .Some(i) { return .Some(("inside-instruction", "it is inside the instruction at ${commands.address(i.at)}${of_owner(p, i)}")) }
+    if data_over(p, at) is .Some(d) { return .Some(("in-data", "it is in the data at ${address(d.0)}, which has ${bytes(d.1)}")) }
+    if c.memory.word(at) & 0xff == PADDING.to_u64() { return .Some(("padding", "there is only padding here, the byte 0xCC")) }
+    let f = p.code.functions.at(at)
+    if c.broken(p, if f is .Some(f) { c.ways_out(p, f) } else { [at] }) is .Some(x) {
+        return .Some(("no-code", if x == at { "the bytes here are no instruction" } else { "its code goes on to ${address(x)}, where the bytes are no instruction" }))
+    }
+    if c.before(p, at) is .Some(i) { return .Some(("falls-into", "the code${of_owner(p, i)} goes on into it at ${commands.address(i.at)}, and nothing calls it or points at it")) }
+    let .Some(f) = f else {
+        return .Some(("no-function", if p.code.holder(at) is .Some(o) { "it is in the middle of ${p.function_name(o)} at ${address(o)}" } else { "the facts about the code have no function here" }))
+    }
+    let size: u64 = 0
+    for s in f.body { size += s.last - s.first + 1 }
+    // A size that cannot be read is 0, and has a finding of its own.
+    if e.size != 0 && size != e.size { return .Some(("size", "the row says ${bytes(e.size.to_u64())}, and the body has ${bytes(size)}")) }
+    .None
+}
+
+priv fn of_data(g: commands.Game, p: project.Project, at: u32) -> Option<(str, str)> {
+    if g.sources.image.block_at(at).is_none() { return outside() }
+    let here = p.code.instructions.at(at.to_u64())
+    if (if here is .Some(_) { here } else { over(p, at.to_u64()) }) is .Some(i) { return .Some(("in-code", "it is in code, at the instruction ${commands.address(i.at)}${of_owner(p, i)}")) }
+    if data_over(p, at.to_u64()) is .Some(d) && d.0 != at { return .Some(("inside-data", "it is in the middle of the data at ${address(d.0)}, which has ${bytes(d.1)}")) }
+    .None
+}
+
+/// Functions and imports that have no row.
+priv fn without_row(g: commands.Game, rows: commands.Rows, p: project.Project) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let seen: Set<u64> = Set.new()
+    for m in rows.missing { let _ = seen.insert(m.0.to_u64()) }
+    for i in 0..p.code.functions.len() {
+        let at = p.code.functions.address(i)
+        if !has_function(rows, at) && seen.insert(at) { out.push(missing(at.to_u32(), p.function_name(at), "function-without-row", "a function begins here, and there is no row for one")) }
+    }
+    for r in p.code.references.all() {
+        let .Memory(to) = r.to else { continue }
+        if !is_call(r) || has_function(rows, to) || seen.contains(to) { continue }
+        if g.sources.image.block_at(to.to_u32()) is .Some(b) && holds_code(b) {
+            let _ = seen.insert(to)
+            let from = if p.code.owner(r.from) is .Some(o) { " in ${p.function_name(o)}" } else { "" }
+            out.push(missing(to.to_u32(), "", "function-without-row", "the instruction at ${address(r.from)}$from calls it, and there is no row for a function"))
+        }
+    }
+    for i in g.sources.image.imports {
+        if rows.file.at(i.address) is .None { out.push(missing(i.address, i.name, "import-without-row", "a kernel import is here, and there is no row for it")) }
+    }
+    out
+}
+
+priv fn has_function(rows: commands.Rows, at: u64) -> bool { if rows.file.at(at.to_u32()) is .Some(e) { e.kind == .Function } else { false } }
+priv fn outside() -> Option<(str, str)> { .Some(("outside", "the game has no memory there")) }
+priv fn holds_code(b: xbe.Block) -> bool { b.execute && !NO_CODE.contains(b.name) }
+priv fn address(at: u64) -> str { commands.address(at.to_u32()) }
+priv fn bytes(n: u64) -> str { "$n byte${if n == 1 { "" } else { "s" }}" }
+priv fn of_owner(p: project.Project, i: project.Instruction) -> str { if i.owner is .Some(o) { " of ${p.function_name(o.to_u64())}" } else { "" } }
+priv fn is_call(r: analysis.Reference) -> bool { r.kind is .Flow(k) && k.is_call() }
+
+/// The instructions that begin so near before an address that they can reach it, without those of a function that begins there.
+priv fn near(p: project.Project, at: u64) -> Vec<project.Instruction> {
+    [i for i in p.code.instructions.between(at - std.num.min(at, LONGEST), at - std.num.min(at, 1)) if !(i.owner is .Some(o) && o == at)]
+}
+/// The instruction that an address is inside of.
+priv fn over(p: project.Project, at: u64) -> Option<project.Instruction> { near(p, at).find({ i => i.at.to_u64() + i.length.to_u64() > at }) }
+
+/// Start and size of the data that has an address.
+priv fn data_over(p: project.Project, at: u64) -> Option<(u64, u64)> {
+    let (k, n) = (p.code.data.position(at + 1), p.code.imports.position(at + 1))
+    if k > 0 {
+        let d = p.code.data.row(k - 1)
+        // A place with a name and nothing else is `undefined`.
+        if at - d.at < d.size && !(d.ty is .Named { name, .. } && name == "undefined") { return .Some((d.at, d.size.to_u64())) }
+    }
+    if n > 0 { let i = p.code.imports.row(n - 1); if at - i.at < program.POINTER { return .Some((i.at, program.POINTER)) } }
+    .None
+}
+
+/// Where a function begins and where its code goes on, also to its own code.
+priv fn Reader.ways_out(mut c: Reader, p: project.Project, f: program.Function) -> Vec<u64> {
+    let out = [f.entry]
+    for s in f.body {
+        // Most bodies end at a return, so only what stands before unknown bytes is decoded.
+        if p.code.instructions.at(s.last + 1).is_none() && last_of(p, s) is .Some(at) && c.goes_on(p, at) { out.push(s.last + 1) }
+        for r in p.code.references.between(s.first, s.last) { if r.to is .Memory(to) && r.kind is .Flow(k) && k.is_jump() { out.push(to) } }
+    }
+    out
+}
+
+/// The last instruction of a part of a body.
+priv fn last_of(p: project.Project, s: program.Span) -> Option<u64> {
+    for i in p.code.instructions.between(s.last - std.num.min(s.last, LONGEST), s.last) { if i.at.to_u64() + i.length.to_u64() == s.last + 1 { return .Some(i.at.to_u64()) } }
+    .None
+}
+
+/// Whether the next instruction can come after one.
+priv fn Reader.goes_on(mut c: Reader, p: project.Project, at: u64) -> bool {
+    if p.code.flows.at(at) is .Some(x) && !(x.1 is .Call) { return false }
+    (try c.decoder.at(c.sla, c.memory, at)) is .Ok(i) && i.fall is .Some(_)
+}
+
+/// The instruction that goes on into a function that nobody calls or points at.
+priv fn Reader.before(mut c: Reader, p: project.Project, at: u64) -> Option<project.Instruction> {
+    for i in near(p, at) {
+        if i.at.to_u64() + i.length.to_u64() != at || !c.goes_on(p, i.at.to_u64()) { continue }
+        // A reference from data is a pointer.
+        if p.code.references_to(at).any({ r => is_call(r) || p.code.instructions.at(r.from).is_none() }) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+/// The first place that is no instruction, on all ways from `todo` on through code that is not in the facts.
+priv fn Reader.broken(mut c: Reader, p: project.Project, todo: Vec<u64>) -> Option<u64> {
+    let next = todo.clone()
+    next.reverse()
+    let seen: Set<u64> = Set.new()
+    while (try next.pop()) is .Ok(at) {
+        if p.code.instructions.at(at) is .Some(_) || !seen.insert(at) || seen.len() > FAR { continue }
+        let .Ok(i) = try c.decoder.at(c.sla, c.memory, at) else { return .Some(at) }
+        if !i.kind.is_call() { next.append_copy(i.targets) }
+        let ends = i.kind.is_call() && i.targets.len() == 1 && p.code.functions.at(i.targets[0]) is .Some(f) && f.no_return
+        if i.fall is .Some(to) && !ends { next.push(to) }
+    }
+    .None
+}

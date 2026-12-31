@@ -1,0 +1,113 @@
+namespace commands.code
+
+priv fn dis_command() -> commands.Command {
+    commands.Command {
+        name: "dis"
+        help: "the instructions of functions, or those at any address"
+        when: "Use it when the bytes count, such as for matching, or where no function is. To read what a function does, use dec."
+        params: [
+            commands.at()
+            commands.Param { name: "around", kind: .Number, help: "N instructions before and after the one at each AT, in place of the function" }
+            commands.Param { name: "len", kind: .Number, help: "decode N bytes from each AT on, in place of the function" }
+            commands.Param { name: "bytes", kind: .Flag, help: "show the bytes of each instruction" }
+        ]
+        inputs: [.Facts, .Processor]
+        more: """
+            An address inside a function gives that function. The shell never cuts the answer. Its first line has the number of instructions.
+
+              hemo dis 0x000974E0
+              0x000974E0 SetLoadBarProgress 139 bytes, 38 instructions
+              000974E0  MOVSS XMM0,dword ptr [ESP + 0x4]
+              000974E6  MOVSS XMM1,dword ptr [0x002e23fc]
+              ...
+
+            --around and --len also work where no function is. Behind an instruction that is not in the same function as AT stands "; in NAME" or
+            "; in no function". "; not known as code" says that nothing leads there, so it can be data or filling.
+            """
+        answer: dis
+    }
+}
+
+@derive(std.Json)
+priv struct Line { address: str, text: str, @std.Json(omit_empty) bytes: Option<str>, @std.Json(omit_empty) mark: Option<str> }
+@derive(std.Json)
+priv struct Lines { at: str, function: Option<str>, name: Option<str>, size: u64, instructions: Vec<Line>, @std.Json(omit_empty) error: Option<str> }
+
+priv fn dis(g: commands.Game, a: commands.Args) -> commands.Answer {
+    if a.has("around") && a.has("len") { return commands.Answer.refused("--around and --len ask for different things. Give one of them") }
+    if a.number("len") == .Some(0) { return commands.Answer.refused("0 bytes hold no instruction. Give --len 1 or more") }
+    let out = commands.Answer.whole(a)
+    let p: view project.Project = match g.facts { .Ok(p) => p, .Err(why) => { out.failed(NO_CODE, why); return out } }
+    let env: view ir.Env = match g.processor { .Ok(e) => e, .Err(why) => { out.failed("the processor", why); return out } }
+    let r = Reader { memory: xbe.listing.image(g.sources.image), decoder: listing.Decoder.of(env), with_bytes: a.has("bytes") }
+    let known: view project.Table<project.Instruction> = p.code.instructions
+    for at in a.texts("at") {
+        let v: u64 = match g.find(at) { .Ok(v) => v.to_u64(), .Err(why) => { out.nothing(at, why); continue } }
+        let entry = p.code.holder(v)
+        let places: Vec<u64> = []
+        let error: Option<str> = .None
+        if a.number("len") is .Some(len) {
+            let next = v
+            while next - v < len {
+                let i = r.decoder.at(env.code[0], r.memory, next) catch { b => { error = .Some(b.text()); break } }
+                places.push(next)
+                next += i.length.to_u64()
+            }
+            if places.is_empty() { out.nothing(at, error ?? ""); continue }
+        } else if a.number("around") is .Some(n) {
+            let i = known.position(v)
+            if i == known.len() || known.address(i) != v { out.nothing(at, no_instruction(p, v)); continue }
+            for k in std.num.max(i, n) - n..std.num.min(i + std.num.min(n, known.len()) + 1, known.len()) { places.push(known.address(k)) }
+        } else {
+            let .Some(e) = entry else { out.nothing(at, no_function(p, v)); continue }
+            for s in body_of(p, e) { for i in known.position(s.first)..known.position(s.last + 1) { places.push(known.address(i)) } }
+        }
+        let whole = !a.has("len") && !a.has("around")
+        let lines: Vec<Line> = []
+        let size: u64 = 0
+        for x in places {
+            let i = r.decoder.at(env.code[0], r.memory, x) catch { b => { error = .Some(b.text()); continue } }
+            size += i.length.to_u64()
+            lines.push(Line { address: address(x), text: i.text.clone(), bytes: if r.with_bytes { .Some(std.text.to_hex(g.sources.image.read(x.to_u32(), i.length.to_u64()) ?? [])) } else { .None }, mark: if whole { .None } else { mark(p, x, entry) } })
+        }
+        if error is .Some(why) { out.partly(at, why) }
+        let name = holder_name(p, v)
+        if a.json {
+            out.line(std.json.encode(Lines { at: at.clone(), function: if entry is .Some(e) { .Some(address(e)) } else { .None }, name, size, instructions: move lines, error }))
+            continue
+        }
+        let count = "$size bytes, ${lines.len()} instruction${if lines.len() == 1 { "" } else { "s" }}"
+        out.line(if whole { "${address(entry ?? v)} ${name ?? ""} $count${if entry == .Some(v) { "" } else { ", with ${address(v)} in it" }}" } else { "${address(v)} $count, in ${name ?? "no function"}" })
+        let width: u64 = 0
+        for l in lines { if l.bytes is .Some(b) { width = std.num.max(width, b.len()) } }
+        for l in lines {
+            let text = "${l.address[2..]}  "
+            if l.bytes is .Some(b) { std.text.push_pad_end(mut text, b, width + 2, std.text.Char(' ')) }
+            text.push(l.text)
+            if l.mark is .Some(m) { text.push("  ; $m") }
+            out.line(text)
+        }
+    }
+    out
+}
+priv struct Reader { memory: listing.Image, decoder: listing.Decoder, with_bytes: bool }
+
+/// Where an instruction is, if it is not in the function `home`.
+priv fn mark(p: project.Project, at: u64, home: Option<u64>) -> Option<str> {
+    let .Some(i) = p.code.instructions.at(at) else { return .Some("not known as code") }
+    let .Some(owner) = i.owner else { return .Some("in no function") }
+    if home == .Some(owner.to_u64()) { .None } else { .Some("in ${p.function_name(owner.to_u64())}") }
+}
+
+priv fn no_instruction(p: project.Project, at: u64) -> str {
+    let known = p.code.instructions
+    let i = known.position(at)
+    if i > 0 { let x = known.row(i - 1); if at < x.at.to_u64() + x.length.to_u64() { return "this is inside the instruction at ${commands.address(x.at)}" } }
+    "no instruction is known here. Decode the bytes with --len 16"
+}
+
+/// What to do about code that is in no function.
+priv fn no_function(p: project.Project, at: u64) -> str {
+    let why = commands.no_function(p, at.to_u32())
+    if p.code.instructions.at(at) is .Some(_) { "$why. There is code here that belongs to none: use --len or --around" } else { why }
+}

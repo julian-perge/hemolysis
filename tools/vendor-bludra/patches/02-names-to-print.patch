@@ -1,0 +1,22 @@
+--- a/pkg/print/ops.blood
++++ b/pkg/print/ops.blood
+@@ -269,7 +269,7 @@
+             if f != ir.NONE { p.push_symbol_scope(fd, env, f)? }
+         }
+         let at = p.start_atom(fd, env)?
+-        p.append_program_name(c.name, c.entry.offset)
++        p.append_program_name(symbols.legal_name(c.name), c.entry.offset)
+         p.tag(fd, 'F', op)
+         p.end_atom(at)
+     }
+--- a/pkg/print/quick.blood
++++ b/pkg/print/quick.blood
+@@ -1391,7 +1391,7 @@
+     let paren = p.needs_paren(c, FUNCTION_CALL)
+     let n = p.start(n, paren)
+     // func_
+-    let n = if named { p.str(n, fd.calls[i].name) } else { let k = p.word(n, 0x5f63_6e75_66, 5); p.address(k, fd.calls[i].entry.offset) }
++    let n = if named { if symbols.is_legal(fd.calls[i].name) { p.str(n, fd.calls[i].name) } else { p.str(n, symbols.legal_name(fd.calls[i].name)) } } else { let k = p.word(n, 0x5f63_6e75_66, 5); p.address(k, fd.calls[i].entry.offset) }
+     let n = p.q_arguments(fd, env, op, 1, c, n)
+     p.stop(n, paren)
+ }

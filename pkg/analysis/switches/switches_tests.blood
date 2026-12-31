@@ -1,0 +1,85 @@
+namespace analysis.switches
+
+// With the x86 of the installed Ghidra.
+
+priv fn language() -> ir.Env needs { std.sys.Env, std.sys.Fs } fails { ir.BadEnv, NotFound } {
+    let shelf = langs.Shelf.open("${settings.processors()}/x86/data/languages")
+    let k = shelf.fetch("x86:LE:32:default:windows")?
+    shelf.envs.remove(k)?
+}
+priv fn memory(pieces: [(u64, str)]) -> listing.Image fails { std.Malformed } {
+    let m = listing.Image {}
+    for x in pieces {
+        let data = std.enc.hex_decode_vec(x.1)?
+        m.sections.push(listing.Section { start: x.0, size: data.len(), data: move data })
+    }
+    move m
+}
+priv fn code(env: ir.Env, move m: listing.Image) -> analysis.body.Code { analysis.body.Code.new(listing.Decoder.of(env), move m) }
+/// A program with a function at each start and nothing known about them.
+priv fn functions(starts: Vec<u64>, m: listing.Image) -> program.Program {
+    program.Program {
+        core: program.core_types()
+        blocks: [program.Block { name: "code", span: program.Span { first: s.start, last: s.start + s.size - 1 }, execute: true } for s in m.sections]
+        functions: [program.Function { entry: at, name: "f${hex(at)}", body: [] } for at in starts]
+    }
+}
+priv fn table(at: u64, to: Vec<u64>, values: Vec<u32>) -> program.engine.JumpTable { program.engine.JumpTable { at, to: to.clone(), values: values.clone(), reads: [] } }
+priv fn rows(tables: Vec<program.engine.JumpTable>) -> Vec<str> { ["${hex(l.at)} ${l.within}::${l.name}" for l in labels(tables)] }
+
+test "a small switch of the game: its cases, their names, and the body with them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env = language()?
+        // mov eax,[esp+4]; add eax,3; cmp eax,3; ja 110df; jmp [eax*4 + 110e8]; and five times fld [..]; ret
+        let m = memory([
+            (0x110b0, "8b44240483c00383f8037723ff2485e8100100d905b8212e00c3d905b4212e00c3d905b0212e00c3d905ac212e00c3d905a8212e00c3"),
+            (0x110e8, "d8100100d1100100ca100100c3100100"),
+        ])?
+        let p = functions([0x110b0], m)
+        let c = code(env, move m)
+        let r = settle(env, mut c, mut p) { _ => {} }?
+        assert r.rounds == 2 && r.unsettled.is_empty() && r.failed.is_empty()
+        assert p.functions[0].body == [program.Span { first: 0x110b0, last: 0x110e5 }] && p.functions[0].purge == .Some(0)
+        assert r.tables.len() == 1 && r.tables[0].reads == [program.engine.TableRead { at: 0x110e8, size: 4, count: 4 }]
+        let within = "switchD_000110bc"
+        assert rows(r.tables) == [
+            "000110bc $within::switchD", "000110d8 $within::caseD_fffffffd", "000110d1 $within::caseD_fffffffe", "000110ca $within::caseD_ffffffff",
+            "000110c3 $within::caseD_0", "000110df $within::default", "000110e8 $within::switchdataD_000110e8",
+        ]
+    }
+}
+
+test "a place without a value is the default, and one behind it is named by its position" {
+    assert rows([table(0x1000, [0x1010, 0x1020, 0x1030], [7])]) == [
+        "00001000 switchD_00001000::switchD", "00001010 switchD_00001000::caseD_7", "00001020 switchD_00001000::default", "00001030 switchD_00001000::caseD_2",
+    ]
+    assert targets(table(0x1000, [0x1010, 0x1020, 0x1010], [7, 8])) == [0x1010, 0x1020]
+    assert targets(table(0x1000, [0x1010, 0x1020, 0x1030], [7])) == [0x1010, 0x1030]
+}
+
+test "numbers that two switches read have one name" {
+    let (a, b) = (table(0x1000, [0x1010], [0]), table(0x1008, [0x1010], [0]))
+    a.reads = [program.engine.TableRead { at: 0x2000, size: 4, count: 1 }]
+    b.reads = a.reads.clone()
+    assert rows([a, b]) == [
+        "00001000 switchD_00001000::switchD", "00001010 switchD_00001000::caseD_0", "00002000 switchD_00001000::switchdataD_00002000",
+        "00001008 switchD_00001008::switchD", "00001010 switchD_00001008::caseD_0",
+    ]
+}
+
+test "tables that keep changing end the search, and the jumps are named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env = language()?
+        // jmp eax; int3; ret 8; ret 4
+        let m = memory([(0x1000, "ffe0ccc20800c20400")])?
+        let p = functions([0x1000], m)
+        let c = code(env, move m)
+        // The table is there only while the body does not hold its target.
+        let r = repeat<program.engine.Failed>(env.code[0], mut c, mut p, { _ => {} }, { code, _, mut _ => if code.owner(0x1003) is .Some(_) { [] } else { [table(0x1000, [0x1003], [0])] } })
+        assert r.rounds == MOST_ROUNDS && r.unsettled == [0x1000]
+        // The same with one that stays.
+        p = functions([0x1000], c.memory)
+        r = repeat<program.engine.Failed>(env.code[0], mut c, mut p, { _ => {} }, { _, _, mut _ => [table(0x1000, [0x1003], [0])] })
+        assert r.rounds == 2 && r.unsettled.is_empty() && p.functions[0].purge == .Some(8)
+    }
+}

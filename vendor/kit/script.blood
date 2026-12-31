@@ -1,0 +1,57 @@
+/// A test stand-in for the programs that a command starts. It answers from a list and keeps what was started.
+namespace kit.script
+
+/// What a program answers. `words` is the program and its arguments, or the first of them. A late one ran into its time limit.
+pub struct Reply { pub words: str, pub code: u8 = 0, pub stdout: str = "", pub stderr: str = "", pub is_late: bool = false }
+
+struct Played { replies: Vec<Reply>, started: Vec<str>, folders: Vec<str> }
+
+priv fn played(move replies: Vec<Reply>) -> std.sync.Shared<std.sync.Mutex<Played>> {
+    std.sync.Shared.new_mutex<Played>(Played { replies, started: [], folders: [] })
+}
+
+priv fn answer(state: std.sync.Shared<std.sync.Mutex<Played>>, line: str, program: str, folder: str) -> std.sys.Output fails { std.sys.IoError } {
+    let found: Option<Reply> = state.with_mutex { mut played => {
+        played.started.push(line.clone())
+        played.folders.push(folder.clone())
+        let at = played.replies.find_index { reply => line.starts_with(reply.words) }
+        if at is .Some(i) { .Some(played.replies[i].clone()) } else { .None }
+    } }
+    let .Some(reply) = found else { fail std.sys.io(.NotFound, program) }
+    std.sys.Output { status: .Code(reply.code), stdout: reply.stdout.clone(), stderr: reply.stderr.clone(), timed_out: reply.is_late }
+}
+
+pub shareable service Control {
+    /// Each command that was started, as one line of words.
+    fn started() -> Vec<str>;
+    /// The folder of each command in `started`, empty for the folder of the caller.
+    fn folders() -> Vec<str>;
+}
+
+pub layer Programs(move replies: Vec<Reply>): std.sys.Process, kit.run.Terminal, kit.run.Together, Control {
+    let state: std.sync.Shared<std.sync.Mutex<Played>> = played(move replies)
+
+    fn attached(words: Vec<str>, folder: str) -> std.sys.Exit fails { std.sys.IoError } {
+        answer(state, std.text.join(words, " "), words[0], folder)?.status
+    }
+    fn run_all(commands: Vec<std.sys.Command>) -> Vec<std.sys.Output> fails { std.sys.IoError } {
+        let answers: Vec<std.sys.Output> = []
+        for cmd in commands { answers.push(answer(state, "${cmd.program} ${std.text.join(cmd.args, " ")}", cmd.program, cmd.cwd)?) }
+        answers
+    }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        answer(state, "${cmd.program} ${std.text.join(cmd.args, " ")}", cmd.program, cmd.cwd)?
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+    fn started() -> Vec<str> { state.with_mutex { mut played => played.started.clone() } }
+    fn folders() -> Vec<str> { state.with_mutex { mut played => played.folders.clone() } }
+}
+
+/// Ends a test that found something wrong, and prints each entry. `assert found == ([])` prints none.
+pub fn expect_none(found: Vec<str>) needs { std.test.Asserts } {
+    if !found.is_empty() { std.test.fail_msg("${found.len()} wrong:\n${std.text.join(found, "\n")}") }
+}

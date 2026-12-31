@@ -1,0 +1,440 @@
+namespace program
+
+// A program as records, byte by byte as tools/reference/ghidra_scripts/HemoProgram.java writes them from Ghidra. read.blood describes the format.
+
+/// Bytes that a call takes off the stack for its return address. Ghidra counts them in what it calls `extrapop`.
+pub const RETURN_ADDRESS: i32 = 4
+pub const POINTER: u64 = 4
+/// The most bytes that the symbol of a function takes.
+pub const FUNCTION_SYMBOL: u64 = 8
+
+pub fn write(p: Program) -> std.bytes.Bytes {
+    assert p.is_sorted()
+    assert p.strings.all { x => p.data_at(x.at) }
+    let o = std.bytes.Bytes.with_capacity(1 << 16)
+    put_core_record(mut o, p.core)
+    put_options(mut o, p.options)
+    for s in p.spaces { put_space(mut o, s) }
+    for b in p.blocks { put_block(mut o, b) }
+    put_places(mut o, p)
+    for s in p.undefined { put_undefined(mut o, s) }
+    for f in p.functions { put_function(mut o, f) }
+    let k: u64 = 0
+    for x in p.places {
+        while k < p.flows.len() && p.flows[k].0 <= x.0 { put_flow(mut o, p.flows[k].0, p.flows[k].1); k += 1 }
+        put_place(mut o, x.0, x.1)
+    }
+    while k < p.flows.len() { put_flow(mut o, p.flows[k].0, p.flows[k].1); k += 1 }
+    for x in p.strings { put_string(mut o, x) }
+    for t in p.types { put_named_type(mut o, t) }
+    for n in p.namespaces() { put_namespace(mut o, n) }
+    move o
+}
+
+/// Whether all lists with addresses are in order, without doubles. Data, labels and imports count as one list.
+pub fn Program.is_sorted(p: Program) -> bool {
+    let symbols: Vec<u64> = []
+    for x in p.data { symbols.push(x.at) }
+    for x in p.labels { symbols.push(x.at) }
+    for x in p.imports { symbols.push(x.at) }
+    symbols.sort()
+    rising(p.data.len()) { i => p.data[i].at } && rising(p.labels.len()) { i => p.labels[i].at } && rising(p.imports.len()) { i => p.imports[i].at }
+        && rising(symbols.len()) { i => symbols[i] } && rising(p.blocks.len()) { i => p.blocks[i].span.first } && rising(p.strings.len()) { i => p.strings[i].at }
+        && rising(p.undefined.len()) { i => p.undefined[i].first } && rising(p.functions.len()) { i => p.functions[i].entry }
+        && rising(p.flows.len()) { i => p.flows[i].0 } && rising(p.places.len()) { i => p.places[i].0 }
+        && p.functions.all { f => is_rising(f.body) }
+}
+/// Whether each range ends before the next one begins.
+priv fn is_rising(spans: Vec<Span>) -> bool {
+    for i in 1..std.num.max(spans.len(), 1) { if spans[i - 1].last >= spans[i].first { return false } }
+    true
+}
+priv fn rising(n: u64, address: u64 -> u64) -> bool {
+    for i in 1..std.num.max(n, 1) { if address(i - 1) >= address(i) { return false } }
+    true
+}
+
+// ---- Records
+
+priv fn put_address(mut o: std.bytes.Bytes, at: u64) { o.push_hex(at, 8, .Lower) }
+priv fn put_head(mut o: std.bytes.Bytes, kind: str, at: u64) { o.push_str(kind); o.push_byte('\t'); put_address(mut o, at); o.push_byte('\t') }
+
+/// The core types as one element.
+pub fn put_core_types(mut o: std.bytes.Bytes, list: Vec<Type>) {
+    o.push_str("<coretypes>")
+    for t in list { put_core(mut o, t) }
+    o.push_str("</coretypes>")
+}
+priv fn put_core_record(mut o: std.bytes.Bytes, list: Vec<Type>) { o.push_str("core\t-\t"); put_core_types(mut o, list); o.push_byte('\n') }
+priv fn put_options(mut o: std.bytes.Bytes, x: Options) {
+    o.push_str("options\t-\t<optionslist><readonly>${if x.constants { "on" } else { "off" }}</readonly><setlanguage>")
+    put_text(mut o, x.language)
+    o.push_str("</setlanguage><protoeval>")
+    put_text(mut o, x.convention)
+    o.push_str("</protoeval></optionslist>\n")
+}
+priv fn put_space(mut o: std.bytes.Bytes, s: (u32, str)) { o.push_str("space\t${s.0}\t${s.1}\n") }
+priv fn put_undefined(mut o: std.bytes.Bytes, s: Span) { put_head(mut o, "undef", s.first); put_address(mut o, s.last); o.push_byte('\n') }
+priv fn put_place(mut o: std.bytes.Bytes, at: u64, name: str) { put_head(mut o, "name", at); put_clean(mut o, name); o.push_byte('\n') }
+priv fn put_string(mut o: std.bytes.Bytes, x: Text) {
+    put_head(mut o, "string", x.at)
+    o.push_str("${x.ty}\t${x.size}\t")
+    if x.text is .Some(t) { for b in t { o.push_hex(b.to_u64(), 2, .Lower) } } else { o.push_byte('-') }
+    o.push_byte('\n')
+}
+
+priv fn put_block(mut o: std.bytes.Bytes, b: Block) {
+    put_head(mut o, "block", b.span.first)
+    put_address(mut o, b.span.last)
+    o.push_str("&#x9;${if b.read { "r" } else { "-" }}${if b.write { "w" } else { "-" }}${if b.execute { "x" } else { "-" }}${if b.volatile { "v" } else { "-" }}&#x9;")
+    put_clean(mut o, b.name)
+    o.push_byte('\n')
+}
+
+/// Data, labels and imports, together in order of address.
+priv fn put_places(mut o: std.bytes.Bytes, p: Program) {
+    let (d, l, i) = (0u64, 0u64, 0u64)
+    loop {
+        let a = if d < p.data.len() { p.data[d].at } else { std.u64.MAX }
+        let b = if l < p.labels.len() { p.labels[l].at } else { std.u64.MAX }
+        let c = if i < p.imports.len() { p.imports[i].at } else { std.u64.MAX }
+        if a == std.u64.MAX && b == std.u64.MAX && c == std.u64.MAX { return }
+        if a <= b && a <= c { put_data(mut o, p.data[d]); d += 1 } else { if b <= c { put_label(mut o, p.labels[l]); l += 1 } else { put_import(mut o, p.imports[i]); i += 1 } }
+    }
+}
+
+priv fn put_data(mut o: std.bytes.Bytes, d: Data) {
+    put_head(mut o, "data", d.at)
+    open_doc(mut o, d.within)
+    o.push_str("<symbol")
+    match d.named_by {
+        .Nobody => o.push_str(" id=\"0x0\""),
+        .Reference => {}
+        .Symbol => {
+            o.push_str(" id=\"")
+            if !d.within.is_empty() { put_id(mut o, d.within); o.push_str("::") }
+            put_id(mut o, d.name)
+            o.push_byte('"')
+        }
+    }
+    put_name(mut o, d.name)
+    o.push_str(" typelock=\"true\" namelock=\"true\"")
+    if d.constant { o.push_str(" readonly=\"true\"") }
+    o.push_str(" merge=\"false\" cat=\"-1\">")
+    put_type(mut o, d.ty)
+    o.push_str("</symbol>")
+    close_doc(mut o, d.at, d.size)
+}
+
+priv fn put_label(mut o: std.bytes.Bytes, l: Label) {
+    put_head(mut o, "label", l.at)
+    open_doc(mut o, l.within)
+    o.push_str("<labelsym id=\"0x0\"")
+    put_name(mut o, l.name)
+    o.push_str(" typelock=\"true\" namelock=\"true\"${if l.constant { " readonly=\"true\"" } else { "" }} merge=\"false\" cat=\"-1\"/>")
+    close_doc(mut o, l.at, 1)
+}
+
+priv fn put_import(mut o: std.bytes.Bytes, i: Import) { put_pointer(mut o, i); put_library(mut o, i) }
+priv fn put_pointer(mut o: std.bytes.Bytes, i: Import) {
+    put_head(mut o, "exref", i.at)
+    open_doc(mut o, "")
+    o.push_str("<externrefsymbol")
+    put_name(mut o, "${i.name}_exref")
+    o.push_byte('>')
+    put_ram(mut o, i.at)
+    o.push_str("</externrefsymbol>")
+    close_doc(mut o, i.at, 1)
+}
+priv fn put_library(mut o: std.bytes.Bytes, i: Import) {
+    put_head(mut o, "extern", i.at)
+    open_doc(mut o, "")
+    let size: u32 = if i.function { 2 } else { 1 }
+    o.push_str("<function id=\"")
+    put_id(mut o, i.library)
+    o.push_str("::")
+    put_id(mut o, i.name)
+    o.push_byte('"')
+    put_name(mut o, i.name)
+    o.push_str(" size=\"$size\">")
+    put_ram(mut o, i.at)
+    if i.function {
+        open_scope(mut o, i.name, "")
+        o.push_str("<symbollist/></scope></localdb><prototype extrapop=\"unknown\" model=\"unknown\"><returnsym><addr/><void/></returnsym></prototype>")
+    }
+    o.push_str("</function>")
+    close_doc(mut o, i.at, size)
+}
+
+priv fn put_registers(mut o: std.bytes.Bytes, at: u64, list: Vec<Register>) {
+    put_head(mut o, "tracked", at)
+    o.push_str("<tracked_pointset space=\"ram\" offset=\"0x")
+    put_hex(mut o, at)
+    o.push_str("\">")
+    for r in list { o.push_str("<set space=\"register\" offset=\"0x"); put_hex(mut o, r.offset.to_u64()); o.push_str("\" size=\"${r.size}\" val=\"0x"); put_hex(mut o, r.value); o.push_str("\"/>") }
+    o.push_str("</tracked_pointset>\n")
+}
+
+priv fn put_flow(mut o: std.bytes.Bytes, at: u64, f: Flow) {
+    put_head(mut o, "flow", at)
+    o.push_str(match f { .Branch => "BRANCH", .Call => "CALL", .CallReturn => "CALL_RETURN", .Return => "RETURN" })
+    o.push_byte('\n')
+}
+
+priv fn put_named_type(mut o: std.bytes.Bytes, t: Type) {
+    let (name, id) = t.key()
+    o.push_str("type\t$name|")
+    put_hex(mut o, id)
+    o.push_byte('\t')
+    put_type(mut o, t)
+    o.push_byte('\n')
+}
+/// The name and id that a `.Named` refers to.
+pub fn Type.key(t: Type) -> (str, u64) {
+    match t {
+        .Void => ("void", 0),
+        .Named { name, id, .. } | .Base { name, id, .. } | .Struct { name, id, .. } | .Typedef { name, id, .. } | .Function { name, id, .. } => (name.clone(), id),
+        .Pointer { .. } | .Array { .. } => ("", 0),
+    }
+}
+
+priv fn put_namespace(mut o: std.bytes.Bytes, path: str) {
+    o.push_str("path\t$path\t<parent><val/>")
+    let whole = ""
+    for name in path.split("::") {
+        if !whole.is_empty() { whole.push("::") }
+        whole.push(name)
+        o.push_str("<val id=\"")
+        put_id(mut o, whole)
+        o.push_str("\">")
+        put_text(mut o, name)
+        o.push_str("</val>")
+    }
+    o.push_str("</parent>\n")
+}
+
+/// The records of one function: as others see it, as it sees itself, its body, its comments and its registers.
+priv fn put_function(mut o: std.bytes.Bytes, f: Function) {
+    put_callee(mut o, f, f.entry_size())
+    put_own(mut o, f, f.entry_size())
+    put_body(mut o, f)
+    if !f.comments.is_empty() { put_comments(mut o, f) }
+    if f.registers is .Some(list) { put_registers(mut o, f.entry, list) }
+}
+priv fn put_callee(mut o: std.bytes.Bytes, f: Function, size: u32) { put_head(mut o, "callee", f.entry); put_view(mut o, f, size, false) }
+priv fn put_own(mut o: std.bytes.Bytes, f: Function, size: u32) { put_head(mut o, "own", f.entry); put_view(mut o, f, size, true) }
+priv fn put_body(mut o: std.bytes.Bytes, f: Function) {
+    put_head(mut o, "body", f.entry)
+    for i in 0..f.body.len() { if i > 0 { o.push_byte(' ') }; put_address(mut o, f.body[i].first); o.push_byte('-'); put_address(mut o, f.body[i].last) }
+    o.push_byte('\n')
+}
+priv fn put_comments(mut o: std.bytes.Bytes, f: Function) {
+    put_head(mut o, "comments", f.entry)
+    o.push_str("<commentdb>")
+    for c in f.comments {
+        o.push_str("<comment type=\"${match c.place { .Header => "header", .EndOfLine => "user1", .Before => "user2", .After => "user3" }}\">")
+        put_ram(mut o, f.entry)
+        put_ram(mut o, c.at)
+        o.push_str("<text>")
+        put_text(mut o, c.text)
+        o.push_str("</text></comment>")
+    }
+    o.push_str("</commentdb>\n")
+}
+
+/// A function as itself or others see it. Others do not see a name as locked that nobody gave to a parameter.
+priv fn put_view(mut o: std.bytes.Bytes, f: Function, size: u32, own: bool) {
+    open_doc(mut o, f.within)
+    o.push_str("<function id=\"@")
+    put_address(mut o, f.entry)
+    o.push_byte('"')
+    put_name(mut o, f.name)
+    o.push_str(" size=\"$size\"${if f.no_return { " noreturn=\"true\"" } else { "" }}>")
+    put_ram(mut o, f.entry)
+    open_scope(mut o, f.name, f.within)
+    put_variables(mut o, f, own)
+    o.push_str("</scope></localdb><prototype extrapop=\"")
+    if f.purge is .Some(n) { o.push_i64((n + RETURN_ADDRESS).to_i64()) } else { o.push_str("unknown") }
+    o.push_str("\" model=\"")
+    if f.convention is .Some(c) { put_text(mut o, c); o.push_str("\" modellock=\"true\"") } else { o.push_str("unknown\"") }
+    if f.varargs { o.push_str(" dotdotdot=\"true\"") }
+    if f.takes_nothing { o.push_str(" voidlock=\"true\"") }
+    if f.no_return { o.push_str(" noreturn=\"true\"") }
+    o.push_str("><returnsym")
+    if f.returns is .Some(r) { o.push_str(" typelock=\"true\">"); put_storage(mut o, r.at); put_type(mut o, r.ty) } else { o.push_str("><addr/><void/>") }
+    o.push_str("</returnsym>")
+    if f.fixup is .Some(x) { o.push_str("<inject>"); put_text(mut o, x); o.push_str("</inject>") }
+    o.push_str("</prototype>")
+    if !f.calls.is_empty() {
+        o.push_str("<override>")
+        for c in f.calls { o.push_str("<protooverride>"); put_ram(mut o, c.0); put_signature(mut o, c.1); o.push_str("</protooverride>") }
+        o.push_str("</override>")
+    }
+    o.push_str("</function>")
+    close_doc(mut o, f.entry, size)
+}
+/// How many bytes the symbol of a function takes: those from its entry on, up to 8.
+pub fn Function.entry_size(f: Function) -> u32 {
+    for s in f.body { if s.first == f.entry { return std.num.min(s.last - s.first + 1, 8).to_u32() } }
+    1
+}
+
+priv fn put_variables(mut o: std.bytes.Bytes, f: Function, own: bool) {
+    let list: Vec<str> = []
+    for i in 0..f.params.len() {
+        let x = f.params[i]
+        let w = open_variable(f.thunk ?? f.entry, x.name)
+        w.push_str(" typelock=\"true\" namelock=\"${own || x.name != "param_${i + 1}"}\" merge=\"false\" cat=\"0\" index=\"0x")
+        put_hex(mut w, i)
+        w.push_str("\">")
+        list.push(close_variable(move w, x.ty, x.at))
+    }
+    for x in f.locals {
+        let w = open_variable(f.entry, x.name)
+        w.push_str(" typelock=\"false\" namelock=\"true\" cat=\"-1\">")
+        list.push(close_variable(move w, x.ty, x.at))
+    }
+    if list.is_empty() { o.push_str("<symbollist/>"); return }
+    list.sort()
+    o.push_str("<symbollist>")
+    for x in list { o.push_str(x) }
+    o.push_str("</symbollist>")
+}
+priv fn open_variable(owner: u64, name: str) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    w.push_str("<mapsym><symbol id=\"@")
+    put_address(mut w, owner)
+    w.push_str("::")
+    put_id(mut w, name)
+    w.push_byte('"')
+    put_name(mut w, name)
+    move w
+}
+priv fn close_variable(move w: std.bytes.Bytes, ty: Type, at: Storage) -> str {
+    put_type(mut w, ty)
+    w.push_str("</symbol>")
+    put_storage(mut w, at)
+    w.push_str("<rangelist/></mapsym>")
+    w.into_str_lossy()
+}
+
+// ---- Parts of records
+
+priv fn open_doc(mut o: std.bytes.Bytes, within: str) { o.push_str("<doc id=\""); put_path(mut o, within); o.push_str("\"><mapsym>") }
+priv fn close_doc(mut o: std.bytes.Bytes, at: u64, size: u32) {
+    o.push_str("<addr space=\"ram\" offset=\"0x")
+    put_hex(mut o, at)
+    o.push_str("\" size=\"$size\"/><rangelist/></mapsym></doc>\n")
+}
+priv fn open_scope(mut o: std.bytes.Bytes, name: str, within: str) {
+    o.push_str("<localdb lock=\"false\" main=\"stack\"><scope")
+    put_name(mut o, name)
+    o.push_str("><parent id=\"")
+    put_path(mut o, within)
+    o.push_str("\"/><rangelist/>")
+}
+priv fn put_ram(mut o: std.bytes.Bytes, at: u64) { o.push_str("<addr space=\"ram\" offset=\"0x"); put_hex(mut o, at); o.push_str("\"/>") }
+
+priv fn put_storage(mut o: std.bytes.Bytes, s: Storage) {
+    match s {
+        .Nowhere => o.push_str("<addr/>"),
+        .Stack { offset, size } => { o.push_str("<addr space=\"stack\" offset=\"0x"); put_hex(mut o, offset.to_u32().to_u64()); o.push_str("\" size=\"$size\"/>") }
+        .Register { offset, size } => { o.push_str("<addr space=\"register\" offset=\"0x"); put_hex(mut o, offset.to_u64()); o.push_str("\" size=\"$size\"/>") }
+        .Part { offset, held, size } => {
+            o.push_str("<addr space=\"join\" piece1=\"register:0x")
+            put_hex(mut o, offset.to_u64())
+            o.push_str(":$held\" logicalsize=\"0x")
+            put_hex(mut o, size.to_u64())
+            o.push_str("\"/>")
+        }
+    }
+}
+
+priv fn put_signature(mut o: std.bytes.Bytes, s: Signature) {
+    o.push_str("<prototype extrapop=\"unknown\" model=\"unknown\" modellock=\"true\"><returnsym typelock=\"true\"><addr/>")
+    put_type(mut o, s.returns)
+    o.push_str("</returnsym><internallist")
+    if s.fixed is .Some(n) { o.push_str(" first=\"$n\"") }
+    o.push_byte('>')
+    for x in s.params {
+        o.push_str("<param")
+        if !x.0.is_empty() { put_name(mut o, x.0) }
+        o.push_str(" typelock=\"true\" namelock=\"${!x.0.is_empty()}\"><addr/>")
+        put_type(mut o, x.1)
+        o.push_str("</param>")
+    }
+    o.push_str("</internallist></prototype>")
+}
+
+pub fn put_type(mut o: std.bytes.Bytes, t: Type) {
+    match t {
+        .Void => o.push_str("<void/>"),
+        .Named { name, id, size } => {
+            o.push_str("<typeref")
+            put_key(mut o, name, id)
+            if size is .Some(n) { o.push_str(" size=\"$n\"") }
+            o.push_str("/>")
+        }
+        .Base { name, id, size, kind, letters } => {
+            o.push_str("<type")
+            put_key(mut o, name, id)
+            o.push_str(" metatype=\"${KINDS[kind.to_index()]}\" size=\"$size\"${LETTERS[letters.to_index()]}/>")
+        }
+        .Pointer { size, to } => { o.push_str("<type name=\"\" metatype=\"ptr\" size=\"$size\">"); put_type(mut o, to.view()); o.push_str("</type>") }
+        .Array { size, count, of } => { o.push_str("<type name=\"\" metatype=\"array\" size=\"$size\" arraysize=\"$count\">"); put_type(mut o, of.view()); o.push_str("</type>") }
+        .Struct { name, id, size, align, fields } => {
+            o.push_str("<type")
+            put_key(mut o, name, id)
+            o.push_str(" metatype=\"struct\" size=\"$size\" alignment=\"$align\">")
+            for f in fields { o.push_str("<field"); put_name(mut o, f.name); o.push_str(" offset=\"${f.offset}\">"); put_type(mut o, f.ty); o.push_str("</field>") }
+            o.push_str("</type>")
+        }
+        .Typedef { name, id, of } => { o.push_str("<def"); put_key(mut o, name, id); o.push_byte('>'); put_type(mut o, of.view()); o.push_str("</def>") }
+        .Function { name, id, size, signature } => {
+            o.push_str("<type")
+            put_key(mut o, name, id)
+            o.push_str(" metatype=\"code\" size=\"$size\">")
+            put_signature(mut o, signature.view())
+            o.push_str("</type>")
+        }
+    }
+}
+/// In the list of core types the attributes come in another order.
+priv fn put_core(mut o: std.bytes.Bytes, t: Type) {
+    let .Base { name, id, size, kind, letters } = t else { return }
+    o.push_str("<type")
+    put_name(mut o, name)
+    o.push_str(" size=\"$size\" metatype=\"${KINDS[kind.to_index()]}\"${LETTERS[letters.to_index()]} id=\"0x")
+    put_hex(mut o, id)
+    o.push_str("\"/>")
+}
+priv const KINDS: [str; 7] = ["unknown", "int", "uint", "float", "bool", "code", "void"]
+priv const LETTERS: [str; 3] = ["", " char=\"true\"", " utf=\"true\""]
+priv fn Kind.to_index(k: Kind) -> u64 { match k { .Unknown => 0, .Int => 1, .Uint => 2, .Float => 3, .Bool => 4, .Code => 5, .Void => 6 } }
+priv fn Letters.to_index(l: Letters) -> u64 { match l { .No => 0, .Char => 1, .Wide => 2 } }
+
+priv fn put_key(mut o: std.bytes.Bytes, name: str, id: u64) { put_name(mut o, name); o.push_str(" id=\"0x"); put_hex(mut o, id); o.push_byte('"') }
+priv fn put_name(mut o: std.bytes.Bytes, name: str) { o.push_str(" name=\""); put_text(mut o, name); o.push_byte('"') }
+priv fn put_path(mut o: std.bytes.Bytes, path: str) { if path.is_empty() { o.push_str("0x0") } else { put_id(mut o, path) } }
+priv fn put_hex(mut o: std.bytes.Bytes, v: u64) { o.push_hex(v, 1, .Lower) }
+
+// Ghidra's XmlEncode replaces five characters. HemoProgram.java replaces only four in ids, and then ends of lines and tabs everywhere.
+priv fn put_text(mut o: std.bytes.Bytes, s: str) { put_escaped(mut o, s, 2) }
+priv fn put_id(mut o: std.bytes.Bytes, s: str) { put_escaped(mut o, s, 1) }
+priv fn put_clean(mut o: std.bytes.Bytes, s: str) { put_escaped(mut o, s, 0) }
+priv fn put_escaped(mut o: std.bytes.Bytes, s: str, level: u32) {
+    let d: [u8] = s
+    for c in d {
+        match c {
+            '\t' => o.push_str("&#x9;"),
+            '\n' => o.push_str("&#xa;"),
+            '\r' => o.push_str("&#xd;"),
+            '&' if level > 0 => o.push_str("&amp;"),
+            '<' if level > 0 => o.push_str("&lt;"),
+            '>' if level > 0 => o.push_str("&gt;"),
+            '"' if level > 0 => o.push_str("&quot;"),
+            '\'' if level > 1 => o.push_str("&apos;"),
+            _ => o.push_byte(c),
+        }
+    }
+}

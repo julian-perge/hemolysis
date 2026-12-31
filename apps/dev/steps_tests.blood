@@ -1,0 +1,185 @@
+namespace dev
+
+test "what switches an improvement on is found, and what only reads one is not" {
+    // Put together here, so that the step `exact` does not find this file.
+    let (o, field, on, all) = ("options.better", "better", "turn_on", "accepted")
+    let lines = ["    env.$o = x", "$o.c_signs = true", "$o().whole = true", "f(mut env.$o)", "$field: Better { c: 1 }", "$field: ir.$all", "x.$on()", "let a = $all(1)"]
+    for line in lines { assert switched("a.blood", "ok\n$line\n") == (["a.blood:2:$line"]) }
+    for line in ["if $o == x {", "let b = $o.whole", "o.better()", "better: Better = Better {}", "is_accepted(x)"] { assert switched("a.blood", line).is_empty() }
+}
+
+test "bare items and fields become public, and private ones stay" {
+    let text = """
+        fn a() { let x: u64 = 1 }
+        priv fn b() {}
+        @inline const C: u64 = 1
+        // fn in a comment
+        struct D { x: u64, priv y: Map<str, u64> = f(a: 1), z: u8 = ',' }
+        linear struct E {
+            // about: x
+            x: u64
+            pub y: str = "a, b: c"
+        }
+        priv struct F { x: u64 }
+        test "fn" {}
+        """
+    let wanted = """
+        pub fn a() { let x: u64 = 1 }
+        priv fn b() {}
+        @inline pub const C: u64 = 1
+        // fn in a comment
+        pub struct D { pub x: u64, priv y: Map<str, u64> = f(a: 1), pub z: u8 = ',' }
+        pub linear struct E {
+            // about: x
+            pub x: u64
+            pub y: str = "a, b: c"
+        }
+        priv struct F { x: u64 }
+        test "fn" {}
+        """
+    assert with_visibility(text) == wanted
+}
+
+test "only the tests that turn an improvement on are cut" {
+    let field = "better"
+    let on = "    o.$field.whole = true"
+    let (text, titles) = cut_tests("use\ntest \"a\" {\n$on\n}\n\ntest \"b\" {\n    x\n}\ntest \"c\" { y }\nend\n")
+    assert text == "use\n\ntest \"b\" {\n    x\n}\ntest \"c\" { y }\nend\n"
+    assert titles == (["test \"a\""])
+}
+
+test "a private field that others read becomes public, and a private function stays" {
+    assert with_public_fields("    priv a: u64\nS { priv b: u8, priv c : u8 }\npriv fn d(e: u8) {}\n") == "    pub a: u64\nS { pub b: u8, pub c : u8 }\npriv fn d(e: u8) {}\n"
+}
+
+test "the differences of two files name the lines of each side" {
+    let (a, b) = (std.bytes.of_str("x\nsame\nsame\n"), std.bytes.of_str("same\ny\n"))
+    assert differences(a, a).is_empty()
+    assert differences(a, b) == (["< x", "< same", "> y"])
+    assert differences(std.bytes.of_str("a\nb\n"), std.bytes.of_str("b\na\n")).len() == 1
+    assert differences(std.bytes.of_str("a\n"), std.bytes.of_str("a\r\n")).len() > 0
+}
+
+test "nothing is not equal to nothing" {
+    provide { std.sys.Stdio.Null } {
+        assert !same("a", b"", b"")? && !same("a", b"x\n", b"")? && same("a", b"x\n", b"x\n")?
+    }
+}
+
+test "a job file of another computer gets the folders of this one" {
+    let set = provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } { settings.Settings.near("/r") }
+    set.ghidra.value = "/g"
+    set.reference.value = "/r"
+    let text = "sla /opt/x/Ghidra/Processors/MIPS/a.sla\nisa mips\nseg /Users/x/ref/consoles/ps1/code.bin 0x0 0x80010000 0x69000\nlist /Users/x/ref/consoles/ps1/list.txt\n"
+    assert job_here(text, set) == "sla /g/Ghidra/Processors/MIPS/a.sla\nisa mips\nseg /r/consoles/ps1/code.bin 0x0 0x80010000 0x69000\nlist /r/consoles/ps1/list.txt\n"
+}
+
+test "the first cells of a table" {
+    assert first_cells(b"a\tb\tc\td\ne\tf\n\n1\t2\t3\n", 3).to_str()? == "a\tb\tc\ne\tf\n\n1\t2\t3\n"
+}
+
+test "a wrong fact changes only the rows of its address" {
+    let table = "a\t1\tx\nab\t2\tx\na\t3\tx\n"
+    let fault = Fault { what: "", table: "t", address: "a", change: no_row, row: "", says: "" }
+    assert with_fault(table, fault) == "ab\t2\tx\n"
+    let some = Fault { change: { cells => if cells[1] == "3" { with_cell(cells, 2, "y") } else { cells.clone() } }, ..fault.clone() }
+    assert with_fault(table, some) == "a\t1\tx\nab\t2\tx\na\t3\ty\n"
+}
+
+test "a planted error counts only when the report has its row and no other" {
+    let fault = Fault { what: "", table: "", address: "", change: no_row, row: "0001", says: "name" }
+    let line = "not listed: t/0001 name, reference: a, ours: b\n"
+    assert names_only("t: 2 rows\n$line", "t", fault)
+    for said in ["", "t: 2 rows\n", "${line}${line}", "${line}not listed: t/0002 name\n", "not listed: t/0001 lost\n", "not listed: u/0001 name\n", "not listed: t/00012 name\n"] { assert !names_only(said, "t", fault) }
+}
+
+test "a unit holds the addresses from its start to the one before its end" {
+    let u = Units { starts: ["00011000", "00011020"], ends: ["00011010", "00011030"] }
+    for (at, unit) in [("00011000", "00011000"), ("0001100F", "00011000"), ("00011020", "00011020"), ("0001102F", "00011020")] { assert u.holding(at) == .Some(unit.clone()) }
+    for at in ["00010FFF", "00011010", "0001101F", "00011030"] { assert u.holding(at).is_none() }
+}
+
+test "default names are equal when all four kinds are" {
+    let all = "function: 1 equal, 0 not equal\nname: 2 equal, 0 not equal\ndata: 3 equal, 0 not equal\nlabel: 4 equal, 0 not equal\n"
+    assert equal_names(all) == .Some(10)
+    for (old, new) in [("label: 4", "label: 0"), ("4 equal, 0 not", "4 equal, 1 not"), ("label", "data"), ("label: 4 equal, 0 not equal\n", ""), ("data: 3", "x\ndata: 3")] { assert equal_names(all.replace(old, new)).is_none() }
+}
+
+priv fn ended(code: u8, stdout: str, stderr: str) -> std.sys.Output { std.sys.Output { status: .Code(code), stdout: stdout.clone(), stderr: stderr.clone() } }
+
+test "replay names one planted error in the right command" {
+    let (ask, whole) = ("mem: 321 equal, 0 listed, 1 different. Exit codes: 322 equal, 0 different\n", "dis: a, 2 rows of one side only, of 9\ndis: b, 9 rows equal\n")
+    let (mem, dis) = (Replay { kind: "ask", name: "mem", plant: .Fact }, Replay { kind: "whole", name: "dis", plant: .Fact })
+    assert mem.is_right(ended(1, ask, "")) && dis.is_right(ended(1, whole, ""))
+    assert !mem.is_right(ended(0, ask, "")) && !Replay { kind: "ask", name: "dec", plant: .Fact }.is_right(ended(1, ask, "")) && !Replay { kind: "whole", name: "mem", plant: .Fact }.is_right(ended(1, ask, ""))
+    assert !mem.is_right(ended(1, ask.replace("1 different", "0 different"), ""))
+    assert !mem.is_right(ended(1, ask.replace("322 equal, 0 different", "321 equal, 1 different"), ""))
+    assert !dis.is_right(ended(1, whole.replace("9 rows equal", "4 rows of one side only, of 9"), ""))
+    assert !dis.is_right(ended(1, whole.replace(", 2 rows", ", 12 rows"), ""))
+}
+
+test "with the list, each kind of planted error has its own count" {
+    let report = "refs: a, 7 rows equal, 3 differ as 3 rows of the list say, COUNT different\n  a wrong row with 5 different words\nrefs: b, 7 rows equal, 0 differ as 0 rows of the list say, 0 different\n"
+    let cases: Vec<(Plant, Vec<u64>)> = [(.Fact, [2]), (.Listed, [1, 2]), (.Gone, [1])]
+    for (plant, right) in cases {
+        let run = Replay { kind: "whole", name: "refs", set: "own", plant }
+        for count in 0u64..4 { assert run.is_right(ended(1, report.replace("COUNT", "$count"), "")) == right.contains(count) }
+    }
+}
+
+test "an answer without a planted error needs a report, no difference and exit code 0" {
+    let run = Replay { kind: "ask", name: "refs", set: "own" }
+    let report = "refs: 1046 equal, 83 listed, 0 different. Exit codes: 186 equal, 0 different\n  listed: a\n"
+    assert run.is_right(ended(0, report, ""))
+    assert !run.is_right(ended(0, "", "")) && !run.is_right(ended(1, report, "")) && !run.is_right(ended(0, report.replace("0 different.", "4 different."), ""))
+    assert !run.is_right(std.sys.Output { status: .Signal(9), stdout: report.clone(), stderr: "" })
+}
+
+test "replay refuses a plant only where the recorded answers have no listed one" {
+    let refusal = "replay: no answer of mem can have this planted error\n"
+    let run = Replay { kind: "ask", name: "mem", set: "own", plant: .Gone }
+    assert run.is_right(ended(2, "", refusal)) && !run.is_right(ended(1, "", refusal)) && !run.is_right(ended(2, "", "replay: HEMO_REF is not set\n"))
+    assert !Replay { kind: "ask", name: "refs", set: "own", plant: .Gone }.is_right(ended(2, "", refusal.replace("mem", "refs")))
+    let refused = [r.title() for r in runs_of("ask", ASKED[..].to_vec(), "own") if r.is_refused()]
+    assert refused == (["ask mem --plant-listed", "ask mem --plant-gone", "ask dis --plant-listed", "ask dis --plant-gone"])
+    assert !runs_of("whole", WHOLE[..].to_vec(), "own").any({ r => r.is_refused() })
+}
+
+test "each command is asked once as it is, and once with each planted error" {
+    assert [std.text.join(r.words("H"), " ") for r in runs_of("ask", ["dec"])] == (["ask H dec --jobs 4", "ask H dec --jobs 4 --plant dec"])
+    let own = "whole H refs --jobs 4 --set own"
+    assert [std.text.join(r.words("H"), " ") for r in runs_of("whole", ["refs"], "own")] == ([own.clone(), "$own --plant refs", "$own --plant-listed refs", "$own --plant-gone refs"])
+}
+
+test "a float has to give its bits back" {
+    for (bits, text) in [(0x3F80_0000u64, "1.0"), (0x8000_00BD, "-2.65e-43"), (0x8000_0000, "-0.0"), (0x7F80_0000, "inf"), (0xFF80_0000, "-inf"), (0xFFC0_0000, "nan")] { assert is_float(bits, text) }
+    for (bits, text) in [(0x3F80_0001u64, "1.0"), (0x8000_0000, "0.0"), (0x7F80_0000, "nan"), (0xFF80_0000, "inf"), (0, "x"), (0x7F80_0000, "1e99")] { assert !is_float(bits, text) }
+}
+
+test "an answer needs its exit code and its words" {
+    let done = ended(2, "a\n", "did you mean 'mem'\n")
+    assert is_said(done, 2, "did you mean") && is_said(done, 2, "a") && !is_said(done, 0, "a") && !is_said(done, 2, "b")
+}
+
+test "the views of a game" {
+    let game = [0u8 for _ in 0..0x400]
+    let put: Vec<(u64, u64)> = [(0x11C, 1), (0x120, 0x10200), (0x204, 0x11000), (0x208, 20), (0x20C, 0x300), (0x210, 8), (0x214, 0x10280), (0x300, 0x11000), (0x304, 0x4142_00E9)]
+    for (at, value) in put { for i in 0u64..4 { game[at + i] = (value >> 8 * i & 0xFF).to_u8() } }
+    let name = b".data\0"
+    for i in 0..name.len() { game[0x280 + i] = name[i] }
+    let names: Map<str, str> = Map.new()
+    names.insert("0x00011000", "f")
+    let lines = wanted_views(game, names).lines()
+    assert lines[0] == "word 00011000  00011000  f" && lines[1] == "float 00011000  00011000" && lines[8] == "word 00011010  00000000"
+    assert lines[10..12] == (["hex 00011000  00 10 01 00 E9 00 42 41 00 00 00 00 00 00 00 00", "hex 00011010  00 00 00 00"])
+    assert lines[12..] == (["text 0x00011001 \"\\u0010\\u0001\"", "text 0x00011004 \"\u{e9}\"", "text 0x00011006 \"BA\""])
+}
+
+test "the version of a language stands before its name" {
+    let list = "<language\n  version=\"4.9\"\n  id=\"a\">\n<language\n  version=\"5.0\"\n  id=\"b\">\n"
+    assert language_version(list, "a") == "4.9" && language_version(list, "b") == "5.0" && language_version(list, "c") == ""
+}
+
+test "java reads an argument as it was" {
+    assert java_arguments(["-Dline.separator=\n", "C:\\a b", "say \"x\""]) == "\"-Dline.separator=\\n\"\n\"C:\\\\a b\"\n\"say \\\"x\\\"\"\n"
+}

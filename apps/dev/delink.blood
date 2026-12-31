@@ -1,0 +1,144 @@
+/// Are our tables for the delinker the ones that it writes with Ghidra? Made from Ghidra's own tables of facts. Then with one fact wrong or away, where the
+/// comparison has to name the row of that fact and no other. The step `relink` tests what the decomp does with the files.
+namespace dev
+
+/// The tables that apps/delink-tables reads.
+priv const FACTS: [str; 6] = ["functions", "instructions", "references", "types", "data", "symbols"]
+
+/// One wrong fact: each row of `table` at `address` gets other cells from `change`, or goes when that gives none. The comparison then has to have `rows`
+/// differences, all in `row`, and one of them has to say `says`.
+priv struct Fault { what: str, table: str, address: str, change: fn(Vec<str>) -> Vec<str>, row: str, says: str, rows: u64 = 1 }
+
+priv fn no_row(_cells: Vec<str>) -> Vec<str> { [] }
+
+/// The cells with another value in one of them.
+priv fn with_cell(cells: Vec<str>, at: u64, value: str) -> Vec<str> {
+    let new = cells.clone()
+    new[at] = value.clone()
+    new
+}
+
+priv fn with_fault(table: str, fault: Fault) -> str {
+    let change = fault.change
+    let out = std.bytes.Bytes.with_capacity(table.len())
+    for line in table.lines() {
+        let new = line.clone()
+        if line.starts_with("${fault.address}\t") { new = std.text.join(change(line.split("\t")), "\t") }
+        if new != "" { out.push_str("$new\n") }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether check said this and nothing else. Its line for a difference is `not listed: TABLE/KEY WHAT, ...`.
+priv fn names_only(said: str, table: str, fault: Fault) -> bool {
+    let rows = [line.clone() for line in said.lines() if line.starts_with("not listed: ")]
+    let place = "not listed: $table/${fault.row} "
+    rows.len() == fault.rows && rows.all({ row => row.starts_with(place) }) && rows.any({ row => row.starts_with("$place${fault.says}") })
+}
+
+/// Runs apps/delink-tables on the tables in `facts`.
+priv fn delinked(at: Place, program: str, facts: str, out: str) needs { Machine } fails { kit.Problem } {
+    std.sys.Fs.make_dir_all(out) catch { e => fail broken(e) }
+    let done = kit.run.output_in([program.clone(), facts.clone(), "${at.set.reference.value}/default.xbe", out.clone()], at.set.root)?
+    if !(done.status is .Code(0)) { fail kit.problem("delink-tables ended with ${done.status}: ${done.stdout}${done.stderr}") }
+}
+
+priv fn check_table(at: Place, table: str, file: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    kit.run.output_in([tool(at, "check"), "table", table.clone(), file.clone(), "--reference", "${at.set.reference.value}/m0", "--differences", "${at.set.root}/docs/differences.tsv"], at.set.root)?
+}
+
+priv fn copy_facts(at: Place, to: str) needs { Machine } fails { kit.Problem } {
+    for name in FACTS { kit.files.write("$to/$name.tsv", kit.files.read("${at.set.reference.value}/m0/$name.tsv")?)? }
+}
+
+/// Our file `name`, which check calls `table`, against the delinker's, and then with each of the faults.
+priv fn delinks(at: Place, program: str, name: str, table: str, faults: Vec<Fault>) -> bool needs { Machine } fails { kit.Problem } {
+    let m0 = "${at.set.reference.value}/m0"
+    let start = std.sys.Clock.now()
+    delinked(at, program, m0, "${at.scratch}/ours")?
+    kit.say("default.xbe: ${std.text.fmt_f64_fixed((std.sys.Clock.now() - start).to_f64() / 1e9, 2)} s")?
+    let good = same(name, kit.files.read("$m0/build/target/$name")?, kit.files.read("${at.scratch}/ours/$name")?)?
+    let whole = check_table(at, table, "${at.scratch}/ours/$name")?
+    kit.say("${whole.stdout}${whole.stderr}".trim())?
+    good = whole.status is .Code(0) && good
+
+    let facts = "${at.scratch}/facts"
+    copy_facts(at, facts)?
+    for fault in faults {
+        let file = "$facts/${fault.table}.tsv"
+        let table_before = kit.files.read_text(file)?
+        let table_after = with_fault(table_before, fault)
+        if table_after == table_before { fail kit.problem("${fault.table}.tsv has nothing to change at ${fault.address}") }
+        kit.files.write(file, std.bytes.of_str(table_after))?
+        delinked(at, program, facts, "${at.scratch}/planted")?
+        let done = check_table(at, table, "${at.scratch}/planted/$name")?
+        let is_found = done.status is .Code(1) && names_only(done.stdout, table, fault)
+        kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: ${fault.what} at ${fault.row}")?
+        if !is_found { kit.say("${done.stdout}${done.stderr}".trim())? }
+        good = is_found && good
+        kit.files.write(file, std.bytes.of_str(table_before))?
+    }
+    good
+}
+
+priv fn relocs(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let faults: Vec<Fault> = [
+        Fault { what: "no reference", table: "references", address: "0001114c", change: no_row, row: "0001114D", says: "" }
+        Fault { what: "wrong primary flag", table: "references", address: "0024095f", change: { cells => if cells[1] == "003100a0" { with_cell(cells, 5, "-") } else { cells.clone() } }, row: "00240961", says: "" }
+        Fault { what: "no pointer", table: "data", address: "000110e8", change: no_row, row: "000110E8", says: "" }
+    ]
+    if !delinks(at, built(at, "delink_tables")?, "relocs.tsv", "relocs", faults)? { return 1 }
+    kit.say("all ${line_count(kit.files.read("${at.scratch}/ours/relocs.tsv")?)} relocations are the delinker's, and ${faults.len()} planted errors are found")?
+    0
+}
+
+/// One line for each kind of name, such as `data: 29266 equal, 0 not equal`.
+priv const NAMES: Option<regex.Matcher> = kit.re.compiled(r"^(function|name|data|label): (\d+) equal, 0 not equal$")
+
+/// How many names are equal, when all of all four kinds are.
+priv fn equal_names(said: str) -> Option<u64> {
+    let (kinds, count): (Vec<str>, u64) = ([], 0)
+    for line in said.lines() {
+        let .Some(found) = kit.re.groups(NAMES, line) else { return .None }
+        let n = std.num.parse_u64(found[2]) ?? 0
+        if n == 0 || kinds.contains(found[1]) { return .None }
+        kinds.push(found[1].clone())
+        count += n
+    }
+    if kinds.len() == 4 { .Some(count) } else { .None }
+}
+
+/// The default names in the listing and in the facts for the decompiler, made from the other tables in `facts`.
+priv fn default_names(at: Place, program: str, facts: str) -> std.sys.Output needs { Machine } fails { kit.Problem } {
+    kit.run.output_in([program.clone(), facts.clone(), "${at.set.reference.value}/default.xbe"], at.set.root)?
+}
+
+priv fn symbols(at: Place) -> u8 needs { Machine } fails { kit.Problem } {
+    let wrong_type: fn(Vec<str>) -> Vec<str> = { cells => with_cell(cells, 2, "/undefined1") }
+    let faults: Vec<Fault> = [
+        Fault { what: "no label", table: "symbols", address: "00000004", change: no_row, row: "00000004", says: "lost" }
+        Fault { what: "wrong data type", table: "data", address: "000c141d", change: wrong_type, row: "000C141D", says: "name" }
+        Fault { what: "wrong primary flag", table: "symbols", address: "000141ca", change: { cells => with_cell(cells, 5, if cells[1] == "caseD_8" { "primary" } else { "-" }) }, row: "000141CA", says: "name" }
+        Fault { what: "renamed function", table: "functions", address: "0010051a", change: { cells => with_cell(cells, 1, "Sleep") }, row: "0010051A", says: "name" }
+    ]
+    let good = delinks(at, built(at, "delink_tables")?, "symbols.tsv", "delink-symbols", faults)?
+
+    let names = built(at, "delink_tables.names")?
+    let done = default_names(at, names, "${at.set.reference.value}/m0")?
+    kit.say("${done.stdout}${done.stderr}".trim())?
+    let count = equal_names(done.stdout)
+    good = done.status is .Code(0) && count.is_some() && good
+
+    // The same wrong type of data for these names.
+    let facts = "${at.scratch}/facts"
+    kit.files.write("$facts/program.txt", kit.files.read("${at.set.reference.value}/m0/program.txt")?)?
+    kit.files.write("$facts/data.tsv", std.bytes.of_str(with_fault(kit.files.read_text("$facts/data.tsv")?, faults[1])))?
+    let planted = default_names(at, names, facts)?
+    let lines = planted.stdout.lines()
+    let is_found = planted.status is .Code(1) && lines.contains("data: 29265 equal, 1 not equal") && lines.contains("data 000c141d: Ghidra BYTE_000c141d, ours DAT_000c141d")
+    kit.say("planted, ${if is_found { "found" } else { "NOT FOUND" }}: wrong data type at 000c141d in the names of data")?
+    if !is_found { kit.say(std.text.join(lines.slice(lines.len() - std.num.min(lines.len(), 5), lines.len()), "\n"))? }
+    if !(is_found && good) { return 1 }
+    kit.say("all ${line_count(kit.files.read("${at.scratch}/ours/symbols.tsv")?)} symbols are the delinker's, ${count ?? 0} default names are Ghidra's, and ${faults.len() + 1} planted errors are found")?
+    0
+}

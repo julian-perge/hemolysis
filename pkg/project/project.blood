@@ -1,0 +1,175 @@
+namespace project
+
+// All facts about one game.
+//
+//   let s = project.Sources.read(file, "default.xbe", texts)?      the files, checked
+//   let p = s.project(processors, project.Cache.here())?            everything, from the cache or new
+//   p.function(0x11010), p.code.references_to(0x11010), p.program()
+//
+// There are two halves. The facts about the code (steps.blood) take seconds and are kept. The names, and all that follows from them, are put in new each
+// time, which takes milliseconds. So a new name in symbols.txt shows at once and costs no analysis.
+
+/// A file of text and where it is from.
+pub struct Text { pub path: str, pub text: str }
+
+/// The text files of a game. A table that it does not have has only its header.
+pub struct Texts {
+    pub symbols: Text
+    pub database: Text = Text { path: "xbsymdb.tsv", text: "address\tlibrary\tname\tsource\n" }
+    pub library: Text = Text { path: "library.tsv", text: "address\tkind\tvalue\tsource\n" }
+    pub types: Text = Text { path: "types.tsv", text: "name\tid\tdefinition\tsource\n" }
+}
+
+/// What the user gives, read and checked.
+pub struct Sources {
+    pub file: Vec<u8>
+    pub image: xbe.Image
+    pub tables: names.Tables
+    pub names: names.Names
+    texts: Texts
+}
+
+pub fn Sources.read(move file: Vec<u8>, path: str, move texts: Texts) -> Sources fails { Failed } {
+    try {
+        let image = xbe.Image.parse(file.clone())?
+        let tables = names.Tables {
+            database: names.Database.read(texts.database.path, texts.database.text)?
+            library: names.Library.read(texts.library.path, texts.library.text)?
+            types: names.Types.read(texts.types.path, texts.types.text)?
+            symbols: names.SymbolsFile.read(texts.symbols.path, texts.symbols.text)?
+        }
+        let all = names.join(image, tables)?
+        Sources { file: move file, image: move image, tables: move tables, names: move all, texts: move texts }
+    } catch {
+        xbe.Error { field, why } => fail Failed { why: "$path: $field: $why" }
+        names.Bad { file: table, line, why } => fail Failed { why: "$table:$line: $why" }
+    }
+}
+
+/// The language files below a folder like Ghidra/Processors, for `Sources.project`.
+pub fn processors(folder: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [(name.clone(), std.sys.Fs.read("$folder/x86/data/languages/$name")?) for name in builtin.names()]
+}
+
+pub fn Sources.given(s: Sources, processors: Vec<(str, Vec<u8>)>) -> Given {
+    Given {
+        file: s.file.clone()
+        starts: [e.at for e in s.tables.symbols.entries if e.kind == .Function]
+        library: s.texts.library.text.clone()
+        types: s.texts.types.text.clone()
+        processors: processors.clone()
+    }
+}
+
+/// The name of the facts that a program makes of `g`.
+pub fn Given.key(g: Given, build: str) -> str {
+    let all: Vec<u8> = Vec.with_capacity(g.file.len() + 1_000_000)
+    build.pack(mut all.items)
+    g.pack(mut all.items)
+    std.text.to_hex(std.crypto.sha256(all).to_vec())
+}
+
+/// Where facts come from.
+pub struct Origin {
+    pub key: str
+    pub made: std.time.Timestamp
+    /// Made by this call.
+    pub is_new: bool
+    /// The file of the cache that has them, or "" and the reason.
+    pub path: str
+    pub why: str
+}
+
+pub struct Project {
+    pub origin: Origin
+    pub code: Facts
+    /// The names of all tables, with those of the switches.
+    pub names: names.Names
+    pub types: names.Types
+    pub memory: listing.Image = listing.Image {}
+    /// Where symbols.txt names data and nothing stands. The project of Ghidra has a byte of unknown type there. In order.
+    pub bytes: Vec<u64> = []
+    /// The facts came from `read_records` or `read_tables` and have their names. Then `names` is empty.
+    pub named: bool = false
+}
+
+/// Everything about the game, from the cache if it is there.
+pub fn Sources.project(s: Sources, processors: Vec<(str, Vec<u8>)>, c: Cache) -> Project needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let g = s.given(processors)
+    let key = g.key(c.build)
+    let k = c.get<Failed>(key, { => analyze(g, { _ => })? })?
+    s.with(key, move k)
+}
+/// The same, but nothing when the cache does not have it.
+pub fn Sources.kept(s: Sources, processors: Vec<(str, Vec<u8>)>, c: Cache) -> Option<Project> needs { std.sys.Fs, std.sys.Clock } {
+    let key = s.given(processors).key(c.build)
+    match move c.look(key) { .Some(k) => .Some(s.with(key, move k)), .None => .None }
+}
+
+/// The facts of a file in the record format of pkg/program, names included, in place of what the analysis finds out. They have no instructions, switches and
+/// references. The first call for a file takes seconds, and then the cache has them.
+pub fn read_records(path: str, move text: Vec<u8>, c: Cache) -> Project needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let all = std.bytes.of_str("records ${c.build} ")
+    all.append_copy(text)
+    let key = std.text.to_hex(std.crypto.sha256(all).to_vec())
+    let k = c.get<Failed>(key, { =>
+        let p = program.read(text.clone()) catch { program.Bad { line, why } => fail Failed { why: "$path:$line: $why" } }
+        write_facts(facts_in(p))
+    })?
+    with_names(key, move k)?
+}
+priv fn with_names(key: str, move k: Kept) -> Project fails { Failed } {
+    Project { origin: Origin { key: key.clone(), made: k.made, is_new: k.is_new, path: k.path.clone(), why: k.why.clone() }, code: read_facts(k.bytes), names: names.Names {}, types: names.Types.read("", "name\tid\tdefinition\tsource\n") catch { names.Bad { why, .. } => fail Failed { why } }, named: true }
+}
+
+/// The name of the function that begins at an address, without reading more of it.
+pub fn Project.function_name(p: Project, entry: u64) -> str {
+    if p.named { return if p.code.functions.at(entry) is .Some(f) { f.name.clone() } else { "" } }
+    let all = p.names.functions
+    let i = program.position(all.len(), entry) { k => all[k].entry }
+    if i < all.len() && all[i].entry == entry { all[i].name.clone() } else { "" }
+}
+
+/// Put the names to the facts about the code.
+priv fn Sources.with(s: Sources, key: str, move k: Kept) -> Project {
+    let code = read_facts(k.bytes)
+    let t = s.tables.clone()
+    t.labels = analysis.switches.labels(code.switches.all())
+    // A case gives its name to a function that has none.
+    let all = s.names.with_labels(s.image, t)
+    let bytes = [e.at.to_u64() for e in s.tables.symbols.entries if e.kind == .Data && s.image.block_at(e.at) is .Some(_) && !code.has(e.at.to_u64())]
+    Project { origin: Origin { key: key.clone(), made: k.made, is_new: k.is_new, path: k.path.clone(), why: k.why.clone() }, code: move code, names: move all, types: s.tables.types.clone(), memory: xbe.listing.image(s.image), bytes }
+}
+
+/// All facts with all names, in the form for the engine.
+pub fn Project.program(p: Project) -> program.Program {
+    let q = p.code.program()
+    if p.named { return q }
+    put_bytes(p, mut q)
+    p.names.put_into(p.types, mut q)
+    labels.records.put_names(p, symbols_in(p, 0, std.u32.MAX.to_u64()), mut q)
+    put_types(mut q)
+    q
+}
+
+/// The part of `program` for one function: that function, those that it leads to as a thunk, and the imports. It has no function when none begins at `at`.
+/// Only the facts of these functions are read.
+pub fn Project.part(p: Project, at: u64) -> program.Program {
+    let q = program.Program { imports: p.code.imports.all() }
+    let next: Option<u64> = .Some(at)
+    while next is .Some(entry) {
+        if q.functions.any({ x => x.entry == entry }) { break }
+        let .Some(f) = p.code.functions.at(entry) else { break }
+        next = f.thunk
+        q.functions.push(move f)
+    }
+    q.sort()
+    if !p.named { p.names.put_into(p.types, mut q) }
+    q
+}
+
+/// The function that begins at an address.
+pub fn Project.function(p: Project, at: u64) -> Option<program.Function> {
+    let q = p.part(at)
+    if q.function_at(at) is .Some(i) { .Some(q.functions[i].clone()) } else { .None }
+}

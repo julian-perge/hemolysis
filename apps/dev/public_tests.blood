@@ -1,0 +1,98 @@
+namespace dev
+
+priv fn zanzibar() -> Option<regex.Matcher> { pattern_of(["zanzibar", "perge"]) ?? .None }
+
+priv fn source(folder: str) -> Copy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let root = "$folder/source".replace("\\", "/")
+    kit.files.write("$root/README.md", std.bytes.of_str("# One\n\nSee [the code](src/a.txt).\n"))?
+    kit.files.write("$root/src/a.txt", std.bytes.of_str("a\n"))?
+    kit.files.write("$root/notes/secret/day.md", std.bytes.of_str("Zanzibar said so\n"))?
+    kit.files.write("$root/notes/table.tsv", std.bytes.of_str("1\n"))?
+    let _ = git(root, ["init", "-q"])?
+    save(root)?
+    Copy {
+        root
+        folder: "$folder/copy".replace("\\", "/")
+        list: [LeftOut { path: "notes/", reason: "notes" }]
+        needed: ["notes/table.tsv"]
+        author: "julian-perge"
+        mail: "julian-perge@localhost"
+        message: "one"
+    }
+}
+
+priv fn save(root: str) needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+    let who: Vec<(str, str)> = [("GIT_AUTHOR_NAME", "Zanzibar"), ("GIT_AUTHOR_EMAIL", "z@localhost"), ("GIT_COMMITTER_NAME", "Zanzibar"), ("GIT_COMMITTER_EMAIL", "z@localhost")]
+    let _ = git(root, ["add", "--all"])?
+    let _ = git(root, ["commit", "-q", "-m", "by Zanzibar"], who)?
+}
+
+test "the copy has one commit with the files of HEAD that are not left out" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let c = source(folder.path())?
+        kit.files.write("${c.root}/src/new.txt", std.bytes.of_str("Zanzibar\n"))?
+        kit.files.write("${c.root}/src/a.txt", std.bytes.of_str("changed\n"))?
+        assert make_copy(c, zanzibar())?.is_empty()
+        assert git(c.folder, ["ls-files"])?.lines() == ["README.md", "notes/table.tsv", "src/a.txt"]
+        assert kit.files.read_text("${c.folder}/src/a.txt")? == "a\n"
+        assert git(c.folder, ["log", "--all", "--format=%an %ae %cn %ce %s"])? == "julian-perge julian-perge@localhost julian-perge julian-perge@localhost one"
+        assert (try make_copy(c, zanzibar())) == .Err(kit.problem("${c.folder} is not empty"))
+    }
+}
+
+test "a private word in a name, a text, a program or the commit leaves no copy" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let c = source(folder.path())?
+        assert make_copy(Copy { message: "for Zanzibar", ..c.clone() }, zanzibar())? == ["the commit:2: Zanzibar"]
+        assert make_copy(Copy { mail: "zanzibar@localhost", ..c.clone() }, zanzibar())? == ["the commit:1: zanzibar"]
+        for (name, bytes, line) in [
+            ("src/of-zanzibar.txt", "a\n", "the name of src/of-zanzibar.txt:1: zanzibar")
+            ("src/b.txt", "one\ntwo ZANZIBAR\n", "src/b.txt:2: ZANZIBAR")
+            ("src/c.bin", "\0\x01zanzibar\0", "src/c.bin:1: zanzibar")
+            ("src/d.bin", "z\0a\0n\0z\0i\0b\0a\0r\0", "src/d.bin, without its zeros:1: zanzibar")
+        ] {
+            kit.files.write("${c.root}/$name", std.bytes.of_str(bytes))?
+            save(c.root)?
+            assert make_copy(c, zanzibar())?.contains(line)
+            assert !kit.path.is_there(c.folder)
+            std.sys.Fs.remove("${c.root}/$name")?
+        }
+    }
+}
+
+test "the search sees a second commit, a file that is not in the commit, and what git still keeps" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let c = source(folder.path())?
+        assert make_copy(c, zanzibar())?.is_empty()
+        let blob = git(c.folder, ["hash-object", "-w", "--stdin"], [], .Some("lost"))?
+        assert search(c.folder, zanzibar())?.1 == ["unreachable blob $blob"]
+        kit.files.write("${c.folder}/extra.txt", std.bytes.of_str("x"))?
+        assert search(c.folder, zanzibar())?.1.contains("not as in the commit: ?? extra.txt")
+        save(c.folder)?
+        let found = search(c.folder, zanzibar())?.1
+        assert found.contains("2 commits, not one") && found.any({ line => line.starts_with("commit ") && line.ends_with(": Zanzibar") })
+    }
+}
+
+test "a path is found with every kind of slash, and the public name is fine" {
+    for text in ["D:/Homes/Zanzibar/x", "D:\\Homes\\Zanzibar", "\"D:\\\\Homes\\\\Zanzibar\""] {
+        assert words_in(pattern_of([literally("D:/Homes/Zanzibar")])?, "x", std.bytes.of_str(text)).len() == 1
+    }
+    assert words_in(zanzibar(), "x", std.bytes.of_str("https://github.com/julian-perge/a by julian-perge")).is_empty()
+    assert words_in(zanzibar(), "x", std.bytes.of_str("julian-perge and Perge")) == ["x:1: Perge"]
+}
+
+test "what is left out may not be named, and a link has to lead somewhere" {
+    let (kept, left) = divided(["README.md", "docs/a/b.md", "docs/c.md", "proto/x/y.py", "proto/z.tsv"], [LeftOut { path: "docs/a/", reason: "r" }, LeftOut { path: "proto/", reason: "r" }], ["proto/z.tsv"])?
+    assert kept == ["README.md", "docs/c.md", "proto/z.tsv"] && left == ["docs/a/b.md", "proto/x/y.py"]
+    let missing = gone(kept, left)
+    assert dangling(missing, "f", "see ref/docs/a/b.md.\nand `proto/x/` or proto/z.tsv, proto/").len() == 3
+    assert dead_links(kept, "docs/c.md", "[a](../README.md#x) [b](a/b.md) [c](https://x.y) [d](../proto)") == ["docs/c.md: the link to a/b.md is dead"]
+    assert (try divided(kept, [LeftOut { path: "old.md", reason: "r" }], [])) == .Err(kit.problem("old.md is gone, so its line in apps/dev/public.blood goes too"))
+}

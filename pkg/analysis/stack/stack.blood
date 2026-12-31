@@ -1,0 +1,104 @@
+namespace analysis.stack
+
+// What a function does with the stack: the references to it, and the variables that follow from them. Ported from NewFunctionStackAnalysisCmd of Ghidra, as its
+// analyzer "Stack" runs it.
+//
+// Ghidra looks again at a function without variables. Nothing is new then (`dev reference again`), so once is enough here.
+
+/// Offsets farther away are taken for mistakes.
+priv const LAST: i64 = 2048
+priv const FIRST: i64 = -65536
+
+/// Add the references to the stack to `f`, which has those of `analysis.constant.references`, and give back the variables in order of their offset. What
+/// belongs to the caller is no variable, but the parameters of a known signature. A thunk has neither references nor variables.
+pub fn analyze(s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow) -> Vec<program.Local> {
+    let .Some(i) = b.function else { return [] }
+    let g = s.program.functions[i]
+    if g.thunk is .Some(_) { return [] }
+    let u = Uses { end: first_parameter(s.env.arch, g) }
+    f.run(s, b, mut u)
+    variables_of(u, g)
+}
+
+/// Where the parameters begin that a caller puts on the stack. VariableUtilities.getBaseStackParamOffset.
+priv fn first_parameter(a: proto.Arch, g: program.Function) -> i64 {
+    let model = a.default_model
+    if g.convention is .Some(name) { let m = a.model(name); if m != proto.NONE { model = m } }
+    for e in a.models[model].input.entries { if !e.exclusive() && e.space == a.machine.stack { return e.base.to_i64() } }
+    0
+}
+
+impl analysis.values.Evaluator for Uses {
+    fn trust(e: Self) -> analysis.values.Trust { let _ = e.end; .Near }
+
+    fn known(e: Self, s: analysis.values.Scene) -> Vec<(proto.Loc, analysis.values.Value)> {
+        let _ = e.end
+        [(s.stack_pointer(), analysis.values.at_entry(s.stack_pointer()))]
+    }
+
+    fn uses(mut e: Self, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, u: analysis.values.Use) {
+        let x = b.steps[u.step]
+        if x.kind is .Terminator | .ConditionalTerminator | .JumpTerminator | .CallTerminator | .ComputedCallTerminator || !s.is_on_stack(u.place) { return }
+        let at = offset_of(u.place)
+        if operand_at(s, x.i, f, at) is .Some(n) { note(mut e, s, x, mut f, u.step, n, at) }
+    }
+
+    /// LEA makes an address and uses no memory.
+    fn after(mut e: Self, s: analysis.values.Scene, b: analysis.values.Body, mut f: analysis.values.Flow, step: u32) {
+        let x = b.steps[step]
+        if !x.i.text.starts_with("LEA ") || x.i.operands.is_empty() { return }
+        let .Some(r) = register_of(s, x.i.operands[0].handle) else { return }
+        let v = f.t.get(s, analysis.values.register(r), false, .Doubtful)
+        if s.is_on_stack(v) { note(mut e, s, x, mut f, step, 0, offset_of(v)) }
+    }
+}
+
+priv fn offset_of(v: analysis.values.Value) -> i64 { analysis.values.extend(v.offset, 4).to_i64() }
+
+/// An operand names a place on the stack.
+priv fn note(mut e: Uses, s: analysis.values.Scene, x: analysis.values.Step, mut f: analysis.values.Flow, step: u32, n: u32, at: i64) {
+    // It only gives the register back what the caller had there.
+    if x.i.text == "POP EBP" || at > LAST || at < FIRST { return }
+    let size = size_of(x.code())
+    // An operand that has a reference keeps it. To the stack it counts once more, at its old place.
+    if f.refs[step].find_index({ r => r.operand == .Some(n) }) is .Some(k) {
+        if f.refs[step][k].to is .Stack(old) { add_use(mut e, old, size) }
+        return
+    }
+    f.refs[step].push(analysis.Reference { from: x.i.addr, to: .Stack(at), operand: .Some(n), kind: kind_of(s, x, n), source: .Analysis, primary: true })
+    add_use(mut e, at, size)
+}
+
+/// The first operand whose registers and numbers together make the offset. NewFunctionStackAnalysisCmd.getStackOpIndex.
+priv fn operand_at(s: analysis.values.Scene, i: listing.Instruction, f: analysis.values.Flow, at: i64) -> Option<u32> {
+    for n in 0..i.operands.len().to_u32() {
+        let sum: i64 = 0
+        for h in i.operands[n].shown {
+            if number_of(h) is .Some(v) { sum += v.to_i64() } else {
+                let .Some(r) = register_of(s, h) else { continue }
+                let v = f.t.get(s, analysis.values.register(r), false, .Doubtful)
+                if !s.is_on_stack(v) { continue }
+                sum += offset_of(v)
+            }
+            if sum == at || sum & 0xffff == at { return .Some(n) }
+        }
+    }
+    .None
+}
+
+/// The register that an operand shows.
+priv fn register_of(s: analysis.values.Scene, h: sleigh.Hand) -> Option<proto.Loc> { if h.space == s.registers() { .Some(proto.Loc { space: h.space, offset: h.offset, size: h.size }) } else { .None } }
+/// The number that an operand shows, with its sign. One without a size is as long as an address.
+priv fn number_of(h: sleigh.Hand) -> Option<u64> { if h.space == 0 { .Some(analysis.values.extend(h.offset, if h.size == 0 { 4 } else { h.size })) } else { .None } }
+
+/// The bytes that the last load or store of an instruction moves, 0 without one. NewFunctionStackAnalysisCmd.getRefSize.
+priv fn size_of(p: sleigh.Pcode) -> u32 {
+    let k = p.ops.len()
+    while k > 0 {
+        k -= 1
+        let op = p.ops[k]
+        if op.code == num.LOAD { return p.vars[op.first].size }
+        if op.code == num.STORE { return p.vars[op.first + 2].size }
+    }
+    0
+}

@@ -1,0 +1,1 @@
+Package { name: "delink.symbol", caps: [], deps: [Dep { name: "delink" }, Dep { name: "program" }, Dep { name: "labels" }, Dep { name: "listing" }, Dep { name: "analysis" }] }

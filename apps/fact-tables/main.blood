@@ -1,0 +1,263 @@
+namespace fact_tables
+
+priv const USAGE: str = """
+    fact_tables tables FILE.xbe SYMBOLS.txt GAME OUT
+        Write what hemo finds out by itself so far into the folder OUT, in the form of ref/m0: functions, variables, instructions, references, data, strings,
+        string-refs, symbols, comments and externals (.tsv). GAME is a folder of games/. A column that nobody makes yet has a "?".
+        numbers.tsv has the rows of references.tsv again that come from a plain number, which the form of ref/m0 does not show. program.txt has all of it as
+        records for the decompiler.
+    fact_tables names FILE.xbe SYMBOLS.txt GAME PROGRAM.txt OUT.txt
+        Put the names and given facts into the records of PROGRAM.txt, in place of what it says about them. A name that only PROGRAM.txt has
+        becomes "?", except those of switches and those that are made from the address.
+    fact_tables facts FILE.xbe SYMBOLS.txt GAME PROGRAM.txt OUT.txt
+        The same with bodies, thunks, purges and flows.
+    fact_tables c FILE.xbe SYMBOLS.txt GAME OUT.c
+        Write the C of all functions, from nothing but what hemo finds out by itself, in the form of `check c`.
+    fact_tables function FILE.xbe SYMBOLS.txt GAME ADDRESS...
+        Print the rows of these functions in functions.tsv. Each is made alone, without reading the facts of all others.
+    fact_tables times FILE.xbe SYMBOLS.txt GAME
+        Make the facts new, and print how long each step takes.
+    fact_tables check OUT [names | --update]
+    fact_tables cache OUT
+        Are the facts Ghidra's, and are kept facts the same as new ones? See check.blood and cache.blood. They run in the root of the repo, have their paths
+        from the settings and write into the folder OUT. Exit status 0 says that all is right, and that the planted errors are seen.
+        "functions equal" counts the C of set own that is Ghidra's byte for byte. The number behind it also counts a function whose only difference is LAB_X here
+        for DAT_X there, when X is proven to be the handler of its own C++ exception frame: Ghidra made code there too, and the decomp's script took it away.
+        OUT/handlers.tsv has these functions and their handlers. Most functions with such a frame differ in one more way that follows from the label: the engine
+        declares what holds it as undefined1 * and not undefined *. So the last number counts a function when the engine, asked again with nothing changed but
+        DAT_X for each proven handler, gives Ghidra's C byte for byte. OUT/handlers-as-data.tsv has these. Both numbers have a least value at the top of
+        handlers.blood. A lower one is a real loss, and the check fails.
+
+    The facts about the code are kept in the cache of hemo, see HEMO_CACHE. HEMO_PROCESSORS names a folder like Ghidra/Processors, in place of the language
+    files that are built in.
+    """
+
+priv struct Unreadable { why: str }
+
+priv fn text_of(path: str) -> project.Text needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Unreadable { why: "$path: the text is not UTF-8" }, _ => ? }
+    project.Text { path: path.clone(), text }
+}
+
+priv struct Facts { sources: project.Sources, all: project.Project, processor: ir.Env }
+
+priv fn sources_of(file: str, symbols: str, game: str) -> project.Sources needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    project.Sources.read(std.sys.Fs.read(file)?, file, project.Texts {
+        symbols: text_of(symbols)?, database: text_of("$game/xbsymdb.tsv")?, library: text_of("$game/library.tsv")?, types: text_of("$game/types.tsv")?
+    }) catch { project.Failed { why } => fail Unreadable { why }, _ => ? }
+}
+priv fn processors() -> Vec<(str, Vec<u8>)> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { if std.sys.Env.var_non_empty("HEMO_PROCESSORS") is .Some(folder) { project.processors(folder)? } else { [] } }
+
+priv fn facts_of(file: str, symbols: str, game: str) -> Facts needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } { facts_with(project.Cache.here(), file, symbols, game)? }
+priv fn facts_with(cache: project.Cache, file: str, symbols: str, game: str) -> Facts needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let (sources, files) = (sources_of(file, symbols, game)?, processors()?)
+    try {
+        let all = sources.project(files, cache)?
+        Facts { sources: move sources, all: move all, processor: project.processor(files, cache)? }
+    } catch { project.Failed { why } => fail Unreadable { why } }
+}
+
+priv fn say(f: Facts) needs { std.sys.Host } {
+    let c: view project.Facts = f.all.code
+    let o: view project.Origin = f.all.origin
+    std.sys.Stdio.eprintln("${c.functions.len()} functions, ${c.instructions.len()} instructions, ${c.switches.len()} switches, ${c.references.len()} references, ${c.items.len()} pieces of data, ${if o.is_new { "new" } else { "from the cache" }}, ${if o.path.is_empty() { "not kept: ${o.why}" } else { o.path }}")
+    for x in c.whole.problems { std.sys.Stdio.eprintln("${x.step}: ${hex8(x.at)}: ${x.why}") }
+}
+
+/// Make the facts, and say how long each step takes.
+priv fn write_times(file: str, symbols: str, game: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let g = sources_of(file, symbols, game)?.given(processors()?)
+    let begin = std.sys.Clock.now()
+    let last = begin
+    let bytes = project.analyze(g, { name =>
+        let now = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("$name ${(now - last) / 1_000_000} ms")
+        last = now
+    }) catch { project.Failed { why } => fail Unreadable { why } }
+    std.sys.Stdio.eprintln("all ${(last - begin) / 1_000_000} ms, ${bytes.len()} bytes")
+}
+
+priv fn hex8(x: u64) -> str { std.text.fmt_hex_u64(x, 8) }
+
+/// The namespace of a function. In the tables, but not in the model, a thunk of an import is in the library of the import.
+priv fn space_of(p: program.Program, f: program.Function) -> str {
+    if f.within.is_empty() && f.thunk is .Some(to) {
+        let at = if p.function_at(to) is .Some(i) { p.behind(i) ?? to } else { to }
+        if p.import_at(at) is .Some(k) { return p.imports[k].library.clone() }
+    }
+    space(f.within)
+}
+
+priv fn space(within: str) -> str { if within.is_empty() { "Global" } else { within.clone() } }
+
+priv fn escaped(text: str) -> str { text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+
+priv fn source_text(s: names.Source) -> str { match s { .Default => "DEFAULT", .Analysis => "ANALYSIS", .Imported => "IMPORTED", .User => "USER_DEFINED" } }
+
+priv fn function_row(p: program.Program, address: str, source: str, f: program.Function, frame: analysis.stack.Frame) -> str {
+    let body = std.text.join(["${hex8(s.first)}-${hex8(s.last)}," for s in f.body], "")
+    let thunk = if f.thunk is .Some(to) { if p.import_at(to) is .Some(i) { external(i) } else { hex8(to) } } else { "-" }
+    let purge = match f.purge { .Some(n) => "$n", .None => "${std.i32.MAX}" }
+    let fixup = match f.fixup { .Some(name) => name.clone(), .None => "null" }
+    let convention = match f.convention { .Some(name) => name.clone(), .None => "unknown" }
+    let given = if f.returns is .Some(_) { "IMPORTED" } else { "DEFAULT" }
+    "$address\t${f.name}\t${space_of(p, f)}\t$source\t$body\t$thunk\tnoreturn=${f.no_return}\t?\tfixup=$fixup\tcc=$convention\tsigsrc=$given\tvarargs=${f.varargs}\t?\tpurge=$purge\t${frame.cell()}\t${names.prototype(f)}\t?\n"
+}
+priv fn write_function(f: Facts, address: str) needs { std.sys.Stdio } fails { std.sys.IoError, Unreadable } {
+    let at = std.num.parse_u64_radix(address.replace("0x", ""), 16) catch { std.Malformed { .. } | std.Overflow { .. } => fail Unreadable { why: "$address is no address" } }
+    let p = f.all.part(at)
+    let .Some(i) = p.function_at(at) else { fail Unreadable { why: "no function begins at $address" } }
+    let source = if f.all.names.primary_at(at) is .Some(s) { source_text(s.source) } else { "" }
+    std.sys.Stdio.write_out(function_row(p, hex8(at), source, p.functions[i], analysis.stack.frame(f.processor.arch, p, i)))?
+}
+/// Ghidra gives the imports numbers from 1 on.
+priv fn external(i: u64) -> str { "EXTERNAL:${hex8(i + 1)}" }
+
+/// The instructions as rows, from position `first` to `end`.
+priv fn instruction_rows(f: Facts, memory: listing.Image, flows: Vec<(u64, program.Flow)>, first: u64, end: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let env: view ir.Env = f.processor
+    let d = listing.Decoder.of(env)
+    for i in first..end {
+        let x = f.all.code.instructions.row(i)
+        let at = x.at.to_u64()
+        let n = program.position(flows.len(), at) { k => flows[k].0 }
+        let text = if (try d.at(env.code[0], memory, at)) is .Ok(y) { y.text.clone() } else { "" }
+        out.push_hex(at, 8, .Lower)
+        out.push_str("\t${x.length}\t$text\t${if n < flows.len() && flows[n].0 == at { "CALL_RETURN" } else { "NONE" }}\tft=.\tlen=.\n")
+    }
+    out
+}
+
+/// The data of the program, as the step that finds it leaves it.
+priv fn found(f: Facts, memory: listing.Image) -> analysis.data.Found {
+    let items = f.all.items()
+    analysis.data.Found { sheet: analysis.data.Sheet.of(memory, items), items: move items }
+}
+
+priv fn write_tables(f: Facts, out: str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = f.all.program()
+    let memory = xbe.listing.image(f.sources.image)
+    let (functions, variables, symbols, comments) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in 0..p.functions.len() {
+        let x = p.functions[i]
+        if f.all.names.primary_at(x.entry) is .Some(s) { functions.push_str(function_row(p, hex8(x.entry), source_text(s.source), x, analysis.stack.frame(f.processor.arch, p, i))) }
+        for row in f.all.types.variables(x) { variables.push_str(row) }
+        for c in x.comments { comments.push_str("${hex8(c.at)}\tPLATE\t${escaped(c.text)}\n") }
+    }
+    for s in f.all.names.symbols {
+        let function = s.kind == .Function
+        let within = if function && p.function_at(s.at.to_u64()) is .Some(i) { space_of(p, p.functions[i]) } else { space(s.within) }
+        symbols.push_str("${hex8(s.at.to_u64())}\t${s.name}\t$within\t${if function { "Function" } else { "Label" }}\t${source_text(s.source)}\t${if s.primary { "primary" } else { "-" }}\t${if s.entry { "entry" } else { "-" }}\n")
+    }
+    // A call with a prototype of its own has a label in a namespace below its function.
+    for x in p.functions { for c in x.calls {
+        let within = if x.within.is_empty() { "${x.name}::override" } else { "${x.within}::${x.name}::override" }
+        symbols.push_str("${hex8(c.0)}\t${names.call_label(c.0.to_u32(), c.1)}\t$within\tLabel\tUSER_DEFINED\tprimary\t-\n")
+    } }
+    let externals = std.bytes.Bytes.new()
+    for i in 0..p.imports.len() {
+        let x = p.imports[i]
+        if x.name.is_empty() { continue }
+        if x.function { functions.push_str(function_row(p, external(i), "IMPORTED", program.Function { entry: 0, name: x.name.clone(), within: x.library.clone(), body: [] }, analysis.stack.frame_of_import(f.processor.arch))) }
+        symbols.push_str("${external(i)}\t${x.name}\t${x.library}\t${if x.function { "Function" } else { "Label" }}\tIMPORTED\tprimary\t-\n")
+        externals.push_str("${x.library}\t${x.name}\t?\t${external(i)}\t${x.function}\tIMPORTED\n")
+    }
+    let (instructions, n) = (std.bytes.Bytes.new(), f.all.code.instructions.len())
+    for part in std.tasks.par_map([k * SHARE for k in 0..n / SHARE + 1], { from => instruction_rows(f, memory, p.flows, from, std.num.min(from + SHARE, n)) }) { instructions.push_bytes(part) }
+    let (references, numbers) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let all = f.all.code.references.all()
+    for r in all {
+        r.push_row(mut references)
+        if r.source is .Number { r.push_row(mut numbers) }
+    }
+    let data = found(f, memory)
+    let (items, texts, uses) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in data.items { items.push_str("${hex8(i.at)}\t${i.size}\t${i.path(f.sources.image)}\n") }
+    for x in f.all.code.strings.all() { texts.push_str("${hex8(x.at)}\t${x.size}\t${x.ty}\t${escaped(std.text.from_utf8_lossy(x.text ?? []))}\n") }
+    for u in data.sheet.text_uses(all, p.functions) { uses.push_str("${std.text.fmt_hex_u64_upper(u.function, 8)}\t${std.text.fmt_hex_u64_upper(u.at, 8)}\t${escaped(u.text)}\n") }
+    std.sys.Fs.make_dir_all(out)?
+    let files: Vec<(str, std.bytes.Bytes)> = [
+        ("functions", move functions), ("variables", move variables), ("symbols", move symbols), ("comments", move comments), ("externals", move externals), ("instructions", move instructions)
+        ("references", move references), ("numbers", move numbers), ("data", move items), ("strings", move texts), ("string-refs", move uses)
+    ]
+    for x in files { std.sys.Fs.write("$out/${x.0}.tsv", std.slice.to_vec(x.1.view_of()))? }
+    std.sys.Fs.write("$out/program.txt", program.write(p).into_vec())?
+}
+/// How many instructions one thread takes at once.
+priv const SHARE: u64 = 20_000
+
+priv fn records(path: str) -> program.Program needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    program.read(std.sys.Fs.read(path)?) catch { program.Bad { line, why } => fail Unreadable { why: "$path:$line: $why" }, _ => ? }
+}
+
+/// Take every name away for which `stays` does not say yes.
+priv fn forget_names(mut q: program.Program, stays: str -> bool) {
+    for d in mut q.data { if d.named_by == .Symbol && !stays(d.within) { d.name = "?"; d.within = "" } }
+    for l in mut q.labels { if !stays(l.within) && !l.name.ends_with(hex8(l.at)) { l.name = "?"; l.within = "" } }
+}
+
+priv fn write_names(f: Facts, facts: str, out: str) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let q = records(facts)?
+    forget_names(mut q) { within => within.starts_with("switchD_") }
+    for x in mut q.functions { if f.all.code.functions.at(x.entry) is .Some(own) { x.thunk = own.thunk } }
+    f.sources.names.put_into(f.all.types, mut q)
+    std.sys.Fs.write(out, program.write(q).into_vec())?
+}
+
+priv fn write_facts(f: Facts, facts: str, out: str) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let q = records(facts)?
+    let p = f.all.program()
+    forget_names(mut q) { _ => false }
+    for x in mut q.functions {
+        let .Some(i) = p.function_at(x.entry) else { continue }
+        x.thunk = p.functions[i].thunk
+        x.body = p.functions[i].body.clone()
+        x.purge = p.functions[i].purge
+    }
+    for x in mut q.imports { if p.import_at(x.at) is .Some(i) { x.function = p.imports[i].function } }
+    f.all.names.put_into(f.all.types, mut q)
+    // What it says about code that no function of ours has stays.
+    q.flows.retain { w => f.all.code.owner(w.0) is .None }
+    for w in p.flows { if f.all.code.owner(w.0) is .Some(_) { q.flows.push(w) } }
+    // Only the names that somebody or an analysis gave are ours here. The others follow from references.
+    p.places.retain { x => labels.Facts.given(f.all, x.0) is .Some(_) }
+    let named: Set<u64> = Set.new()
+    for x in p.places { let _ = named.insert(x.0) }
+    q.places.retain { x => !named.contains(x.0) }
+    // Ghidra makes such a name from the address when nobody names a place.
+    for x in mut q.places { if f.all.code.owner(x.0) is .Some(_) { x.1 = "LAB_${hex8(x.0)}" } }
+    for x in p.places { q.places.push(x.clone()) }
+    q.sort()
+    std.sys.Fs.write(out, program.write(q).into_vec())?
+}
+
+priv fn work(a: Vec<str>) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    if a[0] == "times" { write_times(a[1], a[2], a[3])?; return true }
+    let f = facts_of(a[1], a[2], a[3])?
+    say(f)
+    match a[0] {
+        "function" => for address in a[4..] { write_function(f, address)? },
+        "tables" => write_tables(f, a[4])?,
+        "names" => write_names(f, a[4], a[5])?,
+        "c" => std.sys.Fs.write(a[4], texts(c_of(f.processor, f.sources.image, f.all.program(), [f.all.code.functions.address(i) for i in 0..f.all.code.functions.len()]) catch { kit.Problem { why } => fail Unreadable { why } }).into_vec())?,
+        _ => write_facts(f, a[4], a[5])?,
+    }
+    f.all.code.whole.problems.is_empty()
+}
+
+/// The whole program for the words of a command line.
+pub fn answer(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, kit.run.Together } {
+    if a.len() > 1 && (a[0] == "check" || a[0] == "cache") {
+        let part: Option<Part> = if a.len() == 2 { .Some(.All) } else { if a.len() == 3 && a[0] == "check" { match a[2] { "names" => .Some(.Names), "--update" => .Some(.Update), _ => .None } } else { .None } }
+        if part is .Some(p) { return kit.finish("fact_tables", if a[0] == "check" { try check_all(a[1], p) } else { try check_cache(a[1]) }) }
+    }
+    let (least, most): (u64, u64) = if a.is_empty() { (1, 0) } else { match a[0] { "tables" => (5, 5), "names" => (6, 6), "facts" => (6, 6), "c" => (5, 5), "function" => (5, std.u64.MAX), "times" => (4, 4), _ => (1, 0) } }
+    if a.len() < least || a.len() > most { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try { if work(a)? { 0 } else { 1 } } catch {
+        Unreadable { why } => { std.sys.Stdio.eprintln(why); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); 2 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, kit.run.Together.Live } { answer(std.os.args()) } }

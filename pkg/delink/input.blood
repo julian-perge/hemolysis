@@ -1,0 +1,91 @@
+namespace delink
+
+// What the delinker has to know about a program, for the table of relocations (`delink.reloc`) and for the table of symbols.
+//
+// Every list is in order of address. After filling a list in another order, call `Input.sort`.
+
+pub struct Input {
+    pub memory: listing.Image
+    pub instructions: Vec<Instruction> = []
+    /// Only those with a body. The functions of a library that the program imports are not here.
+    pub functions: Vec<Function> = []
+    /// All references, also those that lead to the stack or out of the program.
+    pub references: Vec<analysis.Reference> = []
+    pub data: Vec<Data> = []
+    pub labels: Vec<Label> = []
+}
+
+@derive(Copy)
+pub struct Instruction { pub at: u64, pub length: u32 }
+
+/// `within` is the path of its namespace, or "" for the global one.
+pub struct Function { pub entry: u64, pub name: str, pub within: str = "", pub body: Vec<program.Span> }
+
+/// A name that a person, a library or an analysis gave. An address can have several, one of which is primary. The names of functions are not here.
+pub struct Label { pub at: u64, pub name: str, pub within: str = "", pub primary: bool = true }
+
+pub struct Data { pub at: u64, pub size: u32, pub ty: Type }
+
+pub enum Type {
+    Pointer
+    /// Elements of the same size, which fill the data.
+    Array { count: u32, of: Box<Type> }
+    Struct { name: str, fields: Vec<Field> }
+    /// Anything without a pointer in it, such as `dword` or `string`.
+    Plain { name: str }
+}
+pub struct Field { pub name: str, pub offset: u32, pub size: u32, pub ty: Type }
+
+pub fn Input.sort(mut p: Input) {
+    p.instructions.sort_by { a, b => a.at.cmp(b.at) }
+    p.functions.sort_by { a, b => a.entry.cmp(b.entry) }
+    p.references.sort_by { a, b => a.from.cmp(b.from) }
+    p.data.sort_by { a, b => a.at.cmp(b.at) }
+    p.labels.sort_by { a, b => a.at.cmp(b.at) }
+}
+
+/// The start of the instruction or the data that holds an address, if one does.
+pub fn Input.unit_at(p: Input, at: u64) -> Option<u64> {
+    let i = program.position(p.instructions.len(), at + 1) { k => p.instructions[k].at }
+    if i > 0 && at - p.instructions[i - 1].at < p.instructions[i - 1].length.to_u64() { return .Some(p.instructions[i - 1].at) }
+    if p.data_at(at) is .Some(k) { .Some(p.data[k].at) } else { .None }
+}
+
+/// The position of the data that holds an address in `data`, if any does.
+pub fn Input.data_at(p: Input, at: u64) -> Option<u64> {
+    let k = program.position(p.data.len(), at + 1) { k => p.data[k].at }
+    if k > 0 && at - p.data[k - 1].at < p.data[k - 1].size.to_u64() { .Some(k - 1) } else { .None }
+}
+
+/// The position of the function that begins at an address in `functions`, if any does.
+pub fn Input.function_at(p: Input, entry: u64) -> Option<u64> {
+    let i = program.position(p.functions.len(), entry) { k => p.functions[k].entry }
+    if i < p.functions.len() && p.functions[i].entry == entry { .Some(i) } else { .None }
+}
+
+/// The positions of the labels at an address in `labels`: the first, and the one behind the last.
+pub fn Input.labels_at(p: Input, at: u64) -> (u64, u64) {
+    let first = program.position(p.labels.len(), at) { k => p.labels[k].at }
+    let end = first
+    while end < p.labels.len() && p.labels[end].at == at { end += 1 }
+    (first, end)
+}
+
+/// The positions of the references from an address in `references`: the first, and the one behind the last.
+pub fn Input.references_from(p: Input, at: u64) -> (u64, u64) {
+    let first = program.position(p.references.len(), at) { k => p.references[k].from }
+    let end = first
+    while end < p.references.len() && p.references[end].from == at { end += 1 }
+    (first, end)
+}
+
+/// Every address that has a symbol, in order: functions, labels, and the targets of references, which Ghidra names after their address.
+pub fn Input.symbols(p: Input) -> Vec<u64> {
+    let all = [f.entry for f in p.functions]
+    for l in p.labels { all.push(l.at) }
+    for r in p.references { if r.to is .Memory(at) { all.push(at) } }
+    all.sort()
+    let out: Vec<u64> = []
+    for at in all { if out.is_empty() || out[out.len() - 1] != at { out.push(at) } }
+    move out
+}

@@ -1,0 +1,271 @@
+namespace check
+
+priv const SHOWN: u64 = 20
+
+pub struct Outcome { pub code: u8, pub text: str }
+
+priv struct Request {
+    words: Vec<str> = []
+    columns: Option<str> = .None
+    wheres: Vec<str> = []
+    rows: Rows = Rows.All
+    set: str = "own"
+    update: bool = false
+    reference: str
+    differences: Option<str> = .None
+}
+
+pub fn help() -> str {
+    let out: str = """
+        check compares facts that hemo wrote with the reference in ref/m0. It never makes facts itself.
+
+          check table NAME FILE [options]    FILE has the format of the reference file of this table
+          check c FOLDER_OR_FILE [options]   the C of all functions
+          check list [options]               count docs/differences.tsv by table, set and reason, and check every row of it
+
+        Options of table:
+          --columns A,B          compare only these columns behind the key. A row that only one side has still counts
+          --rows inside          compare only rows whose address lies in a body of the reference's functions.tsv.
+                                 "outside" takes the others, also those without an address, and "all" is the default
+          --where COLUMN=VALUE   compare only rows that have this value on either side. May be repeated, then all must hold.
+                                 VALUE is the whole cell, as in --where noreturn=noreturn=true
+                                 For records of one kind: check table program FILE --where kind=own
+        Options of table and c:
+          --set NAME             the set of facts that the run uses (default: own). Only listed rows of this set count
+          --update               bring docs/differences.tsv in line with this run. New and changed rows get no reason, and
+                                 the next run fails until each has one
+        Options of all:
+          --reference FOLDER     default: $$HEMO_REF/m0
+          --differences FILE     default: docs/differences.tsv in this folder or the nearest one above it
+
+        The C is a folder with one file ADDRESS.c for each function, or one file with an answer for each function, which is
+        easier to make: a line "=== ADDRESS LENGTH", LENGTH bytes of C and a line feed. Or "=== ADDRESS failed WHY".
+        An address has 8 hex digits in small letters. The order of rows and answers does not count.
+        A second answer for a function counts as different, also when both are right. Its row in the list names every answer.
+
+        Exit codes: 0 all is equal or listed with a reason, 1 something is not, 2 wrong request, 3 broken input.
+
+        docs/differences.tsv has one row for each difference. Long values stand there as a hash (SHA-256, 16 digits, and the
+        length). A key of several columns has "|" between them, and so has a row that only one side has.
+        The order of its rows does not matter, and --update sorts them.
+        A listed row that is equal now or differs in another way fails the run.
+
+        Reasons:
+        """
+    for r in REASONS { out.push("\n  ${r.0}\n      ${r.1}") }
+    out.push("\n\nTables, with the file in ref/m0, and the key in front of the bar:\n")
+    for l in layouts() {
+        out.push("  ${l.name} (${l.file}): ${std.text.join(l.columns.slice(0, l.key), " ")} | ${std.text.join(l.columns.slice(l.key, l.columns.len()), " ")}\n")
+    }
+    out
+}
+
+priv fn parse_request(args: Vec<str>, reference: str) -> Request fails { Stop } {
+    let q = Request { reference: reference.clone() }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if !a.starts_with("--") {
+            q.words.push(a.clone())
+            continue
+        }
+        if a == "--update" {
+            q.update = true
+            continue
+        }
+        let known: Vec<str> = ["--columns", "--where", "--rows", "--set", "--reference", "--differences"]
+        if !known.contains(a) { fail wrong("there is no option $a. See check --help") }
+        if i == args.len() { fail wrong("$a needs a value") }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--columns" => q.columns = .Some(v),
+            "--where" => q.wheres.push(v),
+            "--set" => q.set = v,
+            "--reference" => q.reference = v,
+            "--differences" => q.differences = .Some(v),
+            _ => q.rows = match v {
+                "all" => Rows.All,
+                "inside" => Rows.Inside,
+                "outside" => Rows.Outside,
+                _ => fail wrong("--rows is inside, outside or all, not $v"),
+            },
+        }
+    }
+    if q.set.is_empty() || q.set.contains("\t") { fail wrong("--set needs a name") }
+    q
+}
+
+priv fn list_path(q: Request) -> str needs { std.sys.Fs } fails { Stop } {
+    if q.differences is .Some(p) { return p.clone() }
+    let path: str = "docs/differences.tsv"
+    for _ in 0..12 {
+        if std.sys.Fs.exists(path) ?? false { return path }
+        path = "../$path"
+    }
+    fail wrong("there is no docs/differences.tsv in this folder or above it")
+}
+
+priv fn read_list(path: str) -> Vec<Listed> needs { std.sys.Fs } fails { Stop } {
+    let data = read_file(path)?
+    let text = std.text.from_utf8(data) catch { _ => fail Stop { code: 3, why: "$path is not UTF-8" } }
+    parse_list(path, text)?
+}
+
+priv fn scope_of(q: Request, l: Layout) -> Scope needs { std.sys.Fs } fails { Stop } {
+    let s = Scope { rows: q.rows, bodies: [], conditions: [], columns: [] }
+    if q.rows != Rows.All {
+        if l.address is .None { fail wrong("--rows does not work with ${l.name}: its rows have no address") }
+        let path = "${q.reference}/functions.tsv"
+        s.bodies = bodies_of(Table.parse(layout_of("functions")?, path, read_file(path)?)?)?
+    }
+    for w in q.wheres {
+        let at = w.find("=") catch { _ => fail wrong("--where needs COLUMN=VALUE, not $w") }
+        s.conditions.push(Condition { column: l.column(w[0..at])?, value: std.bytes.of_str(w[at + 1..w.len()]) })
+    }
+    if q.columns is .Some(names) {
+        for name in names.split(",") {
+            let c = l.column(name)?
+            if c < l.key { fail wrong("$name is part of the key of ${l.name}, so it is always compared") }
+            s.columns.push(c)
+        }
+    } else {
+        for c in l.key..l.columns.len() { s.columns.push(c) }
+    }
+    s
+}
+
+priv fn push_rows(mut out: str, n: u64, row: (mut str, u64) -> ()) {
+    for i in 0..std.num.min(n, SHOWN) { row(mut out, i) }
+    if n > SHOWN { out.push("  and ${n - SHOWN} more\n") }
+}
+
+/// The report of a run and its exit code.
+priv fn report(title: str, table: str, c: Comparison, a: [u8], b: [u8], list: Vec<Listed>, v: Verdict) -> Outcome {
+    let n = c.counts
+    let out = "$title: ${n.rows} rows, ${n.equal} equal, ${n.lost} lost, ${n.extra} extra, ${n.changed} changed. ${c.found.len()} differences, ${v.listed} listed\n"
+    push_rows(mut out, v.unlisted.len()) { mut o, i =>
+        let f = c.found[v.unlisted[i]]
+        let (x, y) = (a[f.a.start..f.a.end], b[f.b.start..f.b.end])
+        let whole: Vec<str> = ["lost", "extra", "failed", "doubled"]
+        let from = if whole.contains(f.what) { 0 } else { before_difference(x, y) }
+        o.push("not listed: $table/${f.key} ${f.what}\n")
+        o.push("  reference: ${if f.what == "extra" { "nothing" } else { excerpt(x, from) }}\n")
+        o.push("  ours:      ${if f.what == "lost" { "nothing" } else { if y.is_empty() { f.ours.clone() } else { excerpt(y, from) } }}\n")
+    }
+    push_rows(mut out, v.equal_now.len()) { mut o, i =>
+        let d = list[v.equal_now[i]]
+        o.push("listed, but equal now: ${d.name()} (line ${d.line})\n")
+    }
+    push_rows(mut out, v.moved.len()) { mut o, i =>
+        let d = list[v.moved[i]]
+        o.push("listed, but differs in another way now: ${d.name()} (line ${d.line})\n  the list has: '${d.reference}' and ours '${d.ours}'\n")
+        for f in c.found { if f.key == d.key { o.push("  now ${f.what}: '${f.reference}' and ours '${f.ours}'\n") } }
+    }
+    push_rows(mut out, v.faults.len()) { mut o, i =>
+        let d = list[v.faults[i].0]
+        o.push("listed, but ${v.faults[i].1}: ${d.name()} (line ${d.line})\n")
+    }
+    if !v.passes() {
+        out.push("NOT EQUAL: ${v.unlisted.len()} not listed, ${v.equal_now.len()} listed but equal now, ${v.moved.len()} listed but different in another way, ${v.faults.len()} without a good reason\n")
+        return Outcome { code: 1, text: out }
+    }
+    Outcome { code: 0, text: out }
+}
+
+/// Write the list next to its place first, so that a stopped run leaves the old one.
+priv fn write_list(path: str, rows: Vec<Listed>) needs { std.sys.Fs } fails { Stop } {
+    try {
+        std.sys.write_text("$path.new", list_text(rows))?
+        std.sys.Fs.rename("$path.new", path)?
+    } catch { std.sys.IoError { kind, .. } => fail wrong("$path: ${kind.message()}") }
+}
+
+priv fn finish(q: Request, title: str, table: str, c: Comparison, a: [u8], b: [u8], path: str, list: Vec<Listed>, v: Verdict) -> Outcome
+    needs { std.sys.Fs } fails { Stop } {
+    let done = report(title, table, c, a, b, list, v)
+    if q.update {
+        write_list(path, updated(table, q.set, c.found, list, v))?
+        done.text.push("$path is updated. Run check list to see the rows that need a reason\n")
+    }
+    done
+}
+
+priv fn run_table(q: Request) -> Outcome needs { std.sys.Fs } fails { Stop } {
+    if q.words.len() != 3 { fail wrong("check table needs NAME and FILE. See check --help") }
+    let l = layout_of(q.words[1])?
+    let s = scope_of(q, l)?
+    let path = list_path(q)?
+    let list = read_list(path)?
+    let reference_path = "${q.reference}/${l.file}"
+    let reference = Table.parse(l, reference_path, read_file(reference_path)?)?
+    let ours = Table.parse(l, q.words[2], read_file(q.words[2])?)?
+    let c = compare_tables(l, reference, ours, s)?
+    if c.counts.rows + c.counts.extra == 0 { fail wrong("no row of ${l.name} is in the part to compare, on either side") }
+    let v = judge(l.name, q.set, c.found, list, { f, d => s.is_same(l, f, d) }, { d => s.has_listed(l, reference, d)? })?
+    let title = "${l.name}, set ${q.set}"
+    if q.rows == Rows.Inside { title.push(", rows inside functions") }
+    if q.rows == Rows.Outside { title.push(", rows outside functions") }
+    for w in q.wheres { title.push(", $w") }
+    if q.columns is .Some(names) { title.push(", columns $names") }
+    finish(q, title, l.name, c, reference.data, ours.data, path, list, v)?
+}
+
+priv fn run_c(q: Request) -> Outcome needs { std.sys.Fs } fails { Stop } {
+    if q.words.len() != 2 { fail wrong("check c needs one folder or file. See check --help") }
+    if q.columns is .Some(_) || !q.wheres.is_empty() || q.rows != Rows.All { fail wrong("check c always compares all functions") }
+    let path = list_path(q)?
+    let list = read_list(path)?
+    let reference = read_texts("${q.reference}/c")?
+    let ours = read_texts(q.words[1])?
+    let c = compare_texts(reference, ours)
+    let v = judge("c", q.set, c.found, list, { f, d => f.reference == d.reference && f.ours == d.ours }, { _ => true })
+    finish(q, "c, set ${q.set}", "c", c, reference.data, ours.data, path, list, v)?
+}
+
+priv fn run_list(q: Request) -> Outcome needs { std.sys.Fs } fails { Stop } {
+    if q.words.len() != 1 { fail wrong("check list takes no names. See check --help") }
+    let path = list_path(q)?
+    let list = read_list(path)?
+    let counts: Map<str, u64> = Map.new()
+    let faults: Vec<(u64, str)> = []
+    let places = places_of(list)
+    for i in 0..list.len() {
+        let reason = if list[i].reason.starts_with("follows:") { "follows" } else { list[i].reason.clone() }
+        let name = "${list[i].table}\t${list[i].set}\t${if reason.is_empty() { "(none)" } else { reason }}"
+        let n = counts.lookup(name) ?? 0
+        counts.insert(name, n + 1)
+        if reason_fault(list, places, i) is .Some(why) { faults.push((i, why)) }
+    }
+    let names = counts.keys()
+    names.sort()
+    let out: str = "$path: ${list.len()} rows, ${faults.len()} without a good reason\n"
+    for name in names { out.push("$name\t${counts.lookup(name) ?? 0}\n") }
+    push_rows(mut out, faults.len()) { mut o, i =>
+        let d = list[faults[i].0]
+        o.push("${faults[i].1}: ${d.name()} (line ${d.line})\n")
+    }
+    Outcome { code: if faults.is_empty() { 0 } else { 1 }, text: out }
+}
+
+/// One run with the arguments of the command line. `reference` is the default of --reference.
+pub fn run(args: Vec<str>, reference: str) -> Outcome needs { std.sys.Fs } {
+    if args.contains("--help") || args.contains("-h") { return Outcome { code: 0, text: help() } }
+    try {
+        let q = parse_request(args, reference)?
+        match if q.words.is_empty() { "" } else { q.words[0] } {
+            "table" => run_table(q)?,
+            "c" => run_c(q)?,
+            "list" => run_list(q)?,
+            _ => fail wrong("say check table, check c or check list. See check --help"),
+        }
+    } catch { Stop { code, why } => Outcome { code, text: "${if code == 2 { "wrong request" } else { "broken input" }}: $why\n" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let ref_folder = settings.here().reference.value
+    let done = run(std.os.args(), "$ref_folder/m0")
+    std.sys.Stdio.write_out(done.text) catch { std.sys.IoError { .. } => return 3 }
+    done.code
+}
