@@ -8,8 +8,11 @@ priv const PUBLIC_NAME: str = "julian-perge"
 
 priv const PUBLIC_MAIL: str = "julian-perge@users.noreply.github.com"
 
-/// These may stand in a public text, although a private word is a part of them or the same.
-priv const FINE: [str; 2] = [PUBLIC_NAME, PUBLIC_MAIL]
+/// GitHub writes this as the author of a merge that is made on its website or with gh. The name alone is private, as before.
+priv const GITHUB_AUTHOR: str = "julianthekalamari <3217992+julian-perge@users.noreply.github.com>"
+
+/// These may stand in a public text, although a private word is a part of them or the same. Without capital letters.
+priv const FINE: [str; 3] = [PUBLIC_NAME, PUBLIC_MAIL, GITHUB_AUTHOR]
 
 priv fn pattern_of(words: Vec<str>) -> Option<regex.Matcher> fails { kit.Problem } {
     if words.is_empty() { fail kit.problem("there is no private word to search for") }

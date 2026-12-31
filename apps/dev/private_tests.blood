@@ -247,3 +247,15 @@ test "a path is found with every kind of slash, and the public name and address 
     let public = pattern_of([literally(PUBLIC_NAME), literally(PUBLIC_MAIL)])?
     assert words_in(public, "x", std.bytes.of_str("$PUBLIC_NAME <$PUBLIC_MAIL>")).is_empty()
 }
+
+test "the author that GitHub writes is fine, but no part of it with something else" {
+    let name = GITHUB_AUTHOR.split(" ")[0].clone()
+    let words = pattern_of([name[3..9].clone(), literally(name), "[0-9]+\\+julian-perge@users"])?
+    for author in [GITHUB_AUTHOR.clone(), std.text.ascii_upper_str(GITHUB_AUTHOR)] {
+        assert words_in(words, "x", std.bytes.of_str("author $author 1735650000 -0500")).is_empty()
+        assert words_in(words, "x", std.bytes.of_str("$author and $name")) == ["x:1: $name"]
+    }
+    for text in [name.clone(), "$name <someone@localhost>", GITHUB_AUTHOR.replace("github.com", "localhost")] {
+        assert words_in(words, "x", std.bytes.of_str(text)).contains("x:1: $name")
+    }
+}
