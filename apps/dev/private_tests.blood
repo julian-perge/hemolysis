@@ -28,15 +28,17 @@ priv fn cloned(folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     kit.files.write("$root/a.txt", std.bytes.of_str("a\n"))?
     let _ = by_someone(root, ["init", "-q", "-b", "main"])?
     let _ = committed(root, "one")?
-    let _ = by_someone(root, ["init", "-q", "--bare", "../bare"])?
     let _ = by_someone(root, ["remote", "add", "origin", "../bare"])?
-    let _ = by_someone(root, ["push", "-q", "origin", "main"])?
+    let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
+    by_someone(root, ["tag", "on-remote"])?
     root
 }
 
-priv fn found_in(root: str, id: str, name: str = "refs/heads/main", url: str = "../bare") -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
-    let updates: Vec<Update> = [Update { id: id.clone(), name: name.clone() }]
-    words_in_push(root, zanzibar(), updates, added(root, url, updates)?)?
+/// What a push finds when the remote has the first commit, or `old`.
+priv fn found_in(root: str, id: str, name: str = "refs/heads/main", old: str = "") -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let there = if old == "" { by_someone(root, ["rev-parse", "on-remote"])? } else { old.clone() }
+    let updates: Vec<Update> = [Update { id: id.clone(), name: name.clone(), old: there }]
+    words_in_push(root, zanzibar(), updates, added(root, updates)?)?
 }
 
 test "a private word in a name, a text, a program or the commit is found" {
@@ -149,20 +151,19 @@ test "a tag and the name of a branch are searched, also when the remote has the 
     }
 }
 
-test "only what the address has now is not searched again, whatever the tracking refs say" {
+test "only what the remote says it has is not searched again, whatever the tracking refs say" {
     provide { std.sys.Host } {
         let folder = std.r#test.TempDir.with_prefix("dev")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = cloned(folder.path())?
         let old = committed(root, "Zanzibar")?
         let new = committed(root, "clean")?
-        let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", old.clone()])?
+        let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", new.clone()])?
         assert found_in(root, new)? == ["commit ${old[..8]}:6: Zanzibar"]
-        let _ = by_someone(root, ["init", "-q", "--bare", "../another"])?
-        let _ = by_someone(root, ["push", "-q", "../another", "$old:refs/heads/main"])?
-        assert found_in(root, new, "refs/heads/main", "../another")?.is_empty()
-        assert found_in(root, new)? == ["commit ${old[..8]}:6: Zanzibar"]
-        assert (try found_in(root, new, "refs/heads/main", "../nowhere")) is .Err(_)
+        assert found_in(root, new, "refs/heads/main", old)?.is_empty()
+        for unknown in ["0000000000000000000000000000000000000000", "c9ec1ff0000000000000000000000000000000aa"] {
+            assert found_in(root, new, "refs/heads/main", unknown)? == ["commit ${old[..8]}:6: Zanzibar"]
+        }
     }
 }
 
@@ -182,7 +183,7 @@ test "a commit that a graft hides is searched" {
 test "a ref that goes adds nothing, and a line that git does not write is refused" {
     let (zeros, id) = ("0000000000000000000000000000000000000000", "c9ec1ff0000000000000000000000000000000aa")
     let found = updates_of("(delete) $zeros refs/heads/old $id\nHEAD@{1 day ago} $id refs/heads/new $zeros\n")?
-    assert found.len() == 1 && found[0].id == id && found[0].name == "refs/heads/new"
+    assert found.len() == 1 && found[0].id == id && found[0].name == "refs/heads/new" && found[0].old == zeros
     assert (try updates_of("refs/heads/main $id\n")) is .Err(_)
 }
 

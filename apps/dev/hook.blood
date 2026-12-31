@@ -18,7 +18,7 @@ priv fn hook_text() -> str {
     cd "$$shared/.." || exit 1
     export GIT_DIR="$$shared"
     unset GIT_WORK_TREE
-    exec "$$dev" private push "$$1" "$$2"
+    exec "$$dev" private push
 
     """
 }
