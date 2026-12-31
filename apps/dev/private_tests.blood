@@ -2,7 +2,7 @@ namespace dev
 
 priv fn zanzibar() -> Option<regex.Matcher> { pattern_of(["zanzibar", "perge"]) ?? .None }
 
-priv fn by_someone(root: str, words: Vec<str>, other: Vec<(str, str)> = []) -> str needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
+priv fn by_someone(root: str, words: Vec<str>, other: Vec<(str, str)> = [], stdin: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Process } fails { kit.Problem } {
     let all: Vec<str> = ["git", "-C", root.clone()]
     all.append_cloned(words)
     let env: Vec<(str, str)> = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]
@@ -10,7 +10,7 @@ priv fn by_someone(root: str, words: Vec<str>, other: Vec<(str, str)> = []) -> s
         if !other.any({ pair => pair.0 == name }) { env.push((name.clone(), "someone@localhost")) }
     }
     env.append_cloned(other)
-    let done = kit.run.Start { words: all, env }.output()?
+    let done = kit.run.Start { words: all, env, stdin: stdin.clone() }.output()?
     if !(done.status is .Code(0)) { fail kit.problem("${std.text.join(words, " ")}: ${done.stderr}") }
     done.stdout.trim()
 }
@@ -22,19 +22,20 @@ priv fn committed(root: str, message: str, other: Vec<(str, str)> = []) -> str n
     by_someone(root, ["rev-parse", "HEAD"])?
 }
 
-/// A repo whose remote has its one commit.
+/// A repo whose remote at "../bare" has its one commit.
 priv fn cloned(folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
     let root = "$folder/clone".replace("\\", "/")
     kit.files.write("$root/a.txt", std.bytes.of_str("a\n"))?
     let _ = by_someone(root, ["init", "-q", "-b", "main"])?
     let _ = committed(root, "one")?
+    let _ = by_someone(root, ["remote", "add", "origin", "../bare"])?
     let _ = by_someone(root, ["update-ref", "refs/remotes/origin/main", "HEAD"])?
     root
 }
 
-priv fn found_in(root: str, id: str, name: str = "refs/heads/main", remote: str = "origin") -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+priv fn found_in(root: str, id: str, name: str = "refs/heads/main", remote: str = "origin", url: str = "../bare") -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
     let updates: Vec<Update> = [Update { id: id.clone(), name: name.clone() }]
-    words_in_push(root, zanzibar(), updates, added(root, remote, "../bare", updates)?)?
+    words_in_push(root, zanzibar(), updates, added(root, remote, url, updates)?)?
 }
 
 test "a private word in a name, a text, a program or the commit is found" {
@@ -50,7 +51,7 @@ test "a private word in a name, a text, a program or the commit is found" {
         ] {
             kit.files.write("$root/$name", std.bytes.of_str(bytes))?
             let id = committed(root, "two")?
-            assert found_in(root, id)?.contains(place.replace("COMMIT", "commit ${id[..8]}"))
+            assert found_in(root, id)? == [place.replace("COMMIT", "commit ${id[..8]}")]
             std.sys.Fs.remove("$root/$name")?
             let later = committed(root, "three")?
             assert found_in(root, later)? == found_in(root, id)?
@@ -90,6 +91,21 @@ test "a new name for a file that the remote has is found, in a merge too" {
     }
 }
 
+test "the name of a folder is found once, also when nothing is in it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        kit.files.write("$root/zanzibar/b.txt", std.bytes.of_str("b\n"))?
+        assert found_in(root, committed(root, "two")?)? == ["the name of zanzibar/b.txt:1: zanzibar"]
+        let empty = by_someone(root, ["mktree"], [], .Some(""))?
+        let inner = by_someone(root, ["mktree"], [], .Some("040000 tree $empty\tof-zanzibar\n"))?
+        let outer = by_someone(root, ["mktree"], [], .Some("040000 tree $inner\tsrc\n"))?
+        let id = by_someone(root, ["commit-tree", "-p", "origin/main", "-m", "two", outer])?
+        assert found_in(root, id)? == ["the name of src/of-zanzibar:1: zanzibar"]
+    }
+}
+
 test "a tag and the name of a branch are searched, also when the remote has the commit" {
     provide { std.sys.Host } {
         let folder = std.r#test.TempDir.with_prefix("dev")?
@@ -117,6 +133,20 @@ test "what the remote has is not searched again, and a remote without tracking r
         assert found_in(root, new)?.is_empty()
         assert found_in(root, new, "refs/heads/main", "../bare")? == ["commit ${old[..8]}:6: Zanzibar"]
         assert found_in(root, new, "refs/heads/main", "other")? == ["commit ${old[..8]}:6: Zanzibar"]
+        assert found_in(root, new, "refs/heads/main", "origin", "../another")? == ["commit ${old[..8]}:6: Zanzibar"]
+    }
+}
+
+test "a commit that a graft hides is searched" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = cloned(folder.path())?
+        let first = by_someone(root, ["rev-parse", "HEAD"])?
+        let hidden = committed(root, "Zanzibar")?
+        let last = committed(root, "clean")?
+        kit.files.write("$root/.git/info/grafts", std.bytes.of_str("$last $first\n"))?
+        assert found_in(root, last)? == ["commit ${hidden[..8]}:6: Zanzibar"]
     }
 }
 

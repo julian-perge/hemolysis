@@ -79,11 +79,10 @@ priv fn is_fine(bytes: [u8], span: regex.Span) -> bool {
     false
 }
 
-/// One line for each private word in the bytes, with the first place that has it.
-priv fn words_in(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<str> {
+/// One line for each private word in the bytes that is not in `seen` yet, with the first place that has it.
+priv fn new_words_in(words: Option<regex.Matcher>, place: str, bytes: [u8], mut seen: Vec<str>) -> Vec<str> {
     let found: Vec<str> = []
     let .Some(matcher) = words else { return found }
-    let seen: Vec<str> = []
     for span in regex.find_all_bytes(matcher, bytes).view_of() {
         let word = std.text.from_utf8_lossy(bytes[span.lo..span.hi])
         if seen.contains(word) || is_fine(bytes, span) { continue }
@@ -93,19 +92,25 @@ priv fn words_in(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<s
     found
 }
 
+priv fn words_in(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<str> {
+    let seen: Vec<str> = []
+    new_words_in(words, place, bytes, mut seen)
+}
+
 /// The same for all that a file holds, also in the texts of a program and in a packed file.
 priv fn words_in_file(words: Option<regex.Matcher>, place: str, bytes: [u8]) -> Vec<str> fails { kit.Problem } {
-    let found = words_in(words, place, bytes)
+    let seen: Vec<str> = []
+    let found = new_words_in(words, place, bytes, mut seen)
     // Programs of Windows hold texts as UTF-16, which has a zero behind each of these letters.
     if std.bytes.count_byte(bytes, 0) > 0 {
         let letters = [c for c in bytes if c != 0]
-        found.append_move(words_in(words, "$place, without its zeros", letters))
+        found.append_move(new_words_in(words, "$place, without its zeros", letters, mut seen))
     }
     // A language file of Ghidra is four bytes and a zlib stream. It can have another name in an older commit.
     if bytes.len() > 4 && (place.ends_with(".sla") || std.bytes.starts_with(bytes, std.bytes.of_str("sla\x04"))) {
         let options = std.compress.deflate.Options { max_out: 1_073_741_824 }
         let unpacked = std.compress.deflate.inflate_zlib(bytes[4..], options) catch { _ => fail kit.problem("$place cannot be unpacked") }
-        found.append_move(words_in(words, "$place, unpacked", unpacked))
+        found.append_move(new_words_in(words, "$place, unpacked", unpacked, mut seen))
     }
     found
 }
@@ -132,14 +137,14 @@ priv struct Thing { id: str, place: str }
 /// What a push adds. A file that only gets another name adds a name.
 priv struct Added { things: Vec<Thing> = [], names: Vec<str> = [] }
 
-/// Runs git on lines of input, and returns every byte that it writes. A replaced object is not what git would push.
+/// Runs git on lines of input, and returns every byte that it writes. It sees the real commits, not those that a replacement or a graft shows.
 priv fn git(root: str, words: Vec<str>, input: Vec<str> = []) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
     let out = std.fs_ops.TempFile.create("dev-private") catch { e => fail broken(e) }
     defer std.fs_ops.TempFile.remove(move out)
     let all: Vec<str> = ["git", "-C", root.clone()]
     all.append_cloned(words)
     let stdin = std.text.join(["$line\n" for line in input], "")
-    let exit = run_filter(Filter { words: all, stdin, out: out.path(), env: [("GIT_NO_REPLACE_OBJECTS", "1")] })?
+    let exit = run_filter(Filter { words: all, stdin, out: out.path(), env: [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "/dev/null"), ("GIT_ADVICE", "0")] })?
     if !(exit is .Code(0)) { fail kit.problem("git ${std.text.join(words, " ")} ended with $exit, so not all was searched") }
     kit.files.read(out.path())?
 }
@@ -157,7 +162,8 @@ priv fn config(root: str, words: Vec<str>) -> str needs { std.sys.Process } fail
     done.stdout.trim()
 }
 
-/// The files in the answer of `git diff-tree`: for each commit its id, and for each file that a parent does not have, ":MODE MODE ID ID KIND" and its name.
+/// The files in the answer of `git diff-tree`: for each commit its id, and for each file or folder that a parent does not have, ":MODE MODE ID ID KIND" and its name.
+/// The name of a folder is in the names of its files, which come right after it. Only an empty folder counts by itself.
 priv fn files_of(changes: str) -> Added {
     let new = Added {}
     let cells = changes.split("\0")
@@ -172,24 +178,28 @@ priv fn files_of(changes: str) -> Added {
         }
         let (facts, name) = (cells[i].split(" "), cells[i + 1].clone())
         i += 2
-        let is_submodule = facts[1] == "160000"
-        if !is_submodule && blobs.insert(facts[3].clone()) { new.things.push(Thing { id: facts[3].clone(), place: "commit ${commit[..8]}, $name" }) }
+        let is_folder = facts[1] == "040000"
+        if is_folder && (facts[0] == ":040000" || (cells.get_cloned(i + 1) ?? "").starts_with("$name/")) { continue }
+        let is_file = !is_folder && facts[1] != "160000"
+        if is_file && blobs.insert(facts[3].clone()) { new.things.push(Thing { id: facts[3].clone(), place: "commit ${commit[..8]}, $name" }) }
         if names.insert(name.clone()) { new.names.push(name) }
     }
     new
 }
 
-/// Every commit, tag and file that the refs reach and the tracking refs of the remote do not. A remote that is only a URL has none.
+/// Every commit, tag and file that the refs reach and the tracking refs of the remote do not.
+/// The tracking refs tell what the address has that git fetches from. A push to another address, or to a URL without a remote, has none.
 priv fn added(root: str, remote: str, url: str, updates: Vec<Update>) -> Added needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
     let kinds = git_lines(root, ["cat-file", "--batch-check=%(objecttype)"], ["${one.id}^{}" for one in updates])?
     for i in 0..updates.len() {
         if kinds.get_cloned(i) != .Some("commit") { fail kit.problem("${updates[i].name} would be no commit and no tag of one, and nothing else is searched") }
     }
     let range = [one.id.clone() for one in updates]
-    if remote != url { for id in git_lines(root, ["for-each-ref", "--format=%(objectname)", "refs/remotes/$remote/"])? { range.push("^$id") } }
+    let is_tracked = remote != url && git_lines(root, ["ls-remote", "--get-url", remote.clone()])? == [url.clone()]
+    if is_tracked { for id in git_lines(root, ["for-each-ref", "--format=%(objectname)", "refs/remotes/$remote/"])? { range.push("^$id") } }
 
     let commits = git_lines(root, ["rev-list", "--reverse", "--stdin"], range)?
-    let changes = git(root, ["diff-tree", "--stdin", "-r", "-m", "--root", "--no-renames", "--diff-filter=d", "--raw", "--no-abbrev", "-z"], commits)?
+    let changes = git(root, ["diff-tree", "--stdin", "-r", "-t", "-m", "--root", "--no-renames", "--diff-filter=d", "--raw", "--no-abbrev", "-z"], commits)?
     let new = files_of(std.text.from_utf8_lossy(changes))
     for id in commits { new.things.push(Thing { id: id.clone(), place: "commit ${id[..8]}" }) }
     for line in git_lines(root, ["rev-list", "--objects", "--filter=object:type=tag", "--filter-provided-objects", "--stdin"], range)? {
