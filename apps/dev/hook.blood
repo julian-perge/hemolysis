@@ -1,0 +1,43 @@
+/// `dev private install` makes git run `dev private push` before each push.
+namespace dev
+
+priv const HOOK_MARK: str = "# Made by \"dev private install\"."
+
+/// All worktrees use the dev and the word list of the main checkout. An empty program would run as an empty script, which finds nothing.
+priv fn hook_text() -> str {
+    """
+    #!/bin/sh
+    $HOOK_MARK
+    dev="$$(git rev-parse --path-format=absolute --git-common-dir)/../tools/bin/dev${ending()}"
+    if ! [ -s "$$dev" ] || ! [ -x "$$dev" ]; then
+        echo "pre-push: $$dev is not there, so the push is not searched for private words and is refused. Make it in the main checkout with: blood run dev.main -- build" >&2
+        exit 1
+    fi
+    exec "$$dev" private push "$$1" "$$2"
+
+    """
+}
+
+priv fn install_hook(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let folders = git_lines(root, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-path", "hooks"])?
+    let (shared, used) = ("${folders[0]}/hooks", folders[1].replace("\\", "/"))
+    if !std.text.eq_ignore_ascii_case(shared, used) { fail kit.problem("core.hooksPath makes git take its hooks from $used, not from $shared: unset it first") }
+    let path = "$shared/pre-push"
+    let old = if kit.path.is_there(path) { kit.files.read_text(path)? } else { HOOK_MARK.clone() }
+    if !old.contains(HOOK_MARK) { fail kit.problem("$path is another hook, and it stays as it is: move it away first") }
+
+    let is_there = old == hook_text()
+    if !is_there {
+        try {
+            std.sys.Fs.make_dir_all(shared)?
+            kit.files.write_program(path, std.bytes.of_str(hook_text()))?
+        } catch { e => fail broken(e) }
+    }
+    kit.say("$path ${if is_there { "is there already" } else { "is written" }}")?
+    for (name, value) in [("user.name", PUBLIC_NAME), ("user.email", PUBLIC_MAIL)] {
+        let is_set = config(root, ["--local", name.clone()])? == value
+        if !is_set { let _ = config(root, ["--local", "--replace-all", name.clone(), value.clone()])? }
+        kit.say("$name of this checkout ${if is_set { "is" } else { "is now" }} $value")?
+    }
+    0
+}
