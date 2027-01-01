@@ -21,7 +21,8 @@
 | Scripts are Blood. Scripts that run inside Ghidra are Java | The step `scripts`, for files that end in `.sh`, `.awk` or `.py`: one outside `proto/` needs a line with its reason in `apps/dev/scripts.blood`. For other languages it is text only |
 | `vendor/bludra`, `vendor/ghidra` and `pkg/builtin/files.blood` are made, never edited | The step `vendor`. `dev vendor bludra` and `dev vendor ghidra` make them |
 | The decompiler does what Ghidra does, also where it could do better | The step `exact` |
-| Everything runs on macOS and on Windows, and no path of one computer stands in code | Text only. A path is a setting in `pkg/settings` |
+| Everything runs on macOS and on Windows, and no path of one computer stands in code | The `test` step runs a tool from a copied folder. The `relink` step runs the staged compiler on each system. Paths belong in `pkg/settings`, by review |
+| A cache interruption failure says which observation failed | The `cache` step reports the writer status, output and cache files separately. The `test` step checks that a cache file alone cannot report a writer exit |
 | A heavy job (Ghidra, a whole comparison, a large build) takes a place first | `dev check` does it by itself. By hand: `tools/bin/slot heavy COMMAND` |
 | A source file is changed with an edit tool, not with a heredoc or `sed -i`, and `blood check` runs after each group of edits | Text only in this repo |
 | Nothing private of the owner is published. This row is for the owner's checkout only, because the search needs a list of private words that is not in this repo, and refuses without it | The `pre-push` hook that `dev private install` writes. The text of an issue or a pull request goes through `dev private text FILE` first, and that is text only |
