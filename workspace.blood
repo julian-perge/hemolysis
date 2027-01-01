@@ -1,1 +1,1 @@
-Workspace { toolchain: "0.0.28", members: ["vendor/bludra/pkg/*", "vendor/kit", "tools/slot", "pkg/**", "apps/**"] }
+Workspace { toolchain: "0.0.29", members: ["vendor/bludra/pkg/*", "vendor/kit", "tools/slot", "pkg/**", "apps/**"] }

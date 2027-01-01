@@ -28,7 +28,7 @@ It is made for matching decompilation, where people and AI agents rewrite a game
 
 ## Try it
 
-You need Windows 10 or 11 (x86-64) or macOS 15 or newer (Apple silicon), git, about 4 GB of free memory, and [Blood](https://github.com/anomalyco/blood) 0.0.28, the language that hemo is written in. Blood needs Clang 16 or newer, and on Windows also the C++ Build Tools and the SDK of Microsoft. Today's version was built and checked on Windows 11. An earlier one gave the same C on macOS. Linux has not been tried.
+You need Windows 10 or 11 (x86-64) or macOS 15 or newer (Apple silicon), git, about 4 GB of free memory, and [Blood](https://github.com/anomalyco/blood) 0.0.29, the language that hemo is written in. Blood needs Clang 16 or newer, and on Windows also the C++ Build Tools and the SDK of Microsoft. Today's version was built and checked on Windows 11. An earlier one gave the same C on macOS. Linux has not been tried.
 
 1. Build it, in a clone of this repo. This makes `hemo` in `tools/bin`:
 
