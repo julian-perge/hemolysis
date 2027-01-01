@@ -2,6 +2,23 @@ namespace dev
 
 priv fn at(seconds: i64) -> std.sys.FileTime { .At(std.time.Timestamp { ns: seconds * 1_000_000_000 }) }
 
+test "a copied folder can run its tools" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("dev-copy")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let source = folder.join("source")?
+        let copy = folder.join("copy")?
+        let windows = std.os.target() is .Windows
+        let name = "tools/echo${ending()}"
+        let program = if windows { std.sys.Fs.read("${std.sys.Env.var("SystemRoot") ?? "C:/Windows"}/System32/cmd.exe")? } else { std.bytes.of_str("#!/bin/sh\necho copied\n") }
+        std.sys.Fs.make_dir_all("$source/tools")?
+        kit.files.write_program("$source/$name", program)?
+        copy_folder(source, copy)?
+        let command: Vec<str> = if windows { ["$copy/$name", "/d", "/c", "echo copied"] } else { ["$copy/$name"] }
+        assert kit.run.text(command)? == "copied"
+    }
+}
+
 test "a program is old when it is missing, or when a source, the workspace or the compiler is newer" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home")])?) } {
         let program = Program { name: "slot", sources: ["tools/slot", "pkg/settings"] }
