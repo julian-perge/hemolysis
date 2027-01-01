@@ -83,5 +83,9 @@ priv fn same_files(what: str, wanted: str, found: str) -> bool needs { std.sys.E
 }
 
 priv fn copy_folder(from: str, to: str) needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
-    for name in files_in(from)? { kit.files.write("$to/$name", kit.files.read("$from/$name")?)? }
+    for name in files_in(from)? {
+        let target = "$to/$name"
+        std.sys.Fs.make_dir_all(kit.path.parent(target)) catch { e => fail broken(e) }
+        let _ = std.sys.Fs.copy_file("$from/$name", target) catch { e => fail broken(e) }
+    }
 }
