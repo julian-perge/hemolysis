@@ -42,8 +42,20 @@ test "a program is old when it is missing, or when a source, the workspace or th
 }
 
 priv fn replaced_while_it_runs(command: std.sys.Command, new: str, out: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let running = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    let is_windows = std.os.target() is .Windows
+    let streams = std.sys.SpawnOptions {
+        stdin: if is_windows { .Null } else { .Pipe },
+        stdout: if is_windows { .Null } else { .Capture },
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let running = std.sys.spawn_io(command, streams)?
     defer running.abort()
+    if !is_windows {
+        let ready = std.bytes.Bytes.new()
+        if running.read_stdout_within(mut ready, 10_000_000_000)? != 1 || ready.view_of()[0] != 'R' { return false }
+    }
     replace(new, out)?
     running.wait_within(0)?.is_none()
 }
@@ -53,12 +65,16 @@ test "a program is replaced while it runs, and its old copy goes with the next b
         let folder = std.r#test.TempDir.with_prefix("dev")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let is_windows = std.os.target() is .Windows
-        let sleep = if is_windows { "${std.sys.Env.var("SystemRoot") ?? "C:/Windows"}/System32/PING.EXE" } else { "/bin/sleep" }
+        let program = if is_windows {
+            std.sys.Fs.read("${std.sys.Env.var("SystemRoot") ?? "C:/Windows"}/System32/PING.EXE")?
+        } else {
+            std.bytes.of_str("#!/bin/sh\nprintf R\nread -r release\n")
+        }
         let out = folder.join("prog${ending()}")?
         let new = folder.join("new")?
-        kit.files.write_program(out, std.sys.Fs.read(sleep)?)?
+        kit.files.write_program(out, program)?
         std.sys.write_text(new, "new")?
-        let command = kit.run.command(if is_windows { [out.clone(), "-n", "30", "127.0.0.1"] } else { [out.clone(), "30"] }, "")
+        let command = kit.run.command(if is_windows { [out.clone(), "-n", "30", "127.0.0.1"] } else { [out.clone()] }, "")
         assert replaced_while_it_runs(command, new, out)?
         assert std.sys.Fs.read_text(out)? == "new"
         drop_old(folder.path())?
