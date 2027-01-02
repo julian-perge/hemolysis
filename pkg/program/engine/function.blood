@@ -109,7 +109,8 @@ priv fn prototype(a: proto.Arch, mut m: Maker, x: program.Function, mut p: proto
     settle_model(a, mut p, model_name(x.convention), x.purge)
     if x.returns is .Some(r) {
         let at = place(a, mut m.j, r.at)?
-        p.set_output(m.f, proto.Place { at, ty: type_of(mut m, r.ty)? })
+        let ty = type_of(mut m, r.ty)?
+        p.set_output(m.f, proto.Place { at, ty })
         p.out.lock_type(true)
         p.flags |= proto.MODEL_LOCK
     } else { p.clear_output(mut m.f); p.out.lock_type(false) }
