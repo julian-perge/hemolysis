@@ -51,9 +51,9 @@ priv fn sdk_read_json<T: std.Json>(text: str, source: str) -> T fails { kit.Prob
     std.json.decode<T>(text) catch { std.json.Bad { .. } => fail kit.problem("invalid JSON for $source") }
 }
 
-priv fn sdk_capture<T: std.Json>(capture: SdkCapture, digest: str) -> T needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+priv fn sdk_capture(capture: SdkCapture, digest: str) -> str needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
     if capture.sha256 != digest { fail kit.problem("REX capture ${capture.path} does not have the input SHA-256 $digest") }
-    sdk_read_json<T>(kit.files.read_text(capture.path)?, capture.path)?
+    kit.files.read_text(capture.path)?
 }
 
 priv fn sdk_member_order(tool: str, reference: Vec<SdkZipMember>, paths: Vec<str>) -> Vec<SdkComparison> {
@@ -67,13 +67,9 @@ priv fn sdk_member_order(tool: str, reference: Vec<SdkZipMember>, paths: Vec<str
 }
 
 priv fn sdk_rex_archive(reference: Vec<SdkZipMember>, rex: SdkRexArchive) -> Vec<SdkComparison> fails { kit.Problem } {
-    if rex.schema_version != 1 || rex.format != "ar" || rex.stop_reason != "end" || rex.truncated || rex.count != rex.items.len() {
-        fail kit.problem("REX ar capture must contain one complete, non-thin archive listing")
-    }
-    let checks = sdk_member_order("REX", reference, sdk_rex_zip([row.name.clone() for row in rex.items]))
+    let checks = sdk_member_order("REX", reference, sdk_rex_zip([row.name.clone() for row in rex.items], reference))
     for i in 0..rex.items.len() {
         let row = rex.items[i]
-        if row.index != i || !row.found || row.external { fail kit.problem("REX ar has an invalid row at index $i") }
         if i < reference.len() {
             let size = sdk_number(row.size)?
             checks.push(sdk_check("REX", "member_size", ("${reference[i].size}", "$size"), .Some(i + 1)))
@@ -107,7 +103,7 @@ priv fn sdk_sang_coff(tool: str, object: str, llvm: SdkLlvmHeader, member: u64) 
     if !(result.status is .Code(0)) || result.timed_out {
         let message = result.stderr.trim()
         let check = sdk_check("Exsanguinate", "coff", ("COFF header", message.clone()), .Some(member))
-        if result.status is .Code(1) && !result.timed_out && llvm.has_lines &&
+        if result.status is .Code(2) && !result.timed_out && llvm.has_lines &&
             message == "exsanguinate coff: legacy line number records are unsupported" {
             check.status = "unsupported"
         }
@@ -128,20 +124,23 @@ priv fn sdk_sang_coff(tool: str, object: str, llvm: SdkLlvmHeader, member: u64) 
     checks
 }
 
-priv fn sdk_sample_bytes(input: SdkInput, archive: str, reference: SdkZipMember) -> Vec<u8> needs { std.sys.Process } fails { kit.Problem } {
-    let words: Vec<str> = [input.seven_zip.clone(), "x", "-so", "-spd", "--", archive.clone(), reference.path.clone()]
-    let result = std.sys.run_bytes(kit.run.command(words, ""), reference.size + 1) catch { e => fail broken(e) }
-    if !(result.status is .Code(0)) || result.truncated || result.timed_out || result.stdout.len() != reference.size {
-        fail kit.problem("7-Zip did not extract ${reference.path} as ${reference.size} bytes: ${std.text.from_utf8_lossy(result.stderr)}")
+priv fn sdk_sample_bytes(input: SdkInput, archive: str, reference: Vec<SdkZipMember>, at: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { kit.Problem } {
+    let path = reference[at].path
+    let (offset, size, total) = sdk_zip_span(reference, at)
+    let words: Vec<str> = [input.seven_zip.clone(), "x", "-so", "-spd", "-ssc", "--", archive.clone(), path.clone()]
+    let result = std.sys.run_bytes(kit.run.command(words, ""), total + 1) catch { e => fail broken(e) }
+    if !(result.status is .Code(0)) || result.truncated || result.timed_out || result.stdout.len() != total {
+        fail kit.problem("7-Zip did not extract $path as $total bytes: ${std.text.from_utf8_lossy(result.stderr)}")
     }
-    result.stdout.clone()
+    result.stdout.slice(offset, offset + size)
 }
 
 priv fn sdk_sample(input: SdkInput, archive: str, scratch: str, sample: SdkSample, reference: Vec<SdkZipMember>,
     mut report: SdkReport) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
     let i = sample.member
     if i == 0 || i > reference.len() { fail kit.problem("sample member $i is outside the 7-Zip data rows") }
-    let bytes = sdk_sample_bytes(input, archive, reference[i - 1])?
+    let bytes = sdk_sample_bytes(input, archive, reference, i - 1)?
     let digest = sha256(bytes)
     report.comparisons.push(SdkComparison { tool: "7-Zip", field: "sample_sha256", status: "reference", actual: digest.clone(), member: .Some(i) })
     if input.gutted is .Some(tool) {
@@ -178,7 +177,7 @@ priv fn sdk_sample(input: SdkInput, archive: str, scratch: str, sample: SdkSampl
         report.comparisons.push(sdk_skip("Exsanguinate", "coff", "no local executable supplied", .Some(i)))
     }
     if sample.rex_coff is .Some(capture) {
-        let rex = sdk_capture<SdkRexObject>(capture, digest)?
+        let rex = sdk_read_json<SdkRexObject>(sdk_capture(capture, digest)?, "REX coff")?
         if rex.schema_version != 1 || rex.format != "COFF" { fail kit.problem("expected a REX COFF capture at schema version 1") }
         report.comparisons.append_move(sdk_coff_checks("REX", [
             ("machine", wanted.header.machine, rex.machine),
@@ -207,13 +206,17 @@ priv fn sdk_library(file: str, scratch_root: str) -> u8 needs { std.sys.Env, std
     let digest = sha256(raw)
     let listing = kit.run.text([input.seven_zip.clone(), "l", "-slt", "-sccUTF-8", "--", archive.clone()])?
     let all = sdk_zip_members("$listing\n")?
-    if all.any({ row => row.size > raw.len() }) { fail kit.problem("7-Zip reported a member larger than the archive") }
     let reference = [row.clone() for row in all if !row.index]
+    let remaining = raw.len()
+    for row in reference {
+        if row.size > remaining { fail kit.problem("7-Zip reported more member bytes than the archive contains") }
+        remaining -= row.size
+    }
     if reference.is_empty() { fail kit.problem("archive has no ordinary members") }
     let gutted: Option<Vec<str>> = if input.gutted is .Some(tool) {
         .Some(sdk_gutted_members(kit.run.text([tool.clone(), "identify", archive.clone()])?)?)
     } else { .None }
-    let rex_ar: Option<SdkRexArchive> = if input.rex_ar is .Some(capture) { .Some(sdk_capture<SdkRexArchive>(capture, digest)?) } else { .None }
+    let rex_ar: Option<SdkRexArchive> = if input.rex_ar is .Some(capture) { .Some(sdk_rex_pages(sdk_capture(capture, digest)?)?) } else { .None }
     let report = SdkReport { archive_sha256: digest, seven_zip: all.clone(), gutted, rex_ar }
     if report.gutted is .Some(names) {
         report.comparisons.append_move(sdk_member_order("Gutted", reference, sdk_gutted_zip(names, reference)))

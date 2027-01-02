@@ -40,7 +40,7 @@ priv fn steps(mut t: Table, at: Place) -> u8 needs { Machine } fails { kit.Probl
     if t.light("scripts") { return only_blood(at.set.root)? }
     if t.light("slot") { return slot_tests(at)? }
     if t.heavy("test", ["slot"]) { return run_here(at, at.blood, ["test"])? }
-    if t.light("sdk-library") { return run_here(at, at.blood, ["test", "apps/dev/sdk_library_tests.blood"])? }
+    if t.light("sdk-library", ["test"]) { return run_here(at, at.blood, ["test", "apps/dev/sdk_library_tests.blood"])? }
     if t.heavy("datatests") { return datatests(at)? }
     if t.heavy("bare-c") { return bare_c(at)? }
     if t.heavy("listing") { return listing(at)? }
