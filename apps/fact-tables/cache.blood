@@ -137,6 +137,33 @@ pub fn Check.together(mut c: Check, what: str, cache: str, count: u64) needs { k
     c.one_made(what, "at", all, begin)?
 }
 
+priv fn interruption_problems(status: Result<Option<std.sys.Exit>, std.sys.IoError>, has_output: bool, kept: Result<Vec<str>, kit.Problem>) -> Vec<str> {
+    let problems: Vec<str> = []
+    match status {
+        .Ok(.None) => {},
+        .Ok(.Some(exit)) => problems.push("writer exited before abort: $exit"),
+        .Err(e) => problems.push("could not check writer status before abort: ${e.kind.message()}"),
+    }
+    if has_output { problems.push("writer output exists after the waiting processes finished") }
+    match kept {
+        .Ok(names) => { if !names.is_empty() { problems.push("cache files present after abort: ${std.text.join(names, ", ")}") } },
+        .Err(e) => problems.push("could not list cache files after abort: ${e.why}"),
+    }
+    problems
+}
+
+test "cache files after an interruption do not prove the writer had exited" {
+    assert interruption_problems(.Ok(.None), false, .Ok(["example.facts"])) == (["cache files present after abort: example.facts"])
+    assert interruption_problems(.Ok(.None), false, .Ok([])).is_empty()
+    let exited = std.sys.Exit.Code(0)
+    assert interruption_problems(.Ok(.Some(exited)), true, .Err(kit.problem("missing folder"))) == ([
+        "writer exited before abort: $exited", "writer output exists after the waiting processes finished", "could not list cache files after abort: missing folder",
+    ])
+    let error = std.sys.IoError { kind: .Denied, path: "" }
+    let message = "could not check writer status before abort: ${error.kind.message()}"
+    assert interruption_problems(.Err(error), false, .Ok([])) == ([message])
+}
+
 /// End a process while it makes the facts and 3 others wait for it.
 pub fn Check.ended(mut c: Check) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Problem } {
     let cache = "${c.out}/ended"
@@ -152,13 +179,13 @@ pub fn Check.ended(mut c: Check) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     }
     // Until they wait for the lock.
     std.sys.Clock.sleep(std.time.millis(1500))
-    let is_working = (try first.wait_within(0)) is .Ok(.None)
+    let status = try first.wait_within(0)
     std.sys.IoChild.abort(move first)
-    let nothing_kept = (try kept_in(cache)) is .Ok(names) && names.is_empty()
+    let kept = try kept_in(cache)
     let all: Vec<std.sys.Output> = []
     Vec.drain_with(move waiting) { move x => match try std.sys.IoChild.close(move x) { .Ok(o) => all.push(move o), .Err(e) => failed.push(e.kind.message()) } }
     if !failed.is_empty() { fail kit.problem("3 processes that wait: ${std.text.join(failed, ", ")}") }
-    if !is_working || kit.path.is_there("${c.out}/dead") || !nothing_kept { c.wrong("the process that should end at work has ended before")? }
+    for problem in interruption_problems(status, kit.path.is_there("${c.out}/dead"), kept) { c.wrong(problem)? }
     c.one_made("3 processes that wait for one that is ended", "waited", all, begin)?
 }
 
