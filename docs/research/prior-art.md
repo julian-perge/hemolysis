@@ -50,6 +50,36 @@ Gutted can list and extract the tested SDK libraries, and Exsanguinate and REX c
 
 Keep Hemolysis and the Ghidra references for XBE, console listings and C parity. Keep 7-Zip for SDK installers and for independent archive checks. These measurements cover the named operations and inputs. No tool retirement, workflow time savings, or model usage savings were established.
 
+## SDK library checks
+
+Run `tools/bin/dev check sdk-library` for the synthetic cases. The tests use saved text and a stand-in for the Exsanguinate process. Ordinary builds and checks need only the repo's existing dependencies.
+
+Run `tools/bin/dev sdk-library MANIFEST.json` for one local, non-thin archive. The command uses the archive and the executables you supply. Paths are relative to the working directory or absolute. A minimal manifest needs `archive`, `seven_zip`, and at least one sample. Omit optional tools or captures to record a skip.
+
+```json
+{
+  "archive": "local/example.lib",
+  "seven_zip": "7z",
+  "gutted": "local/gut",
+  "exsanguinate": "local/exsanguinate",
+  "llvm_readobj": "llvm-readobj",
+  "samples": [
+    {"member": 1, "kind": "coff"},
+    {"member": 2, "kind": "bytes"}
+  ]
+}
+```
+
+Member numbers start at 1 and follow 7-Zip listing order after the linker indexes. 7-Zip lists two for the tested Microsoft libraries and one for GNU archives with a symbol table. The report keeps those index rows, their sizes, and every data row. It records Gutted's original selectors and compares duplicate names in order. Gutted's `repeat.obj#2` corresponds to `2.repeat.obj` in 7-Zip. Each sample compares Gutted's extracted bytes with the independent 7-Zip extraction.
+
+Use `kind: "coff"` for a classic object and supply `llvm_readobj`. Exsanguinate is compared with LLVM on machine, section count, timestamp, symbol-table offset, symbol record count, and string-table size. A legacy line-number refusal counts as `unsupported` when LLVM sees line records. An archive index refusal is also `unsupported` when 7-Zip shows the linker indexes. Use `kind: "import"` to check the DLL string in a short import object from 7-Zip. The default `kind` is `bytes`.
+
+REX did not link on Windows in the trial. To use a REX capture from a host with a working build, run `rex ar ARCHIVE --limit 512` or `rex coff OBJECT` there and save stdout locally. The archive capture needs all rows in one response with `stop_reason` equal to `end`. For `rex coff`, use the same bytes as the 7-Zip sample. Add `"rex_ar": {"path": "local/ar.json", "sha256": "LOWERCASE_INPUT_SHA256"}` to the manifest, or add the same object as `rex_coff` on a COFF sample. The hash is for the input archive or object. Record it when capturing to catch accidental reuse for another input.
+
+REX's archive paths and sizes are compared with 7-Zip. Its COFF machine, timestamp, and section count are compared with LLVM, and its object size is compared with the extracted length. For an ordinal import, the reported DLL can be the symbol at the start of the 7-Zip extract. This case appears as `known_difference` with both values. The DLL from the short import header remains the reference.
+
+The command emits one JSON report and returns 1 for a mismatch. A malformed listing, incomplete capture, wrong input hash, or failed reference command exits with an error. A successful exit can include `skipped`, `unsupported`, `observed`, or `known_difference` rows. Count only `match` rows as agreements. Keep 7-Zip for SDK installers and independent archive listing and extraction. Keep LLVM for the COFF reference and classic objects that Exsanguinate refuses.
+
 ## Lesson from mosura that the plan keeps
 
 Its own rule is "port, don't reinvent", and compare the exact intermediate state instead of a similarity score (read, its rules for agents). The numbers above show what the other way costs: after 184,816 lines, 1 function in 10 has the same tokens.

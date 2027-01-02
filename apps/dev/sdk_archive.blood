@@ -1,0 +1,109 @@
+namespace dev
+
+@derive(std.Json)
+priv struct SdkZipMember {
+    path: str
+    size: u64
+    index: bool = false
+}
+
+priv fn sdk_number(text: str) -> u64 fails { kit.Problem } {
+    let radix = if text.starts_with("0x") { 16 } else { 10 }
+    let digits = if radix == 16 { text[2..text.len()].clone() } else { text.clone() }
+    std.num.parse_u64_radix(digits, radix) ?? fail kit.problem("expected a number, got $text")
+}
+
+priv fn sdk_zip_members(text: str) -> Vec<SdkZipMember> fails { kit.Problem } {
+    let split = text.find("\n----------") ?? fail kit.problem("7-Zip did not list an archive")
+    let header = text[0..split].lines()
+    if !header.any({ line => line.trim() == "Type = Ar" }) { fail kit.problem("7-Zip did not report an ar archive") }
+    let members: Vec<SdkZipMember> = []
+    let paths = std.Set.new<str>()
+    let path = ""
+    let size: Option<u64> = .None
+    let blank_mode = false
+    let indexes: u64 = 0
+    let rows = text[split + 11..text.len()].clone()
+    rows.push("\n\n")
+    for line in rows.lines() {
+        if line.starts_with("Path = ") {
+            if path != "" { fail kit.problem("7-Zip row has no size for $path") }
+            path = std.text.trim_end(line[7..line.len()])
+            if path == "" { fail kit.problem("7-Zip row has an empty path") }
+        }
+        if line.starts_with("Size = ") {
+            if path == "" || size.is_some() { fail kit.problem("7-Zip size has no unique path") }
+            size = .Some(sdk_number(line[7..line.len()].trim())?)
+        }
+        if line.trim() == "Mode =" { blank_mode = true }
+        if line.trim() == "" && path != "" {
+            let .Some(bytes) = size else { fail kit.problem("7-Zip row has no size for $path") }
+            if !paths.insert(path.replace("\\", "/")) { fail kit.problem("7-Zip reused extraction path $path") }
+            let index = blank_mode && members.len() == indexes && path == "${indexes + 1}.txt"
+            if index { indexes += 1 }
+            members.push(SdkZipMember { path: path.clone(), size: bytes, index })
+            path = ""
+            size = .None
+            blank_mode = false
+        }
+    }
+    if path != "" || members.is_empty() { fail kit.problem("7-Zip archive listing is empty or incomplete") }
+    if header.any({ line => line.trim() == "SubType = lib" }) && indexes != 2 {
+        fail kit.problem("7-Zip Microsoft library listing lacks its two leading index rows")
+    }
+    members
+}
+
+priv fn sdk_gutted_members(text: str) -> Vec<str> fails { kit.Problem } {
+    let lines = text.lines()
+    if lines.is_empty() || !lines[0].ends_with(": ar archive") { fail kit.problem("Gutted identify did not report an ar archive") }
+    let names: Vec<str> = []
+    for line in lines.view_of()[1..lines.len()] {
+        if line == "" { continue }
+        if !line.starts_with("  ") || line.len() == 2 { fail kit.problem("unexpected Gutted archive row: $line") }
+        names.push(line[2..line.len()].clone())
+    }
+    names
+}
+
+priv fn sdk_gutted_zip(names: Vec<str>, reference: Vec<SdkZipMember>) -> Vec<str> {
+    let listed = std.Set.new<str>()
+    for row in reference { let _ = listed.insert(row.path.replace("\\", "/")) }
+    let counts = Map.new<str, u64>()
+    let paths: Vec<str> = []
+    for raw in names {
+        let name = raw.replace("\\", "/")
+        let mut_path = name.clone()
+        if !listed.contains(name) && (try std.text.rfind(name, "#")) is .Ok(hash) {
+            let base = name[0..hash]
+            let next = (counts.get(base) ?? 0) + 1
+            if next > 1 && name == "$base#$next" && listed.contains("1.$base") {
+                counts.insert(base.clone(), next)
+                mut_path = "$next.$base"
+            }
+        }
+        if mut_path == name {
+            counts.insert(name.clone(), 1)
+            if !listed.contains(name) && listed.contains("1.$name") { mut_path = "1.$name" }
+        }
+        paths.push(move mut_path)
+    }
+    paths
+}
+
+priv fn sdk_rex_zip(names: Vec<str>) -> Vec<str> {
+    let counts = Map.new<str, u64>()
+    for name in names {
+        let path = name.replace("\\", "/")
+        counts.insert(path.clone(), (counts.get(path) ?? 0) + 1)
+    }
+    let occurrences = Map.new<str, u64>()
+    let paths: Vec<str> = []
+    for name in names {
+        let path = name.replace("\\", "/")
+        let ordinal = (occurrences.get(path) ?? 0) + 1
+        occurrences.insert(path.clone(), ordinal)
+        paths.push(if (counts.get(path) ?? 0) > 1 { "$ordinal.$path" } else { path.clone() })
+    }
+    paths
+}
