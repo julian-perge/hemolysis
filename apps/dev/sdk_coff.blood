@@ -1,0 +1,146 @@
+namespace dev
+
+@derive(Copy, std.Json)
+priv struct SdkSangHeader {
+    machine: u64
+    section_count: u64
+    timestamp: u64
+    symbol_table_offset: u64
+    symbol_record_count: u64
+    string_table_size: u64
+}
+
+@derive(std.Json)
+priv struct SdkSangObject { format: str, header: SdkSangHeader }
+
+@derive(std.Json)
+priv struct SdkRexObject {
+    schema_version: u64
+    format: str
+    machine: u64
+    size: str
+    timestamp: str
+    sections_total: u64
+}
+
+@derive(std.Json)
+priv struct SdkRexMember {
+    index: u64
+    name: str
+    size: str
+    external: bool
+    found: bool
+    import_object: Option<bool>
+    import_symbol: Option<str>
+    import_dll: Option<str>
+}
+
+@derive(std.Json)
+priv struct SdkRexPage {
+    schema_version: u64
+    format: str
+    count: u64
+    stop_reason: str
+    next_cursor: Option<str>
+    truncated: bool
+    items: Vec<SdkRexMember>
+}
+
+@derive(std.Json)
+priv struct SdkRexArchive { pages: u64, items: Vec<SdkRexMember> }
+
+priv fn sdk_rex_pages(text: str) -> SdkRexArchive fails { kit.Problem } {
+    let pages: Vec<SdkRexPage> = if text.trim().starts_with("[") {
+        sdk_read_json<Vec<SdkRexPage>>(text, "REX archive pages")?
+    } else {
+        [sdk_read_json<SdkRexPage>(text, "REX archive page")?]
+    }
+    if pages.is_empty() { fail kit.problem("REX archive capture has no pages") }
+    let count = pages[0].count
+    let items: Vec<SdkRexMember> = []
+    for i in 0..pages.len() {
+        let page = pages[i]
+        let ordinal = i + 1
+        if page.schema_version != 1 || page.format != "ar" || page.truncated || page.count != count || page.items.is_empty() {
+            fail kit.problem("REX archive page $ordinal has an invalid header or no rows")
+        }
+        for row in page.items {
+            if row.index != items.len() || !row.found || row.external {
+                fail kit.problem("REX archive page $ordinal expected internal row ${items.len()}, got index ${row.index}")
+            }
+            items.push(row.clone())
+        }
+        if ordinal < pages.len() {
+            let cursor = sdk_number(page.next_cursor ?? "")?
+            if page.stop_reason != "page_limit" || cursor != items.len() || cursor >= count {
+                fail kit.problem("REX archive page $ordinal has an inconsistent next cursor")
+            }
+        } else if page.stop_reason != "end" || page.next_cursor.is_some() || items.len() != count {
+            fail kit.problem("REX archive capture ended at ${items.len()} of $count rows without a complete final page")
+        }
+    }
+    SdkRexArchive { pages: pages.len(), items }
+}
+
+@derive(Copy)
+priv struct SdkLlvmHeader { header: SdkSangHeader, has_lines: bool }
+
+priv fn sdk_llvm_number(lines: Vec<str>, key: str, last_hex: bool = false) -> u64 fails { kit.Problem } {
+    let prefix = "$key: "
+    let fields = [line.trim() for line in lines if line.trim().starts_with(prefix)]
+    if fields.len() != 1 { fail kit.problem("LLVM reported ${fields.len()} $key fields") }
+    let value = fields[0][prefix.len()..fields[0].len()]
+    if last_hex && value.ends_with(")") {
+        let at = value.find("(0x") ?? fail kit.problem("LLVM $key lacks a hex value")
+        return sdk_number(value[at + 1..value.len() - 1])?
+    }
+    sdk_number(value)?
+}
+
+priv fn sdk_llvm_header(text: str) -> SdkLlvmHeader fails { kit.Problem } {
+    let lines = text.lines()
+    let format_lines = [line.clone() for line in lines if line.starts_with("Format: COFF-")]
+    if format_lines.len() != 1 || format_lines[0].starts_with("Format: COFF-import-file") {
+        fail kit.problem("LLVM did not report a classic COFF header")
+    }
+    let sections = sdk_llvm_number(lines, "SectionCount")?
+    let line_counts = [line.trim() for line in lines if line.trim().starts_with("LineNumberCount: ")]
+    let line_offsets = [line.trim() for line in lines if line.trim().starts_with("PointerToLineNumbers: ")]
+    if sections != line_counts.len() || sections != line_offsets.len() { fail kit.problem("LLVM did not report line number metadata for every section") }
+    let has_lines = false
+    for line in line_counts {
+        if sdk_number(line[17..line.len()])? > 0 { has_lines = true }
+    }
+    for line in line_offsets {
+        if sdk_number(line[22..line.len()])? > 0 { has_lines = true }
+    }
+    SdkLlvmHeader {
+        header: SdkSangHeader {
+            machine: sdk_llvm_number(lines, "Machine", true)?,
+            section_count: sections,
+            timestamp: sdk_llvm_number(lines, "TimeDateStamp", true)?,
+            symbol_table_offset: sdk_llvm_number(lines, "PointerToSymbolTable")?,
+            symbol_record_count: sdk_llvm_number(lines, "SymbolCount")?,
+            string_table_size: sdk_llvm_number(lines, "StringTableSize")?,
+        },
+        has_lines,
+    }
+}
+
+priv struct SdkImport { symbol: str, dll: str, by_ordinal: bool }
+
+priv fn sdk_import(bytes: [u8]) -> SdkImport fails { kit.Problem } {
+    if bytes.len() < 20 || std.bytes.load_u16_le(bytes, 0) != 0 || std.bytes.load_u16_le(bytes, 2) != 65535 {
+        fail kit.problem("expected a COFF short import object")
+    }
+    let end = 20 + std.bytes.load_u32_le(bytes, 12).to_u64()
+    if end != bytes.len() { fail kit.problem("short import object has a bad data size") }
+    let symbol_end = std.bytes.find(bytes, 20, end, [0u8])
+    if symbol_end == 20 || symbol_end == end { fail kit.problem("short import object lacks a symbol") }
+    let dll_end = std.bytes.find(bytes, symbol_end + 1, end, [0u8])
+    if dll_end == symbol_end + 1 || dll_end == end { fail kit.problem("short import object lacks a DLL name") }
+    let symbol = std.text.from_utf8_slice(bytes[20..symbol_end]) ?? fail kit.problem("invalid short import symbol")
+    let dll = std.text.from_utf8_slice(bytes[symbol_end + 1..dll_end]) ?? fail kit.problem("invalid short import DLL")
+    let by_ordinal = (std.bytes.load_u16_le(bytes, 18) & 28) == 0
+    SdkImport { symbol, dll, by_ordinal }
+}

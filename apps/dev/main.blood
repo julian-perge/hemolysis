@@ -6,6 +6,7 @@ priv const USAGE: str = """
       settings   the folders and programs of this computer, and where each one comes from: a variable, settings.json
                  in the checkout or in the main checkout, or the default of the system
       build      slot, check, hemo and dev into tools/bin, each one only when a source is newer than it
+      sdk-library MANIFEST   compare archive members and COFF metadata using local tools and captures
       check      all that must hold on main: check [--fast] [STEP...], or check --list for the names of the steps.
                  Steps that do not depend on each other run at the same time, heavy ones through slot. --fast leaves
                  the heavy ones out. Each step gives one line, and its whole output is in the folder that is printed.
@@ -56,6 +57,7 @@ priv fn run(args: Vec<str>) -> u8
     if !is_hook && !kit.path.is_there("${set.root}/workspace.blood") { fail kit.problem("${set.root} is in no checkout of hemolysis") }
     match command {
         "check" => check(set, memory.bytes(), args.slice(1, args.len()))?,
+        "sdk-library" if args.len() == 2 => sdk_library(args[1], set.scratch.value)?,
         "step" if args.len() == 3 => step(set, args[1], args[2])?,
         "vendor" if args.len() == 2 && args[1] == "xbe-names" => make_xbe_names(set, "${set.root}/pkg/xbe")?,
         "vendor" if args.len() >= 2 && args.len() <= 4 && (args[1] == "bludra" || args[1] == "ghidra") => vendor(set, args.slice(1, args.len()))?,

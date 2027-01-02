@@ -1,0 +1,150 @@
+namespace dev
+
+priv const SDK_ZIP_FIXTURE: str = """
+    Type = Ar
+    SubType = lib
+
+    ----------
+    Path = 1.txt
+    Size = 10
+    Mode =
+
+    Path = 2.txt
+    Size = 12
+    Mode =
+
+    Path = 1.repeat.obj
+    Size = 30
+
+    Path = 2.repeat.obj
+    Size = 32
+
+    Path = unique#2.obj
+    Size = 48
+    """
+
+priv const SDK_GUT_FIXTURE: str = """
+    test.lib: ar archive
+      repeat.obj
+      repeat.obj#2
+      unique#2.obj
+    """
+
+priv const SDK_LLVM_FIXTURE: str = """
+    Format: COFF-i386
+    ImageFileHeader {
+      Machine: IMAGE_FILE_MACHINE_I386 (0x14C)
+      SectionCount: 1
+      TimeDateStamp: 1970-01-01 00:00:02 (0x2)
+      PointerToSymbolTable: 0x3C
+      SymbolCount: 1
+      StringTableSize: 4
+    }
+    Sections [
+      Section {
+        PointerToLineNumbers: 0x0
+        LineNumberCount: 0
+      }
+    ]
+    """
+
+test "SDK archive comparison preserves indexes and catches shifted and missing duplicate rows" {
+    let archive = sdk_zip_members(SDK_ZIP_FIXTURE)?
+    assert archive.len() == 5 && archive[0].index && archive[1].index && !archive[2].index
+    assert archive[0].size == 10 && archive[1].size == 12
+    let members = [row.clone() for row in archive if !row.index]
+    let gutted = sdk_gutted_members(SDK_GUT_FIXTURE)?
+    let checks = sdk_member_order("Gutted", members, sdk_gutted_zip(gutted, members))
+    assert checks.len() == 4 && checks.all({ check => check.status == "match" })
+    let changed = sdk_gutted_members("test.lib: ar archive\n  repeat.obj#2\n  repeat.obj\n")?
+    let bad = sdk_member_order("Gutted", members, sdk_gutted_zip(changed, members))
+    assert bad.all({ check => check.status == "mismatch" })
+    assert bad[3].expected == "unique#2.obj" && bad[3].actual == ""
+}
+
+test "SDK REX archive capture rejects partial results and catches a wrong size" {
+    let archive = sdk_zip_members(SDK_ZIP_FIXTURE)?
+    let members = [row.clone() for row in archive if !row.index]
+    let text = """
+        {"schema_version":1,"format":"ar","count":3,"truncated":false,"stop_reason":"end","items":[
+          {"index":0,"name":"repeat.obj","size":"0x1e","external":false,"found":true},
+          {"index":1,"name":"repeat.obj","size":"0x21","external":false,"found":true},
+          {"index":2,"name":"unique#2.obj","size":"0x30","external":false,"found":true}
+        ]}
+        """
+    let rex = sdk_rex_pages(text)?
+    assert rex.pages == 1
+    let checks = sdk_rex_archive(members, rex)?
+    assert checks.filter({ row => row.status == "mismatch" }).len() == 1
+    assert checks[5].expected == "32" && checks[5].actual == "33"
+    assert (try sdk_rex_pages(text.replace("\"end\"", "\"page_limit\""))).is_err()
+}
+
+test "SDK REX paged capture requires every row and cursor in order" {
+    let start = r#"{"schema_version":1,"format":"ar","count":3,"truncated":false,"stop_reason":"page_limit","next_cursor":"0x1","items":[{"index":0,"name":"a.obj","size":"0x1","external":false,"found":true}]}"#
+    let middle = r#"{"schema_version":1,"format":"ar","count":3,"truncated":false,"stop_reason":"page_limit","next_cursor":"0x2","items":[{"index":1,"name":"b.obj","size":"0x2","external":false,"found":true}]}"#
+    let last = r#"{"schema_version":1,"format":"ar","count":3,"truncated":false,"stop_reason":"end","items":[{"index":2,"name":"c.obj","size":"0x3","external":false,"found":true}]}"#
+    let all = "[$start,$middle,$last]"
+    let archive = sdk_rex_pages(all)?
+    assert archive.pages == 3
+    assert [row.name.clone() for row in archive.items] == (["a.obj", "b.obj", "c.obj"])
+    for bad in ["[$start,$last]", "[$start,$middle,$middle,$last]", "[$middle,$start,$last]", "[$start,$middle]", "[$last]"] {
+        assert (try sdk_rex_pages(bad)).is_err()
+    }
+    assert (try sdk_rex_pages(all.replace("0x2\",\"items", "0x3\",\"items"))).is_err()
+    assert (try sdk_rex_pages("[$start,$middle,${last.replace("\"count\":3", "\"count\":2")}]")).is_err()
+    assert (try sdk_rex_pages(all.replace("\"end\"", "\"page_limit\""))).is_err()
+}
+
+test "SDK nonadjacent duplicate extraction uses the listed byte span of each occurrence" {
+    let archive = sdk_zip_members(SDK_ZIP_FIXTURE.replace("1.repeat.obj", "repeat.obj")
+        .replace("2.repeat.obj\nSize = 32\n\nPath = unique#2.obj\nSize = 48", "unique#2.obj\nSize = 48\n\nPath = repeat.obj\nSize = 32"))?
+    let members = [row.clone() for row in archive if !row.index]
+    let gutted = sdk_gutted_members("test.lib: ar archive\n  repeat.obj\n  unique#2.obj\n  repeat.obj#2\n")?
+    let checks = sdk_member_order("Gutted", members, sdk_gutted_zip(gutted, members))
+    assert checks.all({ check => check.status == "match" })
+    assert sdk_zip_span(members, 0) == (0, 30, 62)
+    assert sdk_zip_span(members, 1) == (0, 48, 48)
+    assert sdk_zip_span(members, 2) == (30, 32, 62)
+}
+
+test "SDK REX ordinal import DLL discrepancy retains both names and rejects other differences" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u16_le(0)
+    bytes.push_u16_le(65535)
+    bytes.push_u16_le(0)
+    bytes.push_u16_le(332)
+    bytes.push_u32_le(0)
+    bytes.push_u32_le(20)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(0)
+    bytes.push_str("_Fixture@4\0demo.dll\0")
+    let wanted = sdk_import(bytes)?
+    assert wanted.symbol == "_Fixture@4" && wanted.dll == "demo.dll" && wanted.by_ordinal
+    let row = sdk_read_json<SdkRexMember>(r#"{"index":0,"name":"demo.dll","size":"0x28","external":false,"found":true,"import_object":true,"import_dll":"_Fixture@4"}"#, "fixture")?
+    let checks = sdk_import_checks(wanted, row, 1)
+    assert checks[1].expected == "demo.dll" && checks[1].actual == "_Fixture@4" && checks[1].status == "known_difference"
+    row.import_dll = .Some("other.dll")
+    assert sdk_import_checks(wanted, row, 1)[1].status == "mismatch"
+    assert (try sdk_import(bytes.view_of()[0..39])).is_err()
+}
+
+test "SDK Exsanguinate COFF comparison detects a planted field and checks LLVM before accepting a refusal" {
+    let object = r#"{"format":"COFF object","header":{"machine":332,"section_count":1,"timestamp":2,"symbol_table_offset":60,"symbol_record_count":1,"string_table_size":4}}"#
+    let refusal = "exsanguinate coff: legacy line number records are unsupported"
+    provide { kit.script.Programs([
+        kit.script.Reply { words: "good coff", stdout: object.clone() },
+        kit.script.Reply { words: "bad coff", stdout: object.replace("\"symbol_record_count\":1", "\"symbol_record_count\":2") },
+        kit.script.Reply { words: "refuses coff", code: 2, stderr: refusal.clone() },
+        kit.script.Reply { words: "wrongexit coff", code: 1, stderr: refusal },
+    ]) } {
+        let wanted = sdk_llvm_header(SDK_LLVM_FIXTURE)?
+        assert sdk_sang_coff("good", "object.obj", wanted, 1)?.all({ row => row.status == "match" })
+        let bad = sdk_sang_coff("bad", "object.obj", wanted, 1)?.filter({ row => row.status == "mismatch" })
+        assert bad.len() == 1 && bad[0].field == "symbol_record_count" && bad[0].actual == "2"
+        assert sdk_sang_coff("refuses", "object.obj", wanted, 1)?[0].status == "mismatch"
+        let legacy = sdk_llvm_header(SDK_LLVM_FIXTURE.replace("LineNumberCount: 0", "LineNumberCount: 1"))?
+        assert sdk_sang_coff("refuses", "object.obj", legacy, 1)?[0].status == "unsupported"
+        assert sdk_sang_coff("wrongexit", "object.obj", legacy, 1)?[0].status == "mismatch"
+    }
+}

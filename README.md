@@ -28,7 +28,7 @@ It is made for matching decompilation, where people and AI agents rewrite a game
 
 ## Try it
 
-You need Windows 10 or 11 (x86-64) or macOS 15 or newer (Apple silicon), git, about 4 GB of free memory, and [Blood](https://github.com/anomalyco/blood) 0.0.29, the language that hemo is written in. Blood needs Clang 16 or newer, and on Windows also the C++ Build Tools and the SDK of Microsoft. Today's version was built and checked on Windows 11. An earlier one gave the same C on macOS. Linux has not been tried.
+You need Windows 10 or 11 (x86-64) or macOS 15 or newer (Apple silicon), git, about 4 GB of free memory, and [Blood](https://github.com/anomalyco/blood) 0.0.30, the language that hemo is written in. On Windows, Blood needs Clang 16 or newer, the Microsoft C++ Build Tools, and the Windows SDK. On macOS, it needs Apple Clang 17 or upstream Clang 18 or newer. An earlier version gave the same C on macOS. Linux has not been tried.
 
 1. Build it, in a clone of this repo. This makes `hemo` in `tools/bin`:
 
@@ -200,10 +200,13 @@ Some steps need only this repo:
 | `exact` | No part of the decompiler that improves on Ghidra's C is switched on |
 | `scripts` | Every script is written in Blood |
 | `list` | `docs/differences.tsv` is well formed |
+| `sdk-library` | Synthetic archive and COFF comparisons catch planted differences |
 
 The others compare hemo with the reference: the game file and all that Ghidra says about it, in a folder `ref`. It is not in this repo, because it is made from the game. [docs/reference.tsv](docs/reference.tsv) has the size and the SHA-256 of each file. `dev reference make` makes the main part of it. It needs the game, a checkout of bustin-out-decomp, JDK 25, and Ghidra 12.2 with its [XBE loader](https://github.com/XboxDev/ghidra-xbe) and its [delinker](https://github.com/boricj/ghidra-delinker-extension). `dev settings` shows where dev looks for each of these, and a step without its data fails and names the file.
 
 Most comparisons also plant an error and have to find it.
+
+`dev sdk-library MANIFEST` checks local archives and COFF headers against 7-Zip and LLVM. See [SDK library checks](docs/research/prior-art.md#sdk-library-checks) for the manifest and tool requirements.
 
 ## What is where
 

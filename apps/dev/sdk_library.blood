@@ -1,0 +1,249 @@
+namespace dev
+
+@derive(std.Json)
+priv struct SdkCapture { path: str, sha256: str }
+
+@derive(std.Json)
+priv struct SdkSample { member: u64, kind: str = "bytes", rex_coff: Option<SdkCapture> }
+
+@derive(std.Json)
+priv struct SdkInput {
+    archive: str
+    seven_zip: str
+    gutted: Option<str>
+    exsanguinate: Option<str>
+    llvm_readobj: Option<str>
+    rex_ar: Option<SdkCapture>
+    samples: Vec<SdkSample>
+}
+
+@derive(std.Json)
+priv struct SdkComparison {
+    tool: str
+    field: str
+    member: Option<u64> = .None
+    status: str
+    expected: str = ""
+    actual: str = ""
+}
+
+@derive(std.Json)
+priv struct SdkReport {
+    schema_version: u64 = 1
+    archive_sha256: str
+    seven_zip: Vec<SdkZipMember>
+    gutted: Option<Vec<str>>
+    rex_ar: Option<SdkRexArchive>
+    comparisons: Vec<SdkComparison> = []
+}
+
+priv fn sdk_check(tool: str, field: str, values: (str, str), member: Option<u64> = .None) -> SdkComparison {
+    let (expected, actual) = values
+    SdkComparison { tool: tool.clone(), field: field.clone(), member, expected: expected.clone(), actual: actual.clone(),
+        status: if expected == actual { "match" } else { "mismatch" } }
+}
+
+priv fn sdk_skip(tool: str, field: str, reason: str, member: Option<u64> = .None) -> SdkComparison {
+    SdkComparison { tool: tool.clone(), field: field.clone(), member, status: "skipped", actual: reason.clone() }
+}
+
+priv fn sdk_read_json<T: std.Json>(text: str, source: str) -> T fails { kit.Problem } {
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail kit.problem("invalid JSON for $source") }
+}
+
+priv fn sdk_capture(capture: SdkCapture, digest: str) -> str needs { std.sys.Env, std.sys.Fs } fails { kit.Problem } {
+    if capture.sha256 != digest { fail kit.problem("REX capture ${capture.path} does not have the input SHA-256 $digest") }
+    kit.files.read_text(capture.path)?
+}
+
+priv fn sdk_member_order(tool: str, reference: Vec<SdkZipMember>, paths: Vec<str>) -> Vec<SdkComparison> {
+    let checks: Vec<SdkComparison> = [sdk_check(tool, "member_count", ("${reference.len()}", "${paths.len()}"))]
+    for i in 0..std.num.max(reference.len(), paths.len()) {
+        let expected = if i < reference.len() { reference[i].path.replace("\\", "/") } else { "" }
+        let actual = if i < paths.len() { paths[i].clone() } else { "" }
+        checks.push(sdk_check(tool, "member_path", (expected.clone(), actual.clone()), .Some(i + 1)))
+    }
+    checks
+}
+
+priv fn sdk_rex_archive(reference: Vec<SdkZipMember>, rex: SdkRexArchive) -> Vec<SdkComparison> fails { kit.Problem } {
+    let checks = sdk_member_order("REX", reference, sdk_rex_zip([row.name.clone() for row in rex.items], reference))
+    for i in 0..rex.items.len() {
+        let row = rex.items[i]
+        if i < reference.len() {
+            let size = sdk_number(row.size)?
+            checks.push(sdk_check("REX", "member_size", ("${reference[i].size}", "$size"), .Some(i + 1)))
+        }
+    }
+    checks
+}
+
+priv fn sdk_import_checks(wanted: SdkImport, row: SdkRexMember, member: u64) -> Vec<SdkComparison> {
+    let dll = row.import_dll ?? ""
+    let symbol = row.import_symbol ?? ""
+    let checks: Vec<SdkComparison> = [sdk_check("REX", "import_object", ("true", "${row.import_object ?? false}"), .Some(member))]
+    if !wanted.by_ordinal || symbol != "" {
+        checks.push(sdk_check("REX", "import_symbol", (wanted.symbol.clone(), symbol.clone()), .Some(member)))
+    }
+    let difference = sdk_check("REX", "import_dll", (wanted.dll.clone(), dll.clone()), .Some(member))
+    if wanted.by_ordinal && dll == wanted.symbol && dll != wanted.dll && symbol == "" && (row.import_object ?? false) {
+        difference.status = "known_difference"
+    }
+    checks.push(move difference)
+    checks
+}
+
+priv fn sdk_coff_checks(tool: str, fields: Vec<(str, u64, u64)>, member: u64) -> Vec<SdkComparison> {
+    [sdk_check(tool, field.0, ("${field.1}", "${field.2}"), .Some(member)) for field in fields]
+}
+
+priv fn sdk_sang_coff(tool: str, object: str, llvm: SdkLlvmHeader, member: u64) -> Vec<SdkComparison>
+    needs { std.sys.Process } fails { kit.Problem } {
+    let result = kit.run.output([tool.clone(), "coff", object.clone()])?
+    if !(result.status is .Code(0)) || result.timed_out {
+        let message = result.stderr.trim()
+        let check = sdk_check("Exsanguinate", "coff", ("COFF header", message.clone()), .Some(member))
+        if result.status is .Code(2) && !result.timed_out && llvm.has_lines &&
+            message == "exsanguinate coff: legacy line number records are unsupported" {
+            check.status = "unsupported"
+        }
+        return [check]
+    }
+    let wanted = llvm.header
+    let object_header = sdk_read_json<SdkSangObject>(result.stdout, "Exsanguinate coff")?
+    let actual = object_header.header
+    let checks: Vec<SdkComparison> = [sdk_check("Exsanguinate", "format", ("COFF object", object_header.format.clone()), .Some(member))]
+    checks.append_move(sdk_coff_checks("Exsanguinate", [
+        ("machine", wanted.machine, actual.machine),
+        ("section_count", wanted.section_count, actual.section_count),
+        ("timestamp", wanted.timestamp, actual.timestamp),
+        ("symbol_table_offset", wanted.symbol_table_offset, actual.symbol_table_offset),
+        ("symbol_record_count", wanted.symbol_record_count, actual.symbol_record_count),
+        ("string_table_size", wanted.string_table_size, actual.string_table_size),
+    ], member))
+    checks
+}
+
+priv fn sdk_sample_bytes(input: SdkInput, archive: str, reference: Vec<SdkZipMember>, at: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { kit.Problem } {
+    let path = reference[at].path
+    let (offset, size, total) = sdk_zip_span(reference, at)
+    let words: Vec<str> = [input.seven_zip.clone(), "x", "-so", "-spd", "-ssc", "--", archive.clone(), path.clone()]
+    let result = std.sys.run_bytes(kit.run.command(words, ""), total + 1) catch { e => fail broken(e) }
+    if !(result.status is .Code(0)) || result.truncated || result.timed_out || result.stdout.len() != total {
+        fail kit.problem("7-Zip did not extract $path as $total bytes: ${std.text.from_utf8_lossy(result.stderr)}")
+    }
+    result.stdout.slice(offset, offset + size)
+}
+
+priv fn sdk_sample(input: SdkInput, archive: str, scratch: str, sample: SdkSample, reference: Vec<SdkZipMember>,
+    mut report: SdkReport) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { kit.Problem } {
+    let i = sample.member
+    if i == 0 || i > reference.len() { fail kit.problem("sample member $i is outside the 7-Zip data rows") }
+    let bytes = sdk_sample_bytes(input, archive, reference, i - 1)?
+    let digest = sha256(bytes)
+    report.comparisons.push(SdkComparison { tool: "7-Zip", field: "sample_sha256", status: "reference", actual: digest.clone(), member: .Some(i) })
+    if input.gutted is .Some(tool) {
+        let .Some(names) = report.gutted else { fail kit.problem("missing Gutted listing") }
+        let paths = sdk_gutted_zip(names, reference)
+        if i <= names.len() && paths[i - 1] == reference[i - 1].path.replace("\\", "/") {
+            let out = "$scratch/gutted-$i.obj"
+            let _ = kit.run.text([tool.clone(), "extract", "$archive:${names[i - 1]}", "--output", out.clone()])?
+            let actual = kit.files.read(out)?
+            let check = sdk_check("Gutted", "sample_bytes", (digest.clone(), sha256(actual)), .Some(i))
+            if !std.bytes.eq(bytes, actual) { check.status = "mismatch" }
+            report.comparisons.push(move check)
+        } else {
+            report.comparisons.push(sdk_skip("Gutted", "sample_bytes", "archive row did not match", .Some(i)))
+        }
+    }
+    if sample.kind == "import" {
+        let wanted = sdk_import(bytes)?
+        report.comparisons.push(SdkComparison { tool: "7-Zip", field: "import_dll", status: "reference", actual: wanted.dll.clone(), member: .Some(i) })
+        if report.rex_ar is .Some(rex) && i <= rex.items.len() {
+            report.comparisons.append_move(sdk_import_checks(wanted, rex.items[i - 1], i))
+        } else {
+            report.comparisons.push(sdk_skip("REX", "import_dll", "no REX archive row", .Some(i)))
+        }
+    }
+    if sample.kind != "coff" { return }
+    let .Some(llvm) = input.llvm_readobj else { fail kit.problem("COFF samples need llvm_readobj") }
+    let path = "$scratch/reference-$i.obj"
+    kit.files.write(path, bytes)?
+    let wanted = sdk_llvm_header(kit.run.text([llvm.clone(), "--file-headers", "--sections", path.clone()])?)?
+    if input.exsanguinate is .Some(tool) {
+        report.comparisons.append_move(sdk_sang_coff(tool, path, wanted, i)?)
+    } else {
+        report.comparisons.push(sdk_skip("Exsanguinate", "coff", "no local executable supplied", .Some(i)))
+    }
+    if sample.rex_coff is .Some(capture) {
+        let rex = sdk_read_json<SdkRexObject>(sdk_capture(capture, digest)?, "REX coff")?
+        if rex.schema_version != 1 || rex.format != "COFF" { fail kit.problem("expected a REX COFF capture at schema version 1") }
+        report.comparisons.append_move(sdk_coff_checks("REX", [
+            ("machine", wanted.header.machine, rex.machine),
+            ("sample_size", bytes.len(), sdk_number(rex.size)?),
+            ("section_count", wanted.header.section_count, rex.sections_total),
+            ("timestamp", wanted.header.timestamp, sdk_number(rex.timestamp)?),
+        ], i))
+    } else {
+        report.comparisons.push(sdk_skip("REX", "coff", "no local capture supplied", .Some(i)))
+    }
+}
+
+priv fn sdk_library(file: str, scratch_root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kit.Problem } {
+    let input = sdk_read_json<SdkInput>(kit.files.read_text(file)?, "SDK library manifest")?
+    if input.samples.is_empty() { fail kit.problem("select at least one SDK library sample") }
+    let seen = std.Set.new<u64>()
+    for sample in input.samples {
+        if !seen.insert(sample.member) { fail kit.problem("sample member ${sample.member} is repeated") }
+        if sample.kind != "bytes" && sample.kind != "coff" && sample.kind != "import" { fail kit.problem("unknown sample kind ${sample.kind}") }
+        if sample.rex_coff.is_some() && sample.kind != "coff" { fail kit.problem("rex_coff needs a COFF sample") }
+    }
+    let expanded = kit.path.expand_home(input.archive)
+    let archive = if expanded.starts_with("-") { "./$expanded" } else { expanded.clone() }
+    let raw = kit.files.read(archive)?
+    if raw.len() < 8 || !std.bytes.eq(raw.view_of()[0..8], std.bytes.of_str("!<arch>\n")) { fail kit.problem("expected a non-thin ar archive") }
+    let digest = sha256(raw)
+    let listing = kit.run.text([input.seven_zip.clone(), "l", "-slt", "-sccUTF-8", "--", archive.clone()])?
+    let all = sdk_zip_members("$listing\n")?
+    let reference = [row.clone() for row in all if !row.index]
+    let remaining = raw.len()
+    for row in reference {
+        if row.size > remaining { fail kit.problem("7-Zip reported more member bytes than the archive contains") }
+        remaining -= row.size
+    }
+    if reference.is_empty() { fail kit.problem("archive has no ordinary members") }
+    let gutted: Option<Vec<str>> = if input.gutted is .Some(tool) {
+        .Some(sdk_gutted_members(kit.run.text([tool.clone(), "identify", archive.clone()])?)?)
+    } else { .None }
+    let rex_ar: Option<SdkRexArchive> = if input.rex_ar is .Some(capture) { .Some(sdk_rex_pages(sdk_capture(capture, digest)?)?) } else { .None }
+    let report = SdkReport { archive_sha256: digest, seven_zip: all.clone(), gutted, rex_ar }
+    if report.gutted is .Some(names) {
+        report.comparisons.append_move(sdk_member_order("Gutted", reference, sdk_gutted_zip(names, reference)))
+    } else {
+        report.comparisons.push(sdk_skip("Gutted", "archive", "no local executable supplied"))
+    }
+    if report.rex_ar is .Some(rex) {
+        report.comparisons.append_move(sdk_rex_archive(reference, rex)?)
+    } else {
+        report.comparisons.push(sdk_skip("REX", "ar", "no local capture supplied"))
+    }
+    if all.len() != reference.len() {
+        if input.exsanguinate is .Some(tool) {
+            let result = kit.run.output([tool.clone(), "library", archive.clone()])?
+            let message = result.stderr.trim()
+            let refused = result.status is .Code(1) && !result.timed_out && message == "exsanguinate library: invalid or unsupported archive symbol index"
+            let accepted = result.status is .Code(0) && !result.timed_out
+            report.comparisons.push(SdkComparison { tool: "Exsanguinate", field: "archive_index",
+                status: if refused { "unsupported" } else if accepted { "observed" } else { "mismatch" },
+                actual: if accepted { "accepted" } else { message } })
+        } else {
+            report.comparisons.push(sdk_skip("Exsanguinate", "archive_index", "no local executable supplied"))
+        }
+    }
+    let folder = std.test.TempDir.new_in(scratch_root, "hemo-sdk-library") catch { e => fail broken(e) }
+    defer std.test.TempDir.close_quiet(move folder)
+    for sample in input.samples { sdk_sample(input, archive, folder.path(), sample, reference, mut report)? }
+    kit.say(std.json.encode(report))?
+    if report.comparisons.any({ row => row.status == "mismatch" }) { 1 } else { 0 }
+}
